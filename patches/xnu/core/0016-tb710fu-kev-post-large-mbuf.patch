@@ -1,0 +1,53 @@
+Subject: [PATCH] tb710fu: post a kernel event from a cluster when it does not fit inline
+
+kev_post_msg_internal() refuses every event whose total size exceeds MLEN and
+returns EMSGSIZE. This build enables CONFIG_MBUF_MCACHE (config/MASTER:90), so
+_MSIZE is 256 and MLEN is 224; with KEV_MSG_HEADER_SIZE at 24 the payload budget
+is 200 bytes.
+
+MACOS-27's IO80211 association completion is a 540-byte record: ten 52-byte AP
+entries, the result at 0x214 and its validity flag at 0x218. Ten records, the
+16-byte interface name and the 24-byte header total 580 bytes, which can never
+fit in an inline mbuf, so the event is dropped with EMSGSIZE and the framework
+never learns that the join finished. The daemon then reports a failed
+association and asks for the passphrase again, which is the reconnect failure
+seen on this board.
+
+Take the mbuf from a cluster when the message does not fit inline. Nothing else
+changes: m->m_len is still the whole message, m_copym(m, 0, m->m_len, wait)
+still walks a single mbuf, and m_free() releases the cluster.
+
+Verified: the hunk applies to the clean xnu-12377.121.6 tree with git apply
+--check, and MCLBYTES, m_getcl and m_copym are all visible through the file's
+existing <sys/param.h> and <sys/mbuf.h> includes.
+
+Origin-Commit: bsd/kern/kern_event.c kev_post_msg_internal (xnu-12377.121.6)
+Upstream-Ref: bsd/sys/mbuf.h:631 (_MLEN), bsd/sys/kern_event.h:167 (KEV_MSG_HEADER_SIZE), bsd/arm/param.h:85 (MCLBYTES)
+
+diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
+index a7b2742..6da5c1b 100644
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -8922,12 +8922,20 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
+ 		total_size += event_msg->dv[i].data_length;
+ 	}
+ 
+-	if (total_size > MLEN) {
++	/*
++	 * TB710FU: IO80211 association completions are 540 bytes and can never
++	 * fit in an inline mbuf, whose payload budget is MLEN minus
++	 * KEV_MSG_HEADER_SIZE. Dropping them leaves the framework believing that
++	 * no join ever finished, so the daemon reports a failed association and
++	 * asks for the passphrase again. A cluster holds any event this kernel
++	 * posts.
++	 */
++	if (total_size > MCLBYTES) {
+ 		os_atomic_inc(&kevtstat.kes_toobig, relaxed);
+ 		return EMSGSIZE;
+ 	}
+ 
+-	m = m_get(wait, MT_DATA);
++	m = total_size > MLEN ? m_getcl(wait, MT_DATA, 0) : m_get(wait, MT_DATA);
+ 	if (m == 0) {
+ 		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
+ 		return ENOMEM;
