@@ -250,7 +250,11 @@ int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
     }
     int16_t *samples = (int16_t *)((char *)sharedHeader + TB710FU_AUDIO_SHARED_HEADER +
                                    chunk * TB710FU_AUDIO_CHUNK_BYTES);
-    if (!muted) tb710fu_audio_apply_gain(samples, TB710FU_AUDIO_CHUNK_BYTES / 2, volumeDb);
+    if (muted) {
+        memset(samples, 0, TB710FU_AUDIO_CHUNK_BYTES);
+    } else {
+        tb710fu_audio_apply_gain(samples, TB710FU_AUDIO_CHUNK_BYTES / sizeof(*samples), volumeDb);
+    }
     const uint64_t offset = chunk * TB710FU_AUDIO_CHUNK_BYTES;
     int rc = 0;
     if (tb710fu_graph_write(&graph, offset, TB710FU_AUDIO_CHUNK_BYTES, nowUs())) {
@@ -284,11 +288,14 @@ extern "C" void tb710fu_audio_start(void)
         printf("TB710FU audio: service did not initialise\n");
         return;
     }
-    if (!device->attach(IOService::getPlatform()) || !device->setup()) {
-        device->detach(IOService::getPlatform());
+    IOService *platform = IOService::getPlatform();
+    const bool attached = platform && device->attach(platform);
+    if (!attached || !device->setup()) {
+        if (attached) device->detach(platform);
         device->release();
         printf("TB710FU audio: stage %u did not come up; see native_tb710fu_audio_stats and the text buffer\n", stage);
         return;
     }
+    device->registerService();
     device->release();   // the platform's attachment keeps it
 }
