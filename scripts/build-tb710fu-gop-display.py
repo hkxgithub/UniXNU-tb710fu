@@ -600,7 +600,79 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         ('extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);\n',
          'extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);\n'
          'extern "C" uint64_t native_legacy_surface_base_offset(OSObject *);\n'
-         'extern "C" unsigned native_legacy_scanout_hz(void);\n'),
+         'extern "C" unsigned native_legacy_scanout_hz(void);\n'
+         'extern "C" bool native_legacy_vblank_start(void);\n'
+         'extern "C" void native_legacy_vblank_stop(void);\n'
+         'extern "C" uint64_t native_legacy_vblank_period_ns(void);\n'
+         'extern "C" bool native_legacy_vblank_active(void);\n'),
+        # The tick must run while the panel is raising vblanks, whether or not a client has
+        # registered. The original platform subclass called the family's vsync sender directly from
+        # the panel's vblank for exactly this reason: the render server needs to receive a vblank
+        # before it decides it wants them, so gating the first one on a registration that only the
+        # first one can trigger is a deadlock the port inherited when it lost that caller.
+        ('    void armVsync() {\n'
+         '        if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;\n',
+         '    void armVsync() {\n'
+         '        // A live hardware vblank is reason enough on its own: the sender below walks its own\n'
+         '        // client list, so an empty list costs nothing and the compositor gets the first one.\n'
+         '        if(!vsyncTimer || vsyncArmed || (!vsyncWanted() && !native_legacy_vblank_active()))return;\n'),
+        ('        vsyncArmed=false;\n'
+         '        if(!vsyncTimer)return;\n'
+         '        if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}\n',
+         '        vsyncArmed=false;\n'
+         '        if(!vsyncTimer)return;\n'
+         '        // Keep ticking while the hardware raises vblanks even with no registered client, so a\n'
+         '        // compositor that needs a vblank to learn it wants them is not starved of the first.\n'
+         '        const bool live=native_legacy_vblank_active();\n'
+         '        if(!vsyncWanted() && !live){native_legacy_vsync_observed(2,vsyncHz);return;}\n'),
+        # The vblank subscription outlives no display object: stop it with the tick that consumes it.
+        # Leaving the interrupt enabled after stopVsync() would keep firing into a torn-down handler
+        # for as long as the DPU scans, which is exactly the window in which the object is freed.
+        ('    void stopVsync() {\n'
+         '        if(!vsyncTimer)return;\n'
+         '        vsyncTimer->cancelTimeout();\n'
+         '        if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vsyncTimer);\n'
+         '        OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;\n'
+         '    }\n',
+         '    void stopVsync() {\n'
+         '        // Unsubscribe first: the handler writes only through the mapped DPU window, but it must\n'
+         '        // not be left enabled once the object that owns the counters is going away.\n'
+         '        native_legacy_vblank_stop();\n'
+         '        if(!vsyncTimer)return;\n'
+         '        vsyncTimer->cancelTimeout();\n'
+         '        if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vsyncTimer);\n'
+         '        OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;\n'
+         '    }\n'),
+        # The tick's cadence is the panel's, not the boot argument's, and the panel's is measured by
+        # the hardware vblank rather than assumed. vsync= only seeds the first interval, before the
+        # interrupt has fired twice; afterwards the measured period takes over. A panel that runs
+        # faster than the boot argument says therefore gets a tick at its real rate instead of the
+        # requested one, which is the whole point of subscribing to the interrupt.
+        ('        nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);\n'
+         '        vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);\n',
+         '        nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);\n'
+         '        vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);\n'
+         '        // Subscribe to the DPU vblank. The GOP scanout has no interrupt of its own, so this\n'
+         '        // is the only source of the panel\'s real cadence; the timer above merely paces the\n'
+         '        // tick between two interrupts and falls back to vsync= if the interrupt never fires.\n'
+         '        native_legacy_vblank_start();\n'),
+        # Re-seed the interval from the hardware once it has measured two vblanks, so a panel running
+        # at a rate other than the boot argument still ticks at its own rate.
+        ('        const uint64_t now=mach_absolute_time();\n'
+         '        native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);\n',
+         '        const uint64_t now=mach_absolute_time();\n'
+         '        // Adopt the panel\'s measured period once the interrupt has seen two vblanks, so a\n'
+         '        // panel running at a rate other than vsync= still ticks at its own rate.\n'
+         '        {\n'
+         '            const uint64_t periodNs=native_legacy_vblank_period_ns();\n'
+         '            if(periodNs && periodNs<1000000000ull) {\n'
+         '                uint64_t period=0;nanoseconds_to_absolutetime(periodNs,&period);\n'
+         '                if(period && period!=vsyncInterval)vsyncInterval=period;\n'
+         '                const unsigned measured=(unsigned)(1000000000ull/periodNs);\n'
+         '                if(measured && measured<=240)vsyncHz=measured;\n'
+         '            }\n'
+         '        }\n'
+         '        native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);\n'),
         ('        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
          '        uint64_t allocation=native_legacy_surface_allocation(surface);\n',
          '        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'

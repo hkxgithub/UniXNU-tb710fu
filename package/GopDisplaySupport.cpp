@@ -874,6 +874,176 @@ static volatile uint32_t *dsiHostWindow(void)
     return window;
 }
 
+/* Hardware vblank.
+ *
+ * The refresh tick in NativeLegacyDisplay is a work-loop timer that stands in for a vblank the
+ * GOP scanout never had. It is armed only while a client has vsync notifications enabled, and
+ * nothing arms it when no client registers, so the render server never sees a vblank at all and
+ * paces itself from its own 1/60 s heartbeat.
+ *
+ * The DPU does raise one: the display subsystem's level summary (GIC SPI 83, INTID 115) carries
+ * the left interface's vblank as bit 27 of its status word. breezeczz/UniXNU-caihong subscribes to
+ * exactly that bit on the same SoC, so the layout is not inferred here.
+ *
+ * Register base: caihong maps the MDP block at 0x0ae00000 and uses 0x1010/0x1014/0x1018 for
+ * enable/status/clear. This file already maps the same block at 0x0ae01000 (kScanoutCtlBase), so
+ * the same three words sit at 0x10/0x14/0x18 in that window. Getting this wrong would write into
+ * an unrelated register, so the offsets are expressed relative to the base this file actually maps.
+ *
+ * The handler runs in primary interrupt context: it only reads the status word, clears the bit it
+ * owns and publishes a timestamp. It never calls into the family, never allocates, and never takes
+ * a lock, because everything the tick needs is already done on the work loop. */
+extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
+extern "C" IOReturn armcpu_spi_mask(uint32_t, bool);
+
+namespace {
+/* GIC SPI 83 is the display subsystem's level summary; INTIDs are SPI + 32. */
+constexpr uint32_t kVblankIntid = 32u + 83u;
+/* Left interface vblank, bit 27 of the interrupt status/enable pair. */
+constexpr uint32_t kVblankBit = 1u << 27;
+/* The three interrupt words, relative to kScanoutCtlBase (0x0ae01000). caihong's 0x1010/0x1014/
+ * 0x1018 are the same registers seen from 0x0ae00000. */
+constexpr uint32_t kVblankEnable = 0x10u;
+constexpr uint32_t kVblankStatus = 0x14u;
+constexpr uint32_t kVblankClear = 0x18u;
+/* caihong decides "someone else owns the summary line" by reading 0xae00010, which is below this
+ * file's window: 0x0ae01000 is the MDP block, and its first word is HW_VERSION (caihong's own
+ * padQualify() requires 0xa0000000 there), so probing 0x0 here would report a foreign owner on
+ * every single interrupt. The distinction is made by counting instead: an interrupt that does not
+ * carry our bit is not ours to clear, and enough of them in a row means the line is being held by
+ * another sub-controller and this handler must let go of it. */
+constexpr uint32_t kForeignLimit = 64u;
+
+volatile uint32_t gVblankCount;
+volatile uint64_t gVblankLast;
+volatile uint64_t gVblankInterval;
+volatile uint32_t gVblankFailed;
+volatile uint32_t gVblankRefused;
+volatile uint32_t gVblankForeign;
+bool gVblankRegistered;
+volatile bool gVblankActive;
+volatile uint32_t *gVblankRegs;
+
+void vblankIrq(void *)
+{
+    volatile uint32_t *regs = gVblankRegs;
+    if (!regs || !gVblankActive) return;
+    const uint32_t enabled = regs[kVblankEnable / 4u];
+    if (!(regs[kVblankStatus / 4u] & enabled & kVblankBit)) {
+        /* Not ours. Leave the status bit alone: acknowledging an interrupt this driver does not own
+         * would clear a peer's condition. Give up only once the line has been held by someone else
+         * for long enough that it cannot be a transient between our own vblanks. */
+        const uint32_t foreign = gVblankForeign + 1u;
+        gVblankForeign = foreign;
+        if (foreign >= kForeignLimit) {
+            gVblankFailed = 1;
+            gVblankActive = false;
+            armcpu_spi_mask(kVblankIntid, true);
+        }
+        return;
+    }
+    gVblankForeign = 0;
+    const uint64_t now = mach_absolute_time();
+    const uint64_t previous = gVblankLast;
+    if (previous) gVblankInterval = now - previous;
+    gVblankLast = now;
+    gVblankCount = gVblankCount + 1u;
+    regs[kVblankClear / 4u] = kVblankBit;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void vblankSetLocked(bool on)
+{
+    volatile uint32_t *regs = gVblankRegs;
+    if (!regs || gVblankActive == on) return;
+    const uint32_t mask = regs[kVblankEnable / 4u];
+    if (!on) regs[kVblankEnable / 4u] = mask & ~kVblankBit;
+    regs[kVblankClear / 4u] = kVblankBit;
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (on) {
+        regs[kVblankEnable / 4u] = mask | kVblankBit;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    gVblankActive = on;
+}
+}  // namespace
+
+/* Subscribe to the display subsystem's vblank. Idempotent, and safe to call before the panel is
+ * scanning: the interrupt stays quiet until the DPU raises it. */
+extern "C" bool native_legacy_vblank_start(void)
+{
+    if (gVblankRegistered) {
+        /* Once the line was handed to another sub-controller the GIC mask stays set, so re-arming
+         * the DPU bit alone would leave the interrupt half enabled and never delivered. */
+        if (gVblankFailed) return false;
+        vblankSetLocked(true);
+        return gVblankActive;
+    }
+    volatile uint32_t *regs = scanoutCtl();
+    if (!regs) {
+        gVblankRefused = gVblankRefused + 1u;
+        return false;
+    }
+    gVblankRegs = regs;
+    uint32_t readback = 0;
+    const IOReturn attached = armcpu_spi_attach(kVblankIntid, false, &vblankIrq, nullptr,
+                                                &readback, nullptr);
+    if (attached != kIOReturnSuccess) {
+        /* kIOReturnExclusiveAccess means someone else already owns SPI 83; that is a legitimate
+         * configuration, not a fault, so the tick keeps its software cadence. */
+        gVblankRefused = gVblankRefused + 1u;
+        printf("TB710FU GopDisplay: vblank unavailable intid=%u status=%d readback=%08x\n",
+               kVblankIntid, (int)attached, readback);
+        return false;
+    }
+    gVblankRegistered = true;
+    vblankSetLocked(true);
+    printf("TB710FU GopDisplay: vblank subscribed intid=%u readback=%08x active=%d\n",
+           kVblankIntid, readback, gVblankActive ? 1 : 0);
+    return gVblankActive;
+}
+
+extern "C" void native_legacy_vblank_stop(void)
+{
+    if (!gVblankRegistered) return;
+    vblankSetLocked(false);
+}
+
+/* Whether the panel is currently raising its vblank. The refresh tick uses this as a second reason
+ * to run: the original platform subclass called the family's vsync sender straight from the panel's
+ * vblank, without asking whether a client had registered first, because that sender already walks
+ * its own client list and does nothing when it is empty. The port kept the sender unchanged but lost
+ * that caller, so the tick only ever ran when a client had registered - and the render server, which
+ * needs the first vblank in order to decide it wants them, never registered. */
+extern "C" bool native_legacy_vblank_active(void)
+{
+    return gVblankActive;
+}
+
+/* The panel's own vblank period, in nanoseconds, or 0 when the interrupt has not fired twice yet.
+ * The tick prefers this over the boot argument because it is the rate the panel really runs at. */
+extern "C" uint64_t native_legacy_vblank_period_ns(void)
+{
+    const uint64_t interval = gVblankInterval;
+    if (!interval) return 0;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(interval, &ns);
+    return ns;
+}
+
+extern "C" void native_legacy_report_vblank(void)
+{
+    uint64_t ns = 0;
+    const uint64_t interval = gVblankInterval;
+    if (interval) absolutetime_to_nanoseconds(interval, &ns);
+    printf("TB710FU GopDisplay: vblank registered=%u active=%u failed=%u refused=%u foreign=%u "
+           "count=%u interval_ns=%llu hz=%llu\n",
+           gVblankRegistered ? 1u : 0u, gVblankActive ? 1u : 0u,
+           (unsigned)gVblankFailed, (unsigned)gVblankRefused, (unsigned)gVblankForeign,
+           (unsigned)gVblankCount, (unsigned long long)ns,
+           (unsigned long long)(ns ? (1000000000ull + ns / 2) / ns : 0ull));
+}
+
 extern "C" void native_legacy_report_panel_timing(void)
 {
     const unsigned measured = native_legacy_scanout_hz();
@@ -1153,6 +1323,7 @@ extern "C" void tb710fu_gop_display_report(void)
            (unsigned long long)gVsyncObs[2], (unsigned long long)gVsyncObs[3],
            (unsigned long long)gVsyncObs[4], (unsigned long long)gVsyncObs[5]);
     /* What the panel and the controller actually latch, next to what the driver reported above. */
+    native_legacy_report_vblank();
     native_legacy_report_panel_timing();
     printf("TB710FU GopDisplay: swap validated=%u kicks=%u inflight=%u notready=%u nohead=%u "
            "latchbusy=%u fence=%u copy=%u blank=%u flips=%u latches=%u retires=%u slow=%u "
