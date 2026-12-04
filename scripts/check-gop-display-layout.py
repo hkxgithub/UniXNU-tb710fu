@@ -55,7 +55,18 @@ def check_generated_display():
         index += len(hook)
     if index == -1:
         raise SystemExit('pixel observation must surround the CPU copy and finish before the swap retires')
-    return len(required) + 1
+
+    direct_order = (
+        'const bool retryingDirectFence=',
+        '!retryingDirectFence && !native_legacy_prepare_scanout()',
+        'if(!gpuWrote(request)) {transferred=true;return;}',
+        'if(retryingDirectFence && !native_legacy_prepare_scanout()',
+        'flip(planeIova,uint32_t(sourceStride))',
+    )
+    positions = [transformed.find(marker) for marker in direct_order]
+    if -1 in positions or positions != sorted(positions):
+        raise SystemExit('a direct fence retry must skip the early boundary and pace its eventual flip')
+    return len(required) + 2
 
 
 def main():

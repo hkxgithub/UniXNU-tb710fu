@@ -688,6 +688,26 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         ('                if(descriptor && offset+8<=descriptor->getLength() && descriptor->readBytes(offset,pixel,8)==8) {\n',
          '                if(descriptor && sourceBaseOffset<=descriptor->getLength() && offset+8<=descriptor->getLength()-sourceBaseOffset &&\n'
          '                   descriptor->readBytes(sourceBaseOffset+offset,pixel,8)==8) {\n'),
+        ('        if(!gpuBypass) {\n'
+         '            if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
+         '        }\n'
+         '        noteSurface(surface,memory);\n'
+         '        const bool half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));\n',
+         '        const bool half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));\n'
+         '        const bool directScanout=directOn && !half && !gpuBypass && !latchRequest;\n'
+         '        const bool retryingDirectFence=directScanout && fenceFor==request && fenceSince!=0;\n'
+         '        if(!gpuBypass && !retryingDirectFence && !native_legacy_prepare_scanout()) {\n'
+         '            native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
+         '        }\n'
+         '        noteSurface(surface,memory);\n'),
+        ('        if(directOn && !half && !gpuBypass && !latchRequest) {\n'
+         '            if(!gpuWrote(request)) {transferred=true;return;}\n',
+         '        if(directScanout) {\n'
+         '            // Re-check the fence on its timer without consuming another DPU frame boundary.\n'
+         '            if(!gpuWrote(request)) {transferred=true;return;}\n'
+         '            if(retryingDirectFence && !native_legacy_prepare_scanout()) {\n'
+         '                native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
+         '            }\n'),
         ('            if(slot>=0) {\n'
          '                native_legacy_swap_stage(1);\n'
          '                flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;\n',
