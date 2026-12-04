@@ -37,15 +37,15 @@ def check_generated_display():
         raise SystemExit('generated scanout omits plane-base handling: ' + ', '.join(missing))
     ordered_hooks = (
         'const void *sourcePixels=(const void *)(sourceAddress+sourceOffset);',
-        'flush_dcache64((addr64_t)source->getVirtualAddress(),',
+        'flush_dcache64((addr64_t)sourcePixels,(unsigned)sourceBytes,false);',
         'const uint64_t sampleFrame=native_legacy_gop_sample_begin(',
         'const bool captureFrame=native_legacy_gop_frame_begin(',
-        'if(!native_legacy_copy_pixels(',
+        'if(!native_legacy_copy_scanout(',
         'if(captureFrame)native_legacy_gop_frame_abort();',
         '__asm__ volatile("dsb sy"',
         'if(sampleFrame)native_legacy_gop_sample_end(',
         'if(captureFrame)native_legacy_gop_frame_end(',
-        'OSSafeReleaseNULL(source);transferred=true;countFormat(8);',
+        'finishTransfer(request);',
     )
     index = 0
     for hook in ordered_hooks:
@@ -54,7 +54,7 @@ def check_generated_display():
             break
         index += len(hook)
     if index == -1:
-        raise SystemExit('pixel observation must surround the CPU copy and finish before the mappings are released')
+        raise SystemExit('pixel observation must surround the CPU copy and finish before the swap retires')
     return len(required) + 1
 
 

@@ -59,7 +59,7 @@ static OSData *tb710fu_display_edid(void)
     e[16] = 0x01; e[17] = 0x1E;            /* week 1, 2026 */
     e[18] = 0x01; e[19] = 0x04;            /* EDID 1.4 */
     e[20] = 0xA5;                          /* digital, 8 bpc, DisplayPort */
-    e[21] = 24; e[22] = 15;                /* 24 x 15 cm (11.1" 3200x2000 ~340 DPI) */
+    e[21] = 30; e[22] = 19;                /* 30 x 19 cm */
     e[23] = 120;                           /* gamma 2.2 */
     e[24] = 0x06;                          /* RGB 4:4:4, standard sRGB default (0x04), preferred timing (0x02) */
     e[25] = 0xEE; e[26] = 0x91; e[27] = 0xA3; e[28] = 0x54; e[29] = 0x4C;
@@ -78,9 +78,9 @@ static OSData *tb710fu_display_edid(void)
     const char *name = "TB710FU";
     for (int i = 0; i < 13; i++) { e[77 + i] = (i < 7) ? (uint8_t)name[i] : ' '; }
     e[89] = 0x0A;
-    /* range limits: 48-144 Hz, 30-255 kHz, 1000 MHz (supports 60/120/144 Hz tiers) */
+    /* range limits: 50-61 Hz, 30-90 kHz, 400 MHz */
     e[90] = 0x00; e[91] = 0x00; e[92] = 0x00; e[93] = 0xFD; e[94] = 0x00;
-    e[95] = 48; e[96] = 144; e[97] = 30; e[98] = 255; e[99] = 100;
+    e[95] = 50; e[96] = 61; e[97] = 30; e[98] = 90; e[99] = 40;
     e[100] = 0x00; e[101] = 0x0A;
     for (int i = 102; i < 108; i++) { e[i] = 0x20; }
     /* dummy descriptor */
@@ -430,17 +430,6 @@ static IOService *publish_gop_memory(IOService *resources)
      * still leave the mapped console and the registered display intact. */
     const bool providerStarted = provider->start(resources);
     printf("TB710FU GopDisplay: provider start -> %d\n", providerStarted ? 1 : 0);
-    /* TB710FU 11.1" 3200x2000 panel (~340 DPI, 23.9x14.9 cm). NativeLegacyDisplay::getDotPitch
-     * reads "dot-pitch" as a 4-byte OSData so DisplayAttributes and EDID carry real Retina
-     * physical dimensions (enabling macOS Display Settings scaled resolutions). */
-    {
-        const uint32_t dotPitch = 340u;
-        OSData *dp = OSData::withBytes(&dotPitch, sizeof(dotPitch));
-        if (dp) {
-            provider->setProperty("dot-pitch", dp);
-            dp->release();
-        }
-    }
     gGopProvider = provider;
     printf("TB710FU GopDisplay: GOP framebuffer phys=%llx %ux%u stride=%u bytes=%llu on %s\n",
            (unsigned long long)video.v_baseAddr, (unsigned)video.v_width,
