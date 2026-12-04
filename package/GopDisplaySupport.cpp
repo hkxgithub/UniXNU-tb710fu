@@ -841,31 +841,58 @@ extern "C" bool native_legacy_prepare_scanout(void)
     return true;
 }
 
-/* The rate the DPU is really scanning, measured from the INTF frame counters rather than taken
- * from the boot argument that paces the refresh tick. The two differ: vsync= asks the tick for a
- * cadence, while the panel keeps scanning whatever mode the bootloader programmed. Publishing the
- * requested rate as the mode's rate is what made the v68 tier selector look effective while the
- * scanout never changed, so the display attributes report this measurement instead.
- *
- * Returns 0 when the window is unavailable or the counters do not move, which the caller reads as
- * "not known" and falls back to 60. One sample is enough here: the counters run at the panel rate,
- * so a 20 ms window spans at least one frame at any supported refresh. */
+/* Measure complete intervals between frame-counter edges. Counting whole frames in a fixed
+ * 20 ms window returned either two or three at 120 Hz, depending on the phase of the first read.
+ * This path runs when publishing the mode and on a diagnostic request, so yield between reads.
+ */
 extern "C" unsigned native_legacy_scanout_hz(void)
 {
     volatile uint32_t *ctl = scanoutCtl();
     if (!ctl) return 0;
-    const uint32_t left0 = scanoutWord(ctl, kIntfFrameCounter[0]);
-    const uint64_t start = mach_absolute_time();
-    IODelay(20000);
-    const uint32_t left1 = scanoutWord(ctl, kIntfFrameCounter[0]);
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
-    if (left1 == left0 || !ns) return 0;
-    const uint64_t frames = left1 - left0;
-    const uint64_t hz = (frames * 1000000000ull + ns / 2) / ns;
-    /* A panel never scans at thousands of frames a second; a value that large means the counters
-     * were read across a wrap or are not this display's, so report "unknown" instead. */
-    return (unsigned)(hz > 1000u ? 0u : hz);
+    constexpr uint32_t kIntervals = 8;
+    constexpr unsigned kNominalRates[] = {60, 120};
+    uint64_t timeout = 0;
+    nanoseconds_to_absolutetime(200000000ull, &timeout);
+    uint32_t previousFrame = scanoutWord(ctl, kIntfFrameCounter[0]);
+    uint64_t previousTime = mach_absolute_time();
+    const uint64_t start = previousTime;
+    uint32_t firstFrame = 0;
+    uint64_t firstEdge = 0;
+    uint64_t firstGap = 0;
+
+    for (;;) {
+        IOSleep(1);
+        const uint32_t frame = scanoutWord(ctl, kIntfFrameCounter[0]);
+        const uint64_t now = mach_absolute_time();
+        if (now - start >= timeout) return 0;
+
+        const uint64_t gap = now - previousTime;
+        if (frame - previousFrame == 1) {
+            const uint64_t edge = previousTime + gap / 2;
+            if (!firstEdge) {
+                firstFrame = frame;
+                firstEdge = edge;
+                firstGap = gap;
+            } else if (frame - firstFrame >= kIntervals) {
+                const uint32_t intervals = frame - firstFrame;
+                uint64_t ns = 0, errorNs = 0;
+                absolutetime_to_nanoseconds(edge - firstEdge, &ns);
+                absolutetime_to_nanoseconds((firstGap + gap + 1) / 2, &errorNs);
+                if (!ns || errorNs >= ns / 16) return 0;
+
+                const uint64_t scaled = intervals * 1000000000ull;
+                for (const unsigned nominal : kNominalRates) {
+                    if (scaled >= nominal * (ns - errorNs) && scaled <= nominal * (ns + errorNs)) {
+                        return nominal;
+                    }
+                }
+                const uint64_t hz = (scaled + ns / 2) / ns;
+                return hz <= 240 ? static_cast<unsigned>(hz) : 0;
+            }
+        }
+        previousFrame = frame;
+        previousTime = now;
+    }
 }
 
 /* The DSI hosts sit just above the MDP window, so they need their own mapping. Both hosts and the
