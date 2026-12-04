@@ -698,6 +698,9 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
     // every request with its answer, for the first few hundred; then a type's first one only
     static unsigned shown; const int type = rq->req_type; const bool first = type >= 0 && type < 256 && !(gLogged[type / 32] & (1u << (type % 32)));
     if (type >= 0 && type < 256) gLogged[type / 32] |= 1u << (type % 32);
+    // airportd polls this result repeatedly during a join. Keep the first reply, errors and
+    // the association completion event. Detailed Wi-Fi tracing keeps every poll available.
+    if (type == kAssociateResult && cmd == SIOCGA80211 && !e && !first && !gRxProfile) return e;
     const bool joinState = type == kAssociate || type == kAssociateResult || type == kAuthType || type == kState || type == kDisassociate;
     if (joinState) {
       nw_wifi_status current; visible_status(current);
