@@ -252,6 +252,7 @@ extern "C" void native_legacy_parent_complete_current_swap(void *);
 extern "C" void native_legacy_parent_display_dimensions(void *,uint32_t *,uint32_t *);
 extern "C" int native_legacy_parent_apply_state_request(void *,OriginalLegacyStateRequest *,bool);
 extern "C" void native_legacy_parent_create_default_surface(void *);
+extern "C" void native_legacy_api_power_observed(uint32_t,uint32_t,int);
 extern "C" void native_legacy_power_transition(bool);
 '''
     for slot, base in renames:
@@ -359,6 +360,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
                   '    void completeCurrentSwap() override {native_legacy_parent_complete_current_swap(this);}\n'
                   '    int applyStateRequest(OriginalLegacyStateRequest *request,bool powered) override {\n'
                   '        const int rc=native_legacy_parent_apply_state_request(this,request,powered);\n'
+                  '        if(request)native_legacy_api_power_observed(request->skipPowered,request->powered,rc);\n'
                   '        if(rc==0 && request && !request->skipPowered)native_legacy_power_transition(request->powered!=0);\n'
                   '        return rc;\n'
                   '    }\n'

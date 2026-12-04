@@ -540,6 +540,20 @@ extern "C" uint32_t native_legacy_surface_planes(OSObject *surface)
 }
 
 extern "C" bool tb710fu_backlight_power(bool on);
+extern "C" bool tb710fu_backlight_is_off(void);
+
+static uint64_t gApiPowerOff;
+static uint64_t gApiPowerOn;
+static uint64_t gApiPowerFailed;
+static uint64_t gApiPowerSkipped;
+
+extern "C" void native_legacy_api_power_observed(uint32_t skip, uint32_t powered, int status)
+{
+    uint64_t *counter = powered ? &gApiPowerOn : &gApiPowerOff;
+    if (status) counter = &gApiPowerFailed;
+    else if (skip) counter = &gApiPowerSkipped;
+    __atomic_fetch_add(counter, 1u, __ATOMIC_RELAXED);
+}
 
 namespace {
 volatile uintptr_t gBootScanoutVa = 0;
@@ -579,15 +593,15 @@ extern "C" void native_legacy_power_transition(bool on)
 {
     static int lastState = -1;
     const int next = on ? 1 : 0;
-    if (lastState == next) {
+    if (lastState == next && tb710fu_backlight_is_off() == !on) {
         return;
     }
-    lastState = next;
-    printf("TB710FU GopDisplay: pm transition -> %s\n", on ? "ON" : "OFF");
     if (!on) {
         tb710fu_gop_blank_now();
     }
-    (void)tb710fu_backlight_power(on);
+    const bool applied = tb710fu_backlight_power(on);
+    if (applied) lastState = next;
+    printf("TB710FU GopDisplay: pm transition -> %s applied=%u\n", on ? "ON" : "OFF", applied ? 1u : 0u);
 }
 
 extern "C" void native_legacy_registration_observed(IOService *display)
@@ -1325,6 +1339,11 @@ extern "C" void tb710fu_gop_display_report(void)
     /* What the panel and the controller actually latch, next to what the driver reported above. */
     native_legacy_report_vblank();
     native_legacy_report_panel_timing();
+    printf("TB710FU GopDisplay: api_power off=%llu on=%llu skipped=%llu failed=%llu\n",
+           (unsigned long long)__atomic_load_n(&gApiPowerOff, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&gApiPowerOn, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&gApiPowerSkipped, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&gApiPowerFailed, __ATOMIC_RELAXED));
     printf("TB710FU GopDisplay: swap validated=%u kicks=%u inflight=%u notready=%u nohead=%u "
            "latchbusy=%u fence=%u copy=%u blank=%u flips=%u latches=%u retires=%u slow=%u "
            "maxus=%u totalus=%u depth=%u\n",
