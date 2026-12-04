@@ -266,6 +266,43 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         '        native_aks_call(selector, (int32_t)rc);',
         1,
     )
+    # Wire the out-of-line structure output descriptor around the copy.
+    #
+    # IOUserClient::is_io_connect_method() builds this descriptor with
+    #   IOMemoryDescriptor::withAddressRange(ool_output, *ool_output_size, kIODirectionIn, current_task())
+    # so it is a kIOMemoryTypeVirtual descriptor over the *calling task's* memory and carries
+    # kIOMemoryAsReference. Only kernel_task descriptors get kIOMemoryAutoPrepare
+    # (IOGeneralMemoryDescriptor::initWithRanges); a user task's descriptor therefore arrives with
+    # _wireCount == 0. IOMemoryDescriptor::writeBytes() resolves segments through
+    # getPhysicalSegment(kIOMemoryMapperNone), which reaches
+    # IOGeneralMemoryDescriptor::dmaCommandOperation() and panics there with
+    # "IOGMD: not wired for the IODMACommand". The header contract for writeBytes is explicit that
+    # the descriptor must already be prepared, so prepare/complete it here and honour both results.
+    aks_writeout_anchor = (
+        '    if (args->structureOutputDescriptor) {\n'
+        '        if (n > args->structureOutputDescriptor->getLength()) return kIOReturnNoSpace;\n'
+        '        args->structureOutputDescriptor->writeBytes(0, data, n);\n'
+        '        args->structureOutputDescriptorSize = (uint32_t)n;\n'
+        '        return kIOReturnSuccess;\n'
+        '    }\n'
+    )
+    if patched_aks.count(aks_writeout_anchor) != 1:
+        raise SystemExit('NativeKeyStoreEvents.cpp writeOutput anchor changed')
+    patched_aks = patched_aks.replace(
+        aks_writeout_anchor,
+        '    if (args->structureOutputDescriptor) {\n'
+        '        if (n > args->structureOutputDescriptor->getLength()) return kIOReturnNoSpace;\n'
+        '        IOReturn wireResult = args->structureOutputDescriptor->prepare(kIODirectionIn);\n'
+        '        if (wireResult != kIOReturnSuccess) return wireResult;\n'
+        '        IOByteCount wrote = args->structureOutputDescriptor->writeBytes(0, data, n);\n'
+        '        args->structureOutputDescriptor->complete(kIODirectionIn);\n'
+        '        if (wrote != n) return kIOReturnNoSpace;\n'
+        '        args->structureOutputDescriptorSize = (uint32_t)n;\n'
+        '        return kIOReturnSuccess;\n'
+        '    }\n',
+        1,
+    )
+
     aks_cls_anchor = 'class AppleKeyStoreUserClient final : public IOUserClient {'
     if patched_aks.count(aks_cls_anchor) != 1:
         raise SystemExit('NativeKeyStoreEvents.cpp class anchor changed')
