@@ -21,6 +21,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#include <kern/clock.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -50,6 +51,21 @@ extern "C" {volatile int32_t native_battery_raw[10];}
 namespace {
 constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 560;
 constexpr char kChannel[] = "PMIC_RTR_ADSP_APPS";
+
+struct PowerSample {
+    Tb710fuBatterySnapshot readings;
+    uint32_t valid;
+    uint32_t cycle;
+    uint64_t time;
+};
+
+IOSimpleLock *gPowerSampleLock;
+PowerSample gPowerSample;
+
+bool hasSampleFields(uint32_t valid, uint32_t fields)
+{
+    return (valid & fields) == fields;
+}
 
 // One line per boot describing what the ADT says about the path this driver needs. Read-only.
 void survey()
@@ -140,6 +156,12 @@ class Tb710fuBattery : public IOPMPowerSource {
     void publish() {
         Tb710fuBatterySnapshot s = {};
         tb710fu_battmgr_snapshot(&bm, &s);
+        if (IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE)) {
+            const PowerSample sample = {s, bm.valid, bm.cycles_done, mach_absolute_time()};
+            IOSimpleLockLock(lock);
+            gPowerSample = sample;
+            IOSimpleLockUnlock(lock);
+        }
         setBatteryInstalled(s.present);
         if (s.external_known) {
             setExternalConnected(s.external);
@@ -318,6 +340,43 @@ OSDefineMetaClassAndStructors(Tb710fuBattery, IOPMPowerSource)
 // Called by Macos27Services.cpp before postModLoad (the constructor below is deferred, like the AES class).
 extern "C" void tb710fu_battery_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuBattery.cpp");
 
+extern "C" void tb710fu_battery_report(void)
+{
+    IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE);
+    if (!lock || !IOSimpleLockTryLock(lock)) {
+        printf("TB710FU power: PMIC GLINK sample unavailable\n");
+        return;
+    }
+    const PowerSample sample = gPowerSample;
+    IOSimpleLockUnlock(lock);
+    if (!sample.time) {
+        printf("TB710FU power: waiting for first PMIC GLINK refresh\n");
+        return;
+    }
+
+    uint64_t ageNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - sample.time, &ageNs);
+    const Tb710fuBatterySnapshot &s = sample.readings;
+    printf("TB710FU power: source=pmic-glink cycle=%u age_ms=%llu external=%d charging=%d\n",
+           sample.cycle, (unsigned long long)(ageNs / 1000000),
+           hasSampleFields(sample.valid, 1u << BmUsbOnline) ? s.external : -1,
+           hasSampleFields(sample.valid, (1u << BmUsbOnline) | (1u << BmStatus)) ? s.charging : -1);
+    if (hasSampleFields(sample.valid, (1u << BmPresent) | (1u << BmVoltage) | (1u << BmCurrent)) &&
+        s.present && s.voltage_mv > 0) {
+        printf("TB710FU power: battery_mv=%d battery_ma=%d battery_mw=%lld (negative=discharge)\n",
+               s.voltage_mv, s.current_ma, (long long)s.voltage_mv * s.current_ma / 1000);
+    } else {
+        printf("TB710FU power: battery sample unavailable\n");
+    }
+    if (hasSampleFields(sample.valid, (1u << BmUsbOnline) | (1u << BmUsbVoltage) | (1u << BmUsbCurrent)) &&
+        s.external && s.adapter_mv > 0) {
+        printf("TB710FU power: usb_mv=%d usb_ma=%d usb_mw=%lld\n",
+               s.adapter_mv, s.adapter_ma, (long long)s.adapter_mv * s.adapter_ma / 1000);
+    } else {
+        printf("TB710FU power: USB input sample unavailable\n");
+    }
+}
+
 extern "C" void tb710fu_battery_start(void)
 {
     uint32_t enabled = 0;
@@ -325,6 +384,7 @@ extern "C" void tb710fu_battery_start(void)
         printf("TB710FU battery: not requested (add battery=1)\n");
         return;
     }
+    __atomic_store_n(&gPowerSampleLock, IOSimpleLockAlloc(), __ATOMIC_RELEASE);
     survey();
     Tb710fuBattery *battery = OSTypeAlloc(Tb710fuBattery);
     if (!battery || !battery->init() || !battery->attach(IOService::getPlatform())) {
