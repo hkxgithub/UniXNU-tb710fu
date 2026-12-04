@@ -1,0 +1,25 @@
+--- a/dp_peer.c
++++ b/dp_peer.c
+@@ -419,10 +419,18 @@
+ 	RCU_LOCKDEP_WARN(!rcu_read_lock_held(),
+ 			 "ath12k dp peer find by peerid index called without rcu lock");
+ 
+-	if (!peer_id || peer_id >= ATH12K_DP_PEER_ID_INVALID)
+-		return NULL;
+-
+-	index = ath12k_dp_peer_get_peerid_index(dp, peer_id);
++	/* Peer ID zero is a valid index. The WCN7850 firmware re-maps a peer to
++	 * zero when it re-associates, and rejecting zero here drops every RX and
++	 * TX descriptor that names it, so the link only carries the unencrypted
++	 * EAPOL frames that take the slow path. Only ATH12K_DP_PEER_ID_INVALID
++	 * means "no peer".
++	 */
++	if (peer_id >= ATH12K_DP_PEER_ID_INVALID)
++		return NULL;
++
++	index = ath12k_dp_peer_get_peerid_index(dp, peer_id);
++	if (index >= MAX_DP_PEER_LIST_SIZE)
++		return NULL;
+ 
+ 	return rcu_dereference(dp_pdev->dp_hw->dp_peers[index]);
+ }
