@@ -512,10 +512,95 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
             raise SystemExit('NativeLegacyDisplay.cpp start patch anchor changed: ' + before.split('\n')[0])
         text = text.replace(before, after, 1)
 
+    # pl70: the display macOS actually reads is the 256-byte EDID that publishDisplayContainer()
+    # publishes as NativeDisplayEDID (and attachDisplayObject() copies to the IODisplay as
+    # IODisplayEDID); the 128-byte block GopDisplayStart.cpp sets on the provider is overwritten
+    # before CoreDisplay looks at it. That block described a derived CVT reduced-blanking timing
+    # (blanking 160 x 23) with the clock clamped to 0xffff once the boot-arg rate made it
+    # overflow, and it carried no range-limits descriptor at all, so macOS had no refresh span
+    # to offer and the size it reported was not the panel's.
+    #
+    # The panel's own Linux driver (SpendyYT/tb710fu-linux @ 4d04410,
+    # panel-nt36532-wqhd-dual-dsi-dsc.c) defines the only real mode: 3200x2000 at 120 Hz with
+    # htotal 3524 (front 276, sync 16, back 32) and vtotal 2260 (front 26, sync 2, back 232).
+    # The base block keeps the 60 Hz variant of those totals because 120 Hz needs 955.71 MHz,
+    # which the 16-bit clock field cannot hold; the high-refresh modes belong in the DisplayID
+    # section, which carries a 24-bit clock in kHz.
+    panel_patches = (
+        ('        // Detailed timing: the derived reduced-blanking timing of publishDisplayAttributes (blanking 160 x 23, sync 32 x 6, front 48 x 3).\n'
+         '        unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;\n'
+         '        const uint32_t hBlank=160,vBlank=23,hFront=48,hSync=32,vFront=3,vSync=6;\n'
+         '        uint64_t clock=(uint64_t)(width+hBlank)*(height+vBlank)*hz/10000;if(clock>0xffff)clock=0xffff;\n',
+         '        // Detailed timing: the panel\'s real totals. The 120 Hz variant needs a 955.71 MHz\n'
+         '        // pixel clock, which does not fit this 16-bit field, and the DPU is not driving 120 Hz\n'
+         '        // yet, so the base block names the 60 Hz variant of the same totals and the boot\n'
+         '        // argument is deliberately not consulted here.\n'
+         '        const uint32_t hFront=276,hSync=16,hBack=32,vFront=26,vSync=2,vBack=232;\n'
+         '        const uint32_t hBlank=hFront+hSync+hBack,vBlank=vFront+vSync+vBack;\n'
+         '        const unsigned baseHz=60;\n'
+         '        uint64_t clock=(uint64_t)(width+hBlank)*(height+vBlank)*baseHz/10000;if(clock>0xffff)clock=0xffff;\n'),
+        ('        d[8]=(uint8_t)hFront;d[9]=(uint8_t)hSync;d[10]=(uint8_t)((vFront&0xf)<<4|(vSync&0xf));d[11]=0;\n',
+         '        // Byte 11 carries the high bits: horizontal front porch 9-8 in 7-6, horizontal sync\n'
+         '        // 9-8 in 5-4, vertical front porch 5-4 in 3-2, vertical sync 5-4 in 1-0. The vertical\n'
+         '        // fields are only six bits wide (a four-bit low nibble above plus these two), so their\n'
+         '        // high part is value >> 4; shifting them by 8 as the horizontal fields are would drop\n'
+         '        // the top bit and report a front porch of 10 instead of 26.\n'
+         '        d[8]=(uint8_t)hFront;d[9]=(uint8_t)hSync;d[10]=(uint8_t)(((vFront&0xf)<<4)|(vSync&0xf));\n'
+         '        d[11]=(uint8_t)((((hFront>>8)&0x3)<<6)|(((hSync>>8)&0x3)<<4)|(((vFront>>4)&0x3)<<2)|((vSync>>4)&0x3));\n'),
+        ('        for(unsigned at=90;at<126;at+=18)edid[at+3]=0x10;   // dummy descriptors\n',
+         '        // Range limits (tag 0xfd). macOS reads the vertical span here to decide which refresh\n'
+         '        // rates it may offer; the original block had no range descriptor at all, only dummy\n'
+         '        // ones, so Display Settings had nothing to show but the single base timing.\n'
+         '        // Layout: tag, offset flags, min/max vertical, min/max horizontal, max clock / 10 MHz,\n'
+         '        // extended timing type, then padding.\n'
+         '        // The span is 48-60 Hz on purpose: the DPU still scans the mode the bootloader left\n'
+         '        // programmed, measured at 60.14 Hz, and this block must not promise a rate the\n'
+         '        // scanout cannot deliver. It widens to 120 only together with the DSI reprogram.\n'
+         '        edid[90]=0;edid[91]=0;edid[92]=0;edid[93]=0xfd;edid[94]=0;\n'
+         '        edid[95]=48;edid[96]=60;edid[97]=30;edid[98]=90;edid[99]=48;\n'
+         '        edid[100]=0x00;   // default GTF\n'
+         '        edid[101]=0x0a;\n'
+         '        for(unsigned i=102;i<108;++i)edid[i]=0x20;\n'
+         '        edid[108+3]=0x10;   // one dummy descriptor closes the block\n'),
+        # The timing element and the EDID must name the mode the DPU actually scans, not the rate the
+        # refresh tick was asked for. vsync= paces the tick; it does not reprogram the panel. v68's
+        # selector reported the boot-arg rate above an unchanged 60 Hz scanout and was reverted for
+        # that. native_legacy_scanout_hz() measures the real rate from the INTF frame counters, the
+        # same way breezeczz/UniXNU-caihong's padSelectRefresh() verifies its own mode switch.
+        ('    bool publishDisplayAttributes(uint32_t width,uint32_t height) {\n'
+         '        unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;\n',
+         '    bool publishDisplayAttributes(uint32_t width,uint32_t height) {\n'
+         '        // Measured, so this follows the panel if the scanout is ever reprogrammed.\n'
+         '        unsigned hz=native_legacy_scanout_hz();if(!hz || hz>240)hz=60;\n'),
+        ('        uint32_t hTotal=width+160,vTotal=height+23;\n',
+         '        uint32_t hTotal=width+324,vTotal=height+260;\n'),
+        ('        word(4,hTotal);word(8,width);word(12,32);word(16,80);word(20,48);word(28,1);\n',
+         '        word(4,hTotal);word(8,width);word(12,16);word(16,32);word(20,276);word(28,1);\n'),
+        ('        word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,hz<<16);\n',
+         '        word(36,vTotal);word(40,height);word(44,2);word(48,232);word(52,26);word(56,hz<<16);\n'),
+        # The DisplayID section keeps the container ID block only. A Type VII 120 Hz timing was
+        # written here in v68 and is deliberately not restored yet: the DPU still scans the mode the
+        # bootloader left programmed (measured 60.14 Hz from the INTF frame counters), so advertising
+        # a 120 Hz mode would name a mode the scanout cannot produce. v68's tier selector changed
+        # only the reported refresh and was reverted for exactly that reason. The fast mode needs the
+        # DSI link clock and DPU timing engine reprogrammed first, which is a separate change.
+        ('        x[0]=0x70;x[1]=0x20;x[2]=19;x[3]=0;x[4]=0;   // DisplayID 2.0 section: 19 bytes of data blocks\n'
+         '        x[5]=0x29;x[6]=0;x[7]=16;containerID(x+8);\n'
+         '        unsigned sum=0;for(unsigned i=1;i<24;++i)sum+=x[i];x[24]=(uint8_t)(0x100-(sum&0xff));\n',
+         '        x[0]=0x70;x[1]=0x20;x[2]=19;x[3]=0;x[4]=0;   // DisplayID 2.0 section: 19 bytes of data blocks\n'
+         '        x[5]=0x29;x[6]=0;x[7]=16;containerID(x+8);\n'
+         '        unsigned sum=0;for(unsigned i=1;i<24;++i)sum+=x[i];x[24]=(uint8_t)(0x100-(sum&0xff));\n'),
+    )
+    for before, after in panel_patches:
+        if text.count(before) != 1:
+            raise SystemExit('NativeLegacyDisplay.cpp panel patch anchor changed: ' + before.split('\n')[0])
+        text = text.replace(before, after, 1)
+
     layout_patches = (
         ('extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);\n',
          'extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);\n'
-         'extern "C" uint64_t native_legacy_surface_base_offset(OSObject *);\n'),
+         'extern "C" uint64_t native_legacy_surface_base_offset(OSObject *);\n'
+         'extern "C" unsigned native_legacy_scanout_hz(void);\n'),
         ('        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
          '        uint64_t allocation=native_legacy_surface_allocation(surface);\n',
          '        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'

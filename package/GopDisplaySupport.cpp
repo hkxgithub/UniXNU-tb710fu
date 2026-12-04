@@ -747,6 +747,22 @@ constexpr unsigned kScanoutWaitPollUs = 250;
  * which is exactly the behaviour before this change. */
 constexpr unsigned kScanoutGiveUpAfter = 8;
 
+/* The DSI hosts are their own blocks, above the MDP window. From the SM8650 device tree:
+ * mdss_dsi0 at 0xae94000 and mdss_dsi1 at 0xae96000, 0x2000 apart, 0x400 each. caihong reads the
+ * same three words on the same SoC, so the offsets here are its offsets unchanged. */
+constexpr uint64_t kDsiHostBase = 0x0ae94000ull;
+constexpr uint32_t kDsiHostBytes = 0x2400u;
+constexpr uint32_t kDsiHostStride = 0x2000u;
+/* Host timing, double buffered: (lines - 1) in the high half, (hTotal - 1) in the low half. */
+constexpr uint32_t kDsiVideoTiming = 0x2cu;
+/* Both links read 0x3 here once the host is out of reset and driving its lanes. */
+constexpr uint32_t kDsiLinkReady = 0x4u;
+/* INTF frame size in pixels, written by the DPU when it latches a mode. caihong reads and writes
+ * this same pair (0x3600c / 0x3700c from 0xae00000) as lines * hTotal when it changes the panel's
+ * vertical period, which is why it is the word that tells us the latched mode rather than the
+ * configured one. */
+constexpr uint32_t kIntfFrameSize[2] = {0x3500cu, 0x3600cu};
+
 volatile uint32_t *gScanoutCtl;
 uint32_t gScanoutCounter[2];
 bool gScanoutCounterValid;
@@ -809,6 +825,91 @@ extern "C" bool native_legacy_prepare_scanout(void)
     gScanoutCounter[1] = scanoutWord(ctl, kIntfFrameCounter[1]);
     if (++gScanoutMisses >= kScanoutGiveUpAfter) gScanoutDisabled = true;
     return true;
+}
+
+/* The rate the DPU is really scanning, measured from the INTF frame counters rather than taken
+ * from the boot argument that paces the refresh tick. The two differ: vsync= asks the tick for a
+ * cadence, while the panel keeps scanning whatever mode the bootloader programmed. Publishing the
+ * requested rate as the mode's rate is what made the v68 tier selector look effective while the
+ * scanout never changed, so the display attributes report this measurement instead.
+ *
+ * Returns 0 when the window is unavailable or the counters do not move, which the caller reads as
+ * "not known" and falls back to 60. One sample is enough here: the counters run at the panel rate,
+ * so a 20 ms window spans at least one frame at any supported refresh. */
+extern "C" unsigned native_legacy_scanout_hz(void)
+{
+    volatile uint32_t *ctl = scanoutCtl();
+    if (!ctl) return 0;
+    const uint32_t left0 = scanoutWord(ctl, kIntfFrameCounter[0]);
+    const uint64_t start = mach_absolute_time();
+    IODelay(20000);
+    const uint32_t left1 = scanoutWord(ctl, kIntfFrameCounter[0]);
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+    if (left1 == left0 || !ns) return 0;
+    const uint64_t frames = left1 - left0;
+    const uint64_t hz = (frames * 1000000000ull + ns / 2) / ns;
+    /* A panel never scans at thousands of frames a second; a value that large means the counters
+     * were read across a wrap or are not this display's, so report "unknown" instead. */
+    return (unsigned)(hz > 1000u ? 0u : hz);
+}
+
+/* The DSI hosts sit just above the MDP window, so they need their own mapping. Both hosts and the
+ * two interface blocks are read because the frame counters say what the panel is doing, while these
+ * say what the controller was told to do: the difference between the two is the whole defect. */
+static volatile uint32_t *dsiHostWindow(void)
+{
+    static volatile uint32_t *window = nullptr;
+    static bool tried = false;
+    if (tried) return window;
+    tried = true;
+    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
+        kDsiHostBase, kDsiHostBytes, kIODirectionIn);
+    if (!desc) return nullptr;
+    IOMemoryMap *map = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
+    desc->release();
+    if (!map) return nullptr;
+    /* Leaked with the scanout window, for the same reason. */
+    window = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+    return window;
+}
+
+extern "C" void native_legacy_report_panel_timing(void)
+{
+    const unsigned measured = native_legacy_scanout_hz();
+    /* The boot argument is what the driver *asked* for; measured_hz is what the panel does. */
+    unsigned requested = 0;
+    PE_parse_boot_argn("vsync", &requested, sizeof(requested));
+    printf("TB710FU GopDisplay: panel measured_hz=%u boot_vsync=%u\n", measured, requested);
+
+    /* Reading an unpowered DSI block faults the interconnect, so probe only while the interface
+     * frame counter is demonstrably advancing. */
+    if (!measured) {
+        printf("TB710FU GopDisplay: panel timing skipped, no advancing frame counter\n");
+        return;
+    }
+    volatile uint32_t *ctl = scanoutCtl();
+    if (ctl) {
+        /* Frame size in pixels per interface, as the DPU latched it. */
+        const uint32_t leftPixels = scanoutWord(ctl, kIntfFrameSize[0]);
+        const uint32_t rightPixels = scanoutWord(ctl, kIntfFrameSize[1]);
+        printf("TB710FU GopDisplay: intf frame_pixels left=%u right=%u\n", leftPixels, rightPixels);
+    }
+    volatile uint32_t *dsi = dsiHostWindow();
+    if (!dsi) {
+        printf("TB710FU GopDisplay: panel timing unavailable, DSI window not mapped\n");
+        return;
+    }
+    /* These are DSI link timing words, not display raster: the panel is DSC compressed, so the
+     * host counts compressed lines and bytes, which do not equal the 3200x2000 pixel grid. They are
+     * printed to identify the mode the bootloader latched, nothing more. */
+    for (unsigned link = 0; link < 2; ++link) {
+        const uint32_t base = kDsiHostStride * link;
+        const uint32_t timing = scanoutWord(dsi, base + kDsiVideoTiming);
+        const uint32_t ready = scanoutWord(dsi, base + kDsiLinkReady);
+        printf("TB710FU GopDisplay: dsi%u link_timing=%08x link_lines=%u link_htotal=%u ready=%u\n",
+               link, timing, (timing >> 16) + 1u, (timing & 0xffffu) + 1u, ready & 0x3u);
+    }
 }
 
 extern "C" void native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t bytes)
@@ -1051,6 +1152,8 @@ extern "C" void tb710fu_gop_display_report(void)
            (unsigned long long)gVsyncObs[0], (unsigned long long)gVsyncObs[1],
            (unsigned long long)gVsyncObs[2], (unsigned long long)gVsyncObs[3],
            (unsigned long long)gVsyncObs[4], (unsigned long long)gVsyncObs[5]);
+    /* What the panel and the controller actually latch, next to what the driver reported above. */
+    native_legacy_report_panel_timing();
     printf("TB710FU GopDisplay: swap validated=%u kicks=%u inflight=%u notready=%u nohead=%u "
            "latchbusy=%u fence=%u copy=%u blank=%u flips=%u latches=%u retires=%u slow=%u "
            "maxus=%u totalus=%u depth=%u\n",
