@@ -35,6 +35,7 @@ archives = [
   "build-tb710fu-a750.py",
   "build-tb710fu-power.py",
   "build-tb710fu-adsp.py",
+  "build-tb710fu-audio.py",
   "build-tb710fu-input.py",
   "build-tb710fu-wifi.py",
   "build-tb710fu-bt.py",

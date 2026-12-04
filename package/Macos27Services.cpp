@@ -14,6 +14,8 @@ extern "C" void tb710fu_aes_meta_init(void) __asm__("__GLOBAL__sub_I_NativeAES.c
 extern "C" void tb710fu_battery_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuBattery.cpp") __attribute__((weak_import));
 extern "C" void tb710fu_battery_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_adsp_probe(void) __attribute__((weak_import));
+extern "C" void tb710fu_audio_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuAudioService.cpp") __attribute__((weak_import));
+extern "C" void tb710fu_audio_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpufreq_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_ethernet_probe(void) __attribute__((weak_import));
 extern "C" void tb710fu_wifi_probe(void) __attribute__((weak_import));
@@ -77,6 +79,12 @@ extern "C" void native_tb710fu_services_start(void)
     }
     if (tb710fu_battery_meta_init) {
         tb710fu_battery_meta_init();
+    }
+    /* Tb710fuAudioService's metaclass constructor is deferred by the archive
+     * recipe, so the AudioDevice user client can only be registered here, ahead
+     * of postModLoad: a class whose metaclass is missing cannot be matched. */
+    if (tb710fu_audio_meta_init) {
+        tb710fu_audio_meta_init();
     }
     OSReturn status = OSMetaClass::postModLoad(handle);
     if (status != kOSReturnSuccess) {
@@ -159,6 +167,14 @@ extern "C" void native_tb710fu_services_start(void)
      * ahead of the battery so the PMIC GLINK channel can register before open. */
     if (tb710fu_adsp_probe) {
         tb710fu_adsp_probe();
+    }
+
+    /* Audio: reads audio=1..4 boot-arg. 1/2 run the host-side self test, 3 writes
+     * the AW88461 ACF profiles over GENI I2C, 4 builds the full AudioReach graph
+     * over the GPR client the ADSP probe just registered. Every level fails closed
+     * on its own, so an unset boot argument leaves the amps untouched. */
+    if (tb710fu_audio_start) {
+        tb710fu_audio_start();
     }
 
     /* Battery: reads battery=1 boot-arg and registers Tb710fuBattery (IOPMPowerSource)
