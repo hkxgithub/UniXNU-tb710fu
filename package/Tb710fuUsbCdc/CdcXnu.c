@@ -57,6 +57,10 @@ extern int tb710fu_shell_stat(const char *path)
  * megabytes and only their tail carries the newest ones. */
 extern int tb710fu_shell_tail(const char *args)
     __attribute__((weak_import));
+/* Per-thread CPU accounting: "ps" prints a thread count but never says which
+ * thread burned the time. */
+extern int tb710fu_shell_threads(const char *args)
+    __attribute__((weak_import));
 /* IOKit side: Macos27Services.cpp owns the registry plane. */
 extern void tb710fu_ioreg_dump(const char *filter)
     __attribute__((weak_import));
@@ -134,7 +138,9 @@ static char gRxLine[192];
 static char gRxArg[160];
 static unsigned gRxLen;
 /* Pending verb: 1=edl, 2=reboot, 3=bootloader, 4=recovery, 5=ps,
- * 6=help, 7=ls, 8=cat, 9=stat, 10=ioreg, 11=disp, 12=frame, 13=gpu. */
+ * 6=help, 7=ls, 8=cat, 9=stat, 10=ioreg, 11=disp, 12=frame, 13=gpu,
+ * 14=bl, 15=input, 16=wifi, 17=type, 18=cpu, 19=tail, 20=power, 21=cores,
+ * 22=threads. */
 static unsigned gPendingCmd;
 
 static const char *gStage;
@@ -705,6 +711,7 @@ static void cdc_commit_log(void *context, uint64_t end)
  *   cat <path> -> up to 4096 bytes of a regular file
  *   stat <path>-> size, mode, uid, gid, type of a path
  *   ioreg <s>  -> IORegistry services whose name or class contains <s>
+ *   threads <pid> -> per-thread user/system time, run state and wait hint
  * The read-only verbs never touch the reset path: they answer on COM5 and fall
  * back to the poll loop exactly like ps, so a typo cannot reboot the board.
  * Only the first token is case-folded; everything after it keeps its case,
@@ -725,7 +732,8 @@ static unsigned cdc_verb(const char *verb)
     static const char *const names[] = {
         NULL, "edl", "reboot", "bootloader", "recovery", "ps",
         "help", "ls", "cat", "stat", "ioreg", "disp", "frame", "gpu",
-        "bl", "input", "wifi", "type", "cpu", "tail", "power", "cores"
+        "bl", "input", "wifi", "type", "cpu", "tail", "power", "cores",
+        "threads"
     };
     for (unsigned id = 1u; id < sizeof(names) / sizeof(names[0]); ++id) {
         const char *name = names[id];
@@ -913,6 +921,7 @@ static void cdc_shell_help(void)
     cdc_log("TB710FU SHELL:   input           Touchscreen and PMIC keys status\n");
     cdc_log("TB710FU SHELL:   power           measured battery and USB input power\n");
     cdc_log("TB710FU SHELL:   cores           CPU idle, timer and scheduler counters\n");
+    cdc_log("TB710FU SHELL:   threads <pid>   per-thread user/system time and wait state\n");
     cdc_log("TB710FU SHELL:   edl             3 s hands-free EDL reset\n");
     cdc_log("TB710FU SHELL:   reboot          PSCI SYSTEM_RESET\n");
     cdc_log("TB710FU SHELL:   bootloader      reboot into the bootloader\n");
@@ -1034,6 +1043,15 @@ static void cdc_exec_pending_cmd(void)
             row[length] = '\n';
             tb710fu_cdc_log_tap_append(row, length + 1);
         }
+        return;
+    } else if (cmd == 22u) {
+        if (!tb710fu_shell_threads) {
+            cdc_log("TB710FU SHELL: threads unavailable\n");
+            return;
+        }
+        const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
+        if (!arg) { cdc_log("TB710FU SHELL: threads needs a pid\n"); return; }
+        (void)tb710fu_shell_threads(arg);
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;

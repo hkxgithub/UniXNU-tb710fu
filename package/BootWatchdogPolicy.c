@@ -13,6 +13,21 @@
 #include <sys/uio.h>
 #include <sys/dirent.h>
 #include <pexpert/pexpert.h>
+/* Per-thread CPU accounting for the "threads" shell verb. bsd_kern.c already
+ * serves fill_taskthreadlist()/fill_taskthreadinfo() to proc_info, and both run
+ * under task_lock with no Z_WAITOK allocation, so they are safe from the CDC
+ * worker. task_findtid()/thread_get_block_hint() are the same pair
+ * kern_sysctl.c uses to report a block hint, and thread.h only exposes
+ * struct thread itself under MACH_KERNEL_PRIVATE, which a BSD translation unit
+ * does not define: the wait state has to come through the accessor. */
+#include <sys/bsdtask_info.h>
+#include <kern/task.h>
+#include <kern/thread.h>
+/* thread.h only pulls this in under MACH_KERNEL_PRIVATE (it needs the enum for
+ * struct thread's block_hint field), but the enum itself has no such guard and
+ * thread_get_block_hint() hands one back as a uint32_t. Including it directly is
+ * what lets the wait column be spelled out instead of printed as a raw number. */
+#include <kern/block_hint.h>
 
 /* vnode_if.h keeps this behind XNU_KERNEL_PRIVATE, which MakeInc.def defines
  * for the kernel build. A second identical prototype costs nothing and keeps
@@ -1154,3 +1169,208 @@ tb710fu_shell_stat(const char *path)
            (unsigned)va.va_fsid, (unsigned long long)va.va_fileid);
     return 0;
 }
+
+/* Per-thread CPU accounting, the one thing "ps" cannot answer: it prints a
+ * thread count but never says which thread burned the time, so a stalled
+ * launchd or a spinning kext thread is indistinguishable from an idle one.
+ *
+ * Everything here is the pair of helpers bsd/kern/bsd_kern.c already exports
+ * to proc_info. fill_taskthreadlist() walks task->threads under task_lock and
+ * hands back the system-wide thread ids; fill_taskthreadinfo() walks the same
+ * list again to fill one proc_threadinfo_internal, which is where the
+ * user_time/system_time pairs from THREAD_BASIC_INFO land. Neither allocates,
+ * so the CDC worker can call them.
+ *
+ * The wait state needs one extra hop: struct thread is only defined under
+ * MACH_KERNEL_PRIVATE (thread.h), which this translation unit does not set, so
+ * thread->wait_event is not reachable by name. kern_sysctl.c solves the same
+ * problem with task_findtid() + thread_get_block_hint(), which is what this
+ * does; task_findtid() returns a referenced thread that must be released.
+ *
+ * The id array is file static for the same reason the ls/cat buffers are: one
+ * worker calls this at a time, and a fixed 512-byte array has no failure path
+ * that could leak a page. */
+#define TB710FU_SHELL_THREAD_MAX 64
+
+static uint64_t gShellThreadIds[TB710FU_SHELL_THREAD_MAX];
+
+static const char *
+shell_thread_state(int run_state)
+{
+    switch (run_state) {
+    case TH_STATE_RUNNING:
+        return "running";
+    case TH_STATE_STOPPED:
+        return "stopped";
+    case TH_STATE_WAITING:
+        return "waiting";
+    case TH_STATE_UNINTERRUPTIBLE:
+        return "uninterruptible";
+    case TH_STATE_HALTED:
+        return "halted";
+    default:
+        return "unknown";
+    }
+}
+
+/* Short names for block_hint_t (osfmk/kern/block_hint.h). Only the hints that
+ * show up in a boot log are spelled out; the paging and exclave tails are
+ * collapsed because a 192-byte console line cannot hold them and they never
+ * point at a userspace stall. */
+static const char *
+shell_thread_wait(uint32_t hint)
+{
+    switch (hint) {
+    case kThreadWaitNone:
+        return "-";
+    case kThreadWaitKernelMutex:
+        return "kernel-mutex";
+    case kThreadWaitPortReceive:
+        return "port-receive";
+    case kThreadWaitPortSetReceive:
+        return "portset-receive";
+    case kThreadWaitPortSend:
+        return "port-send";
+    case kThreadWaitPortSendInTransit:
+        return "port-send-in-transit";
+    case kThreadWaitSemaphore:
+        return "semaphore";
+    case kThreadWaitKernelRWLockRead:
+        return "kernel-rwlock-read";
+    case kThreadWaitKernelRWLockWrite:
+        return "kernel-rwlock-write";
+    case kThreadWaitKernelRWLockUpgrade:
+        return "kernel-rwlock-upgrade";
+    case kThreadWaitUserLock:
+        return "user-lock";
+    case kThreadWaitPThreadMutex:
+        return "pthread-mutex";
+    case kThreadWaitPThreadRWLockRead:
+        return "pthread-rwlock-read";
+    case kThreadWaitPThreadRWLockWrite:
+        return "pthread-rwlock-write";
+    case kThreadWaitPThreadCondVar:
+        return "pthread-condvar";
+    case kThreadWaitParkedWorkQueue:
+        return "parked-workqueue";
+    case kThreadWaitWorkloopSyncWait:
+        return "workloop-sync";
+    case kThreadWaitOnProcess:
+        return "on-process";
+    case kThreadWaitSleepWithInheritor:
+        return "sleep-with-inheritor";
+    case kThreadWaitEventlink:
+        return "eventlink";
+    case kThreadWaitCompressor:
+        return "compressor";
+    case kThreadWaitParkedBoundWorkQueue:
+        return "parked-bound-workqueue";
+    case kThreadWaitPageBusy:
+    case kThreadWaitPLReqInProgress:
+    case kThreadWaitPagerReady:
+    case kThreadWaitPagingActivity:
+    case kThreadWaitMappingInProgress:
+    case kThreadWaitMemoryBlocked:
+    case kThreadWaitPagingInProgress:
+    case kThreadWaitPageInThrottle:
+        return "paging";
+    case kThreadWaitExclaveCore:
+    case kThreadWaitExclaveKit:
+    case kThreadWaitVMEntryExclEvent:
+    case kThreadWaitVMEntrySharedEvent:
+    case kThreadWaitVMEntryKUnwireEvent:
+        return "exclave";
+    default:
+        return "other";
+    }
+}
+
+/* "threads <pid>" -> one line per thread. Times are milliseconds: the raw
+ * nanosecond values from fill_taskthreadinfo() do not fit the console line
+ * alongside the tid and the name, and millisecond resolution is what makes a
+ * CPU hog obvious. */
+int
+tb710fu_shell_threads(const char *args)
+{
+    int pid = 0;
+    if (args == NULL || args[0] == '\0') {
+        printf("TB710FU THREADS: needs a pid\n");
+        return EINVAL;
+    }
+    const char *cursor = args;
+    while (*cursor == ' ') ++cursor;
+    if (*cursor < '0' || *cursor > '9') {
+        printf("TB710FU THREADS: needs a numeric pid\n");
+        return EINVAL;
+    }
+    while (*cursor >= '0' && *cursor <= '9') {
+        if (pid > 100000) {
+            printf("TB710FU THREADS: pid out of range\n");
+            return EINVAL;
+        }
+        pid = pid * 10 + (int)(*cursor - '0');
+        ++cursor;
+    }
+    if (pid <= 0) {
+        printf("TB710FU THREADS: needs a pid\n");
+        return EINVAL;
+    }
+    proc_t p = proc_find(pid);
+    if (p == PROC_NULL) {
+        printf("TB710FU THREADS: pid %d not found\n", pid);
+        return ESRCH;
+    }
+    task_t task = proc_task(p);
+    if (task == TASK_NULL) {
+        printf("TB710FU THREADS: pid %d has no task\n", pid);
+        proc_rele(p);
+        return ESRCH;
+    }
+    char name[32];
+    name[0] = '\0';
+    proc_name(pid, name, (int)sizeof(name));
+    const int total = get_numthreads(task);
+    const int bytes = fill_taskthreadlist(task, gShellThreadIds,
+                                          TB710FU_SHELL_THREAD_MAX, TRUE);
+    int listed = bytes > 0 ? bytes / (int)sizeof(uint64_t) : 0;
+    if (listed > TB710FU_SHELL_THREAD_MAX) {
+        listed = TB710FU_SHELL_THREAD_MAX;
+    }
+    printf("TB710FU THREADS: pid=%d name=%s thr=%d listed=%d\n", pid, name,
+           total, listed);
+    for (int i = 0; i < listed; ++i) {
+        struct proc_threadinfo_internal info;
+        memset(&info, 0, sizeof(info));
+        if (fill_taskthreadinfo(task, gShellThreadIds[i], TRUE, &info, NULL,
+                                NULL) != 0) {
+            printf("TB710FU THREADS: tid=%llu gone\n",
+                   (unsigned long long)gShellThreadIds[i]);
+            continue;
+        }
+        uint32_t hint = kThreadWaitNone;
+        thread_t thread = task_findtid(task, gShellThreadIds[i]);
+        if (thread != THREAD_NULL) {
+            hint = thread_get_block_hint(thread);
+            thread_deallocate(thread);
+        }
+        char thread_name[MAXTHREADNAMESIZE];
+        memcpy(thread_name, info.pth_name, sizeof(thread_name));
+        thread_name[sizeof(thread_name) - 1] = '\0';
+        printf("TB710FU THREADS: tid=%llu ut=%llums st=%llums state=%s "
+               "wait=%s pri=%d name=%s\n",
+               (unsigned long long)gShellThreadIds[i],
+               (unsigned long long)(info.pth_user_time / 1000000ull),
+               (unsigned long long)(info.pth_system_time / 1000000ull),
+               shell_thread_state(info.pth_run_state),
+               shell_thread_wait(hint), (int)info.pth_curpri,
+               thread_name[0] != '\0' ? thread_name : "-");
+    }
+    if (total > listed) {
+        printf("TB710FU THREADS: omitted=%d (cap %d)\n", total - listed,
+               TB710FU_SHELL_THREAD_MAX);
+    }
+    printf("TB710FU THREADS: end\n");
+    proc_rele(p);
+    return 0;
+}
+
