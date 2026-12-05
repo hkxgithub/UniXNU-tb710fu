@@ -272,13 +272,24 @@ static void *kernel(void *unused)
   }
   return NULL;
 }
-static void power_waits_for_selection(void)
+static void power_request(unsigned state)
 {
   u8 bytes[96]; struct nw_control_builder builder; struct nw_control_view view;
   event_begin(&builder, bytes, sizeof(bytes), NW_CONTROL_POWER_REQUEST);
-  assert(!nw_control_put_u32(&builder, NW_CONTROL_ATTR_OPERSTATE, 1));
+  assert(!nw_control_put_u32(&builder, NW_CONTROL_ATTR_OPERSTATE, state));
   assert(!nw_control_decode(bytes, builder.length, &view));
   assert(!nw_supplicant_request(supplicant, &view));
+}
+/* Enabling the radio must never tear down a live association: macOS rewrites
+ * power on every settings change, and the old frontend answered every power
+ * request with DISCONNECT. */
+static void power_on_keeps_the_link(void)
+{
+  power_request(1);
+  assert(supplicant->wpa_state == WPA_COMPLETED);
+  assert(!supplicant->disconnected);
+  /* Turning the radio off still has to release the association. */
+  power_request(0);
   assert(supplicant->disconnected && supplicant->wpa_state == WPA_DISCONNECTED);
 }
 static void check(void *unused, void *unused2)
@@ -295,12 +306,12 @@ static void check(void *unused, void *unused2)
            !os_memcmp(supplicant->current_ssid->bssid, ap, ETH_ALEN));
     if (open_network) {
       assert(!ptk_installs && !gtk_installs && !m2_seen && !m4_seen && !rekey_seen && authorized);
-      power_waits_for_selection();
+      power_on_keeps_the_link();
       passed = 1; eloop_terminate(); return;
     }
     assert(ptk_installs == 1 && gtk_installs == 2 && m2_seen == 1 && m4_seen == 2 && rekey_seen == 1);
     assert(!wrong_key_reports);
-    power_waits_for_selection();
+    power_on_keeps_the_link();
     passed = 1; eloop_terminate(); return;
   }
   eloop_register_timeout(0, 1000, check, NULL, NULL);

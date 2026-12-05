@@ -111,9 +111,18 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
   }
   case NW_CONTROL_POWER_REQUEST: {
     uint32_t state;
-    if (!nw_control_get_u32(event, NW_CONTROL_ATTR_OPERSTATE, &state))
-      // Radio power does not select a network. Settings/wifid owns selection.
+    if (nw_control_get_u32(event, NW_CONTROL_ATTR_OPERSTATE, &state)) break;
+    if (!state) {
+      /* Off really means off: drop the association and stop the SME. */
       result = fixed_command(supplicant, "DISCONNECT");
+    } else if (supplicant->wpa_state == WPA_DISCONNECTED || supplicant->wpa_state == WPA_INACTIVE) {
+      /* Enabling the radio must not tear down a live connection. Only an idle
+       * supplicant that still holds a profile is nudged back into service. */
+      result = supplicant->current_ssid ? fixed_command(supplicant, "REASSOCIATE") : 0;
+    } else {
+      /* Already scanning, associating or connected: nothing to do. */
+      result = 0;
+    }
     break;
   }
   }
