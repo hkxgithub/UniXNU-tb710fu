@@ -1,18 +1,4 @@
-Subject: [PATCH] tb710fu: use watchdogd's orderly exit when its backend is absent
-
-On macOS 27.3 (26C5035r), the installed watchdogd UUID is
-3258367c-791c-38d8-89c8-b5de978b556e. The v91 crash reports BRK #1 at image
-offset 0xc948 and its registers point to the matching service-lookup error.
-The exact executable (SHA-256 78bdcbdf831850a49ff9d50859b1f608482f6ad8c57a4c078fad134a99f52565)
-executed that trap in an instruction model with system APIs substituted.
-With the guest indicator, the same missing-service branch slept and exited
-zero. Both service-present branches preserved their original outcomes.
-
-The SIP-protected launchd service ignores the stored disable override and
-rejects bootout. Honor disable-watchdogd=1 at the sysctl boundary for only the
-valid signed 26C5035r watchdogd CodeDirectory. The board-wide device-tree
-property and its value for other callers remain unchanged. Preserve the
-older exit guard for unmatched watchdogd revisions and early failures.
+Subject: [PATCH] tb710fu: do not arm a kernel panic for watchdogd's backend-less exit
 
 pl45b (run 45563220726) reached a full WindowServer + loginwindow userspace
 and then panicked at pid 262:
@@ -145,68 +131,3 @@ index b5633e4..3e1f4a2 100644
  	if (panic_on_crash_disabled) {
  		printf("panic-on-crash disabled via boot-arg\n");
  		return false;
-diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
---- a/bsd/kern/hvg_sysctl.c
-+++ b/bsd/kern/hvg_sysctl.c
-@@ -30,6 +30,13 @@
- #include <libkern/libkern.h>
- #include <kern/hvg_hypercall.h>
- #include <stdbool.h>
-+
-+#if defined(__arm64__) && defined(XNU_TB710FU_MACOS27_SERVICES) && XNU_TB710FU_MACOS27_SERVICES
-+#include <pexpert/pexpert.h>
-+#include <sys/codesign.h>
-+#include <sys/proc.h>
-+#include <sys/vm.h>
-+#endif
- 
- /* Translate hypercall error code to syscall error code */
- static int
-@@ -132,6 +139,33 @@
- 	return SYSCTL_OUT(req, &uuid, sizeof(uuid));
- }
- 
-+#if defined(__arm64__) && defined(XNU_TB710FU_MACOS27_SERVICES) && XNU_TB710FU_MACOS27_SERVICES
-+/* macOS 27.3 (26C5035r) watchdogd handles an absent watchdog service by
-+ * exiting normally in its guest path. Only the validated CodeDirectory
-+ * observed taking that path receives the compatibility value. */
-+static bool
-+tb710fu_watchdogd_missing_backend(struct proc *p)
-+{
-+	static const uint8_t watchdogd_cdhash[CS_CDHASH_LEN] = {
-+		0x0d, 0x78, 0xad, 0x0a, 0x03, 0xcd, 0xd2, 0x3e, 0x9c, 0x8d,
-+		0x86, 0x15, 0x29, 0x22, 0x47, 0xd1, 0x6e, 0x25, 0xa4, 0x67,
-+	};
-+	unsigned int enabled = 0;
-+	if (p == NULL || p != current_proc() ||
-+	    !PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled)) ||
-+	    enabled != 1u) {
-+		return false;
-+	}
-+	uint64_t flags = 0;
-+	if (proc_csflags(p, &flags) != 0 || (flags & CS_VALID) == 0) {
-+		return false;
-+	}
-+	struct cs_blob *blob = csproc_get_blob(p);
-+	const uint8_t *cdhash = blob != NULL ? csblob_get_cdhash(blob) : NULL;
-+	return cdhash != NULL && memcmp(cdhash, watchdogd_cdhash, sizeof(watchdogd_cdhash)) == 0;
-+}
-+#endif
-+
- static int
- sysctl_vmm_present(__unused struct sysctl_oid *oidp,
-     __unused void *arg1, __unused int arg2, struct sysctl_req *req)
-@@ -144,6 +178,13 @@
- #elif defined(__x86_64__)
- 	extern boolean_t cpuid_vmm_present(void);
- 	vmm_present = cpuid_vmm_present();
-+#endif
-+
-+#if defined(__arm64__) && defined(XNU_TB710FU_MACOS27_SERVICES) && XNU_TB710FU_MACOS27_SERVICES
-+	if (!vmm_present && tb710fu_watchdogd_missing_backend(req->p)) {
-+		vmm_present = 1;
-+		printf("TB710FU boot-policy: watchdogd using missing-backend exit path\n");
-+	}
- #endif
- 
- 	vmm_present = !!vmm_present;
