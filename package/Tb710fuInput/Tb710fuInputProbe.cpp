@@ -1034,6 +1034,8 @@ void touch_loop(void)
     uint16_t pointerX = 0u;
     uint16_t pointerY = 0u;
     uint8_t reportBuf[TB710FU_NVT_POINT_REPORT_BYTES];
+    uint64_t warmPollTicks = 0, lastContact = 0;
+    nanoseconds_to_absolutetime(250000000ull, &warmPollTicks);
 
     while (!gStop) {
         if (tb710fu_backlight_is_off()) {
@@ -1045,6 +1047,7 @@ void touch_loop(void)
                 touch_submit(nullptr, 0);
             }
             waitForLift = false;
+            lastContact = 0;
             IOSleep(100);
             continue;
         }
@@ -1175,7 +1178,15 @@ void touch_loop(void)
                         frames, count, reportBuf[0], reportBuf[1], reportBuf[2],
                         reportBuf[3], reportBuf[4], reportBuf[5]);
         }
-        IOSleep(count > 0 ? 1 : 16);
+        const uint64_t now = mach_absolute_time();
+        if (count > 0) {
+            lastContact = now;
+            IOSleep(1);
+        } else {
+            // A following tap can arrive before the next display frame. Return to the
+            // ordinary idle poll after the gesture burst ends.
+            IOSleep(lastContact && now - lastContact < warmPollTicks ? 8 : 16);
+        }
     }
     TB710FU_LOG("touch: loop ended\n");
     thread_terminate(current_thread());
