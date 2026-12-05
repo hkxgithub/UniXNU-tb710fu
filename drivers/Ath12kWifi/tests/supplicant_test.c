@@ -9,11 +9,17 @@
 #include "drivers/driver.h"
 #include "wpa_supplicant_i.h"
 #include "config_ssid.h"
+/* Declared here because wpa_supplicant/config.h and src/utils/config.h share
+ * the CONFIG_H guard and the include path picks the utility header first. */
+struct wpa_config;
+struct wpa_ssid *wpa_config_get_network(struct wpa_config *config, int id);
 #include "nw_control_client.h"
 #include "nw_supplicant_frontend.h"
 #include <assert.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static const u8 station[6] = {2,1,2,3,4,5}, ap[6] = {2,6,7,8,9,10};
 static const u8 ssid[] = "offline-wpa";
@@ -26,7 +32,19 @@ static struct wpa_ptk ptk;
 static u8 anonce[32], gtk[16], group2[16], message3[512];
 static size_t message3_length;
 static struct wpa_supplicant *supplicant;
-static int passed, open_network, wrong_password;
+static int passed, open_network, wrong_password, autoselect;
+
+/* The host has no airportd, no preferences plist and no keychain, so the
+ * autoselect test supplies the two system answers through the seams the
+ * production build leaves NULL. */
+static const char *test_preferred_ssid(void)
+{
+  return (const char *)ssid;
+}
+static const char *test_passphrase(const char *ssid_name)
+{
+  return os_strcmp(ssid_name, (const char *)ssid) ? NULL : (const char *)password;
+}
 
 /* The test replaces only socket opening, retaining the production client. */
 struct nw_control_client *nw_control_client_open(void)
@@ -199,6 +217,9 @@ static void *kernel(void *unused)
     case NW_CONTROL_AUTHENTICATE: break;
     case NW_CONTROL_ASSOCIATE: {
       uint32_t cipher, akm;
+      size_t bssid_length; const u8 *bssid = nw_control_get(&request, NW_CONTROL_ATTR_BSSID, &bssid_length);
+      /* Whoever installed the profile, the SME must aim at the AP it saw. */
+      assert(bssid && bssid_length == ETH_ALEN && !os_memcmp(bssid, ap, ETH_ALEN));
       assert(!nw_control_get_u32(&request, NW_CONTROL_ATTR_PAIRWISE_CIPHER, &cipher));
       assert(!nw_control_get_u32(&request, NW_CONTROL_ATTR_AKM, &akm));
       assert(open_network ? (cipher == 0 && akm == 0) :
@@ -223,6 +244,12 @@ static void *kernel(void *unused)
     struct nw_control_builder b; u8 event_bytes[1024];
     switch (operation) {
     case NW_CONTROL_INFO:
+      /* In autoselect mode nobody sends a join: the radio turning on is the only
+       * trigger, which is exactly the boot situation this change fixes.  The
+       * generation bump belongs to that join event, so it is skipped here too -
+       * otherwise every later event would be newer than the session the driver
+       * learnt from the INFO reply and the frontend would drop it as stale. */
+      if (autoselect) break;
       generation++;
       event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_JOIN_REQUEST);
       assert(!nw_control_put(&b, NW_CONTROL_ATTR_SSID, ssid, sizeof(ssid) - 1));
@@ -236,7 +263,11 @@ static void *kernel(void *unused)
     case NW_CONTROL_SCAN:
       {
         size_t bytes; const u8 *frequencies = nw_control_get(&request, NW_CONTROL_ATTR_SCAN_FREQUENCIES, &bytes);
-        assert(open_network ? bytes == 0 : (frequencies && bytes == 4 && WPA_GET_LE32(frequencies) == 5180));
+        /* A Settings join pins the frequency the kernel chose; the profile
+         * autoselect installs has no such hint, so upstream scans every
+         * channel, which is the behaviour that lets it find the AP after boot. */
+        if (autoselect) assert(bytes == 0);
+        else assert(open_network ? bytes == 0 : (frequencies && bytes == 4 && WPA_GET_LE32(frequencies) == 5180));
       }
       event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_SCAN_DONE); send_packet(&b); break;
     case NW_CONTROL_AUTHENTICATE: {
@@ -280,6 +311,37 @@ static void power_request(unsigned state)
   assert(!nw_control_decode(bytes, builder.length, &view));
   assert(!nw_supplicant_request(supplicant, &view));
 }
+/* The boot state this change exists for: the radio is on, the supplicant holds
+ * no profile at all, and the system store names the network the user joined
+ * before.  Turning the radio on must select it without any Settings request. */
+static void autoselect_start(void *unused, void *unused2)
+{
+  (void)unused; (void)unused2;
+  assert(!wpa_config_get_network(supplicant->conf, 0));
+  assert(supplicant->wpa_state == WPA_INACTIVE || supplicant->wpa_state == WPA_DISCONNECTED);
+  /* The shipped daemon has both seams NULL, so this is the production path: it
+   * must ask the system store, find no frameworks on the host, and give up
+   * without installing anything or crashing. */
+  {
+    const char *(*saved_ssid)(void) = nw_supplicant_preferred_ssid;
+    const char *(*saved_key)(const char *) = nw_supplicant_passphrase_source;
+    nw_supplicant_preferred_ssid = NULL; nw_supplicant_passphrase_source = NULL;
+    assert(nw_supplicant_autoselect(supplicant) != 0);
+    assert(!wpa_config_get_network(supplicant->conf, 0));
+    nw_supplicant_preferred_ssid = saved_ssid; nw_supplicant_passphrase_source = saved_key;
+  }
+  power_request(1);
+  /* The frontend installed exactly one profile, from the system answers. */
+  struct wpa_ssid *installed = wpa_config_get_network(supplicant->conf, 0);
+  assert(installed && !installed->next);
+  assert(!installed->disabled);
+  assert(installed->ssid_len == sizeof(ssid) - 1 &&
+         !os_memcmp(installed->ssid, ssid, sizeof(ssid) - 1));
+  assert(installed->key_mgmt & WPA_KEY_MGMT_PSK);
+  assert(installed->psk_set);
+  /* It is the selected profile, so upstream drives the association itself. */
+  assert(supplicant->current_ssid == installed);
+}
 /* Enabling the radio must never tear down a live association: macOS rewrites
  * power on every settings change, and the old frontend answered every power
  * request with DISCONNECT. */
@@ -288,6 +350,11 @@ static void power_on_keeps_the_link(void)
   power_request(1);
   assert(supplicant->wpa_state == WPA_COMPLETED);
   assert(!supplicant->disconnected);
+  /* A second ON must not rebuild the profile the live link is using. */
+  struct wpa_ssid *installed = wpa_config_get_network(supplicant->conf, 0);
+  assert(installed && !installed->next);
+  power_request(1);
+  assert(supplicant->wpa_state == WPA_COMPLETED);
   /* Turning the radio off still has to release the association. */
   power_request(0);
   assert(supplicant->disconnected && supplicant->wpa_state == WPA_DISCONNECTED);
@@ -302,8 +369,17 @@ static void check(void *unused, void *unused2)
       passed = 1; eloop_terminate(); return;
     }
     assert(supplicant->wpa_state == WPA_COMPLETED);
-    assert(supplicant->current_ssid && supplicant->current_ssid->bssid_set &&
-           !os_memcmp(supplicant->current_ssid->bssid, ap, ETH_ALEN));
+    /* A Settings join pins the BSSID the kernel chose; the profile autoselect
+     * installs carries only an SSID, so the BSSID is whatever upstream's SME
+     * selected from the scan results - here the single AP it can see. */
+    if (autoselect) {
+      /* An autoselected profile carries no BSSID; the BSSID that matters is
+       * the one upstream's SME chose, asserted on the ASSOCIATE request. */
+      assert(supplicant->current_ssid && !supplicant->current_ssid->bssid_set);
+    } else {
+      assert(supplicant->current_ssid && supplicant->current_ssid->bssid_set &&
+             !os_memcmp(supplicant->current_ssid->bssid, ap, ETH_ALEN));
+    }
     if (open_network) {
       assert(!ptk_installs && !gtk_installs && !m2_seen && !m4_seen && !rekey_seen && authorized);
       power_on_keeps_the_link();
@@ -326,6 +402,11 @@ static void timeout(void *unused, void *unused2)
 int main(int argc, char **argv)
 {
   assert(argc == 3); open_network = !strcmp(argv[2], "open"); wrong_password = !strcmp(argv[2], "wrong");
+  autoselect = !strcmp(argv[2], "autoselect");
+  if (autoselect) {
+    nw_supplicant_preferred_ssid = test_preferred_ssid;
+    nw_supplicant_passphrase_source = test_passphrase;
+  }
   int sockets[2]; assert(!socketpair(AF_UNIX, SOCK_DGRAM, 0, sockets));
   user_fd = sockets[0]; kernel_fd = sockets[1];
   int wake_fd = dup(user_fd); assert(wake_fd >= 0);
@@ -338,6 +419,7 @@ int main(int argc, char **argv)
   interface.ifname = "en0"; interface.driver = "sheng"; interface.confname = argv[1];
   supplicant = wpa_supplicant_add_iface(global, &interface, NULL); assert(supplicant);
   eloop_register_timeout(0, 1000, check, NULL, NULL);
+  if (autoselect) eloop_register_timeout(0, 100000, autoselect_start, NULL, NULL);
   eloop_register_timeout(12, 0, timeout, NULL, NULL);
   wpa_supplicant_run(global);
   eloop_cancel_timeout(check, NULL, NULL); eloop_cancel_timeout(timeout, NULL, NULL);
@@ -346,7 +428,21 @@ int main(int argc, char **argv)
   assert(send(wake_fd, "x", 1, 0) == 1);
   pthread_join(thread, NULL); close(kernel_fd); close(wake_fd);
   assert(passed);
+  /* The runner passes only the three original modes, so the boot scenario runs
+   * here as a child of this same binary: no profile, radio on, system answers
+   * supplied through the seams. */
+  if (!autoselect && !wrong_password) {
+    pid_t child = fork(); assert(child >= 0);
+    if (!child) {
+      char *arguments[] = {argv[0], argv[1], "autoselect", NULL};
+      execv(argv[0], arguments);
+      _exit(127);
+    }
+    int status = 0; assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && !WEXITSTATUS(status));
+  }
   if (wrong_password) puts("supplicant: actual wrong passphrase produces an invalid M2 MIC; AP rejection reaches upstream WRONG_KEY decision and native failure report; no keys installed or port authorized passed");
+  else if (autoselect) puts("supplicant: radio-on with no configured profile selects the system preferred SSID and its passphrase, then the original SME scans, associates, and completes the four-way handshake passed");
   else if (open_network) puts("supplicant: original open-network scan/auth/assoc and authorized port, pinned BSSID, no key/EAPOL installation passed");
   else puts("supplicant: original scan/auth/assoc, pinned BSSID, passphrase PBKDF2, four-way handshake, PTK/GTK, group rekey, MIC rejection, stale-generation rejection, M3 replay without reinstall, wrong-key notification passed");
   return 0;
