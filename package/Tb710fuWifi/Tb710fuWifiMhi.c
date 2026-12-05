@@ -15,9 +15,10 @@ int tb710fu_wifi_mhi_open(Tb710fuWifiMhi *m, const Tb710fuWifiMhiIo *io)
     /* On WCN7850 hardware (v42 probe: reglen=0x100, bhi=0x100, bhie=0x224), MHIREGLEN reports only
      * the core MHI register block length (0x100); BHI and BHIe sit immediately after it inside BAR0.
      * Bound BHI/BHIe against the BAR0 MHI window (0x10000), not against MHIREGLEN. */
+    const uint32_t window_bytes = 0x10000u;
     const int good = m->reglen >= 0x100u && m->reglen <= 0x100000u &&
-                     m->bhi >= 0x100u && m->bhi + TB710FU_WIFI_MHI_BHI_ERRCODE + 4u <= 0x10000u &&
-                     m->bhie >= 0x100u && m->bhie + TB710FU_WIFI_MHI_BHIE_TXVECSTATUS + 4u <= 0x10000u &&
+                     m->bhi >= 0x100u && m->bhi <= window_bytes - TB710FU_WIFI_MHI_BHI_ERRCODE - 4u &&
+                     m->bhie >= 0x100u && m->bhie <= window_bytes - TB710FU_WIFI_MHI_BHIE_TXVECSTATUS - 4u &&
                      !(m->bhi & 3u) && !(m->bhie & 3u);
     if (!good) {
         m->phase = TB710FU_WIFI_MHI_FAILED;
