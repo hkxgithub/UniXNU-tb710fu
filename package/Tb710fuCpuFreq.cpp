@@ -43,6 +43,8 @@ constexpr uint32_t kRegDomainState = 0x20;
 constexpr uint32_t kRegL3Vote = 0x90;
 constexpr uint32_t kRegDcvsCtrl = 0xb0;
 constexpr uint32_t kRegFreqLut = 0x100;
+// Qualcomm EPSS VOLT_LUT, low 12 bits in mV (Linux v6.13 qcom-cpufreq-hw.c).
+constexpr uint32_t kRegVoltLut = 0x200;
 constexpr uint32_t kRegPerfState = 0x320;
 constexpr unsigned kLutEntries = 40;
 constexpr uint32_t kXoKHz = 19200;
@@ -648,4 +650,17 @@ extern "C" void tb710fu_cpufreq_report(void) {
            gDomain[3].votedKHz / 1000u, gCurBusyPm[3] / 10u,
            gL3.votedKHz / 1000u,
            gDdr.ready ? 1u : 0u, gDdr.curLevel, gDdr.votesOk, gDdr.votesFail);
+    unsigned targetMv[kDomains] = {};
+    if (gLock && IOLockTryLock(gLock)) {
+        for (unsigned d = 0; d < kDomains; ++d) {
+            const Window &w = gDomain[d];
+            if (w.va && w.votedKHz && w.voted >= 0 && static_cast<unsigned>(w.voted) < w.rawRows &&
+                (rd32(w.va, kRegEnable) & 1u)) {
+                targetMv[d] = rd32(w.va, kRegVoltLut + 4u * static_cast<unsigned>(w.voted)) & 0xfffu;
+            }
+        }
+        IOLockUnlock(gLock);
+    }
+    printf("TB710FU cpufreq: opp_target_mv d0=%u d1=%u d2=%u d3=%u (0=unavailable)\n",
+           targetMv[0], targetMv[1], targetMv[2], targetMv[3]);
 }

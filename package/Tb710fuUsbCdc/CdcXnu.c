@@ -78,6 +78,8 @@ extern void tb710fu_backlight_report(void)
     __attribute__((weak_import));
 extern void tb710fu_battery_report(void)
     __attribute__((weak_import));
+extern unsigned armcpu_stats_row(unsigned index, char *row, unsigned size)
+    __attribute__((weak_import));
 extern void tb710fu_wifi_cdc_command(const char *arg)
     __attribute__((weak_import));
 /* ShengUfs's read-only survey of the display's SMMU bank (boot-arg sheng-dpu=2) fills
@@ -723,7 +725,7 @@ static unsigned cdc_verb(const char *verb)
     static const char *const names[] = {
         NULL, "edl", "reboot", "bootloader", "recovery", "ps",
         "help", "ls", "cat", "stat", "ioreg", "disp", "frame", "gpu",
-        "bl", "input", "wifi", "type", "cpu", "tail", "power"
+        "bl", "input", "wifi", "type", "cpu", "tail", "power", "cores"
     };
     for (unsigned id = 1u; id < sizeof(names) / sizeof(names[0]); ++id) {
         const char *name = names[id];
@@ -910,6 +912,7 @@ static void cdc_shell_help(void)
     cdc_log("TB710FU SHELL:   bl [off|on|N]   SY7758 backlight status or control\n");
     cdc_log("TB710FU SHELL:   input           Touchscreen and PMIC keys status\n");
     cdc_log("TB710FU SHELL:   power           measured battery and USB input power\n");
+    cdc_log("TB710FU SHELL:   cores           CPU idle, timer and scheduler counters\n");
     cdc_log("TB710FU SHELL:   edl             3 s hands-free EDL reset\n");
     cdc_log("TB710FU SHELL:   reboot          PSCI SYSTEM_RESET\n");
     cdc_log("TB710FU SHELL:   bootloader      reboot into the bootloader\n");
@@ -1018,6 +1021,19 @@ static void cdc_exec_pending_cmd(void)
     } else if (cmd == 20u) {
         if (tb710fu_battery_report) tb710fu_battery_report();
         else cdc_log("TB710FU SHELL: power unavailable\n");
+        return;
+    } else if (cmd == 21u) {
+        if (!armcpu_stats_row) {
+            cdc_log("TB710FU SHELL: cores unavailable\n");
+            return;
+        }
+        char row[384];
+        for (unsigned i = 0; i < 33; ++i) {
+            const unsigned length = armcpu_stats_row(i, row, sizeof(row));
+            if (!length || length >= sizeof(row)) break;
+            row[length] = '\n';
+            tb710fu_cdc_log_tap_append(row, length + 1);
+        }
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
