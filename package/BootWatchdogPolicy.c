@@ -90,11 +90,15 @@ clean_stale_network_interfaces(proc_t p, user_addr_t scratch)
  * Two separate defects keep the saved network from coming back by itself:
  *
  *  1. The Tb710fuEthernet -> Tb710fuWifiNet migration left the en0
- *     NetworkService typed as "Ethernet". NetworkInterfaces.plist already names
- *     en0 as IEEE80211 / Wi-Fi, so configd rebuilds a correct service once the
- *     stale preferences.plist is gone. That is the same repair this file already
- *     applies to NetworkInterfaces.plist, and it has to run before launchd
- *     because configd rewrites the file from memory afterwards.
+ *     NetworkService typed as something configd does not accept. configd's
+ *     _SCNetworkInterfaceCreateWithEntity() only descends into the AirPort
+ *     branch when the stored Type value is "Ethernet"; anything else, including
+ *     the "Wi-Fi" and "IEEE80211" this file wrote in earlier revisions, reaches
+ *     the "if unknown interface" path and the service is dropped. The value
+ *     configd itself writes for a Wi-Fi interface is therefore Type = Ethernet
+ *     with Hardware = AirPort, and that is what this repair now restores. It
+ *     has to run before launchd because configd rewrites the file from memory
+ *     afterwards.
  *
  *  2. airportd auto-joins by walking PreferredOrder in
  *     com.apple.airport.preferences.plist. The list is empty here because every
@@ -241,14 +245,25 @@ boot_policy_saved_ssid(const char *data, size_t len, char *ssid, size_t cap)
  * deleting the file did not help because configd rewrote the same stale shape
  * from its own cache.
  *
- * The value stored here is SCNetworkInterfaceType, and for a Wi-Fi interface
- * that constant is "IEEE80211", not "Wi-Fi". NetworkInterfaces.plist already
- * names en0 as IEEE80211, so the two stores disagreed and configd adopted
- * neither: it kept the stale Ethernet service and built a second en0 service
- * beside it. Writing IEEE80211 into every AirPort service makes them agree.
+ * The stored value is the SCNetworkInterfaceType *key*, not the resolved type.
+ * configd's _SCNetworkInterfaceCreateWithEntity() reads kSCPropNetInterfaceType
+ * and only descends into the AirPort branch when that value is "Ethernet":
+ *
+ *     if (CFEqual(ifType, kSCValNetInterfaceTypeEthernet)) {
+ *         ... entity_hardware == AirPort -> kSCNetworkInterfaceTypeIEEE80211
+ *     }
+ *
+ * Any other value falls through to "if unknown interface" and the function
+ * returns NULL, so the whole service is dropped. "IEEE80211" is only the
+ * resolved SCNetworkInterfaceType that configd derives at run time; it is never
+ * written to disk. Two earlier attempts got this wrong: deleting the file let
+ * configd rebuild the same stale shape, and writing "IEEE80211" (or "Wi-Fi")
+ * made configd discard the service entirely. The correct shape is the one
+ * configd itself writes for a Wi-Fi interface: Type = Ethernet + Hardware =
+ * AirPort, which is also what NetworkInterfaces.plist already agrees with.
  *
  * configd can leave more than one service for en0 (the stale one plus the one
- * it built later), so every AirPort service is retyped, not just the first.
+ * it built later), so every AirPort service is repaired, not just the first.
  * The value is matched by walking from the Hardware key to its Type key rather
  * than by searching for a whole line, because the plist is rewritten by configd
  * with different indentation on different boots. */
@@ -295,12 +310,12 @@ repair_wifi_service(proc_t p, user_addr_t scratch)
     static const char hardware_key[] = "<key>Hardware</key>";
     static const char airport_tag[] = "<string>AirPort</string>";
     static const char type_key[] = "<key>Type</key>";
-    static const char ieee_tag[] = "<string>IEEE80211</string>";
-    /* Values seen in the field: the original Ethernet, and the "Wi-Fi" this
-     * repair wrote before the stored constant was known. */
+    static const char ethernet_tag[] = "<string>Ethernet</string>";
+    /* Values seen in the field: the "Wi-Fi" and "IEEE80211" this repair wrote
+     * before the stored key was known. Both make configd drop the service. */
     static const char *const wrong_tags[] = {
-        "<string>Ethernet</string>",
         "<string>Wi-Fi</string>",
+        "<string>IEEE80211</string>",
     };
     const size_t hardware_key_len = sizeof(hardware_key) - 1;
     const size_t airport_len = sizeof(airport_tag) - 1;
@@ -340,13 +355,13 @@ repair_wifi_service(proc_t p, user_addr_t scratch)
         }
         edits[edit_count].at = (size_t)(value - gBootPolicySource);
         edits[edit_count].old_len = old_len;
-        edits[edit_count].text = ieee_tag;
-        edits[edit_count].text_len = sizeof(ieee_tag) - 1;
+        edits[edit_count].text = ethernet_tag;
+        edits[edit_count].text_len = sizeof(ethernet_tag) - 1;
         ++edit_count;
         cursor = value + old_len;
     }
     if (!edit_count) {
-        printf("TB710FU boot-policy: every AirPort service is already typed IEEE80211\n");
+        printf("TB710FU boot-policy: every AirPort service already stores the Ethernet key\n");
         return;
     }
     size_t out_len = len;
@@ -381,7 +396,7 @@ repair_wifi_service(proc_t p, user_addr_t scratch)
         printf("TB710FU boot-policy: preferences.plist write failed, stale service kept\n");
         return;
     }
-    printf("TB710FU boot-policy: typed %zu AirPort service(s) as IEEE80211 (%zu bytes)\n",
+    printf("TB710FU boot-policy: restored the Ethernet key on %zu AirPort service(s) (%zu bytes)\n",
            edit_count, dst);
 }
 
