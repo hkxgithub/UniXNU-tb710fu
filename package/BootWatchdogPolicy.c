@@ -315,37 +315,49 @@ seed_preferred_order(proc_t p, user_addr_t scratch)
         printf("TB710FU boot-policy: airport preferences larger than this repair reads\n");
         return;
     }
-    const char *at = boot_policy_find(gBootPolicySource, prefs_len, "PreferredOrder</key>");
+    const char *key = "<key>PreferredOrder</key>";
+    const char *at = boot_policy_find(gBootPolicySource, prefs_len, key);
     if (!at) {
         printf("TB710FU boot-policy: airport preferences carry no PreferredOrder key\n");
         return;
     }
-    const size_t seen = (size_t)(at - gBootPolicySource);
-    const char *value = boot_policy_find(at, prefs_len - seen, "<array");
-    if (!value) {
-        printf("TB710FU boot-policy: airport preferences carry no array after PreferredOrder\n");
+    const char *end = gBootPolicySource + prefs_len;
+    const char *empty = at + strlen(key);
+    while (empty < end && (*empty == ' ' || *empty == '\t' || *empty == '\n' || *empty == '\r')) {
+        ++empty;
+    }
+    const char *empty_tag = "<array/>";
+    const size_t empty_len = strlen(empty_tag);
+    if ((size_t)(end - empty) < empty_len || memcmp(empty, empty_tag, empty_len) != 0) {
+        printf("TB710FU boot-policy: preferred order has no empty array to seed\n");
         return;
     }
-    /* "<array" is six bytes, so the tag ends at value[5]; an empty list is
-     * "<array/>" and a filled one is "<array>". */
-    if (value[6] != '/') {
-        printf("TB710FU boot-policy: preferred order for \"%s\" already populated\n", ssid);
-        return;
-    }
-    const char *empty = value;
-    char insert[96];
-    size_t used = 0;
     const char *open_tag = "<array><string>";
     const char *close_tag = "</string></array>";
-    memcpy(insert + used, open_tag, strlen(open_tag));
-    used += strlen(open_tag);
-    memcpy(insert + used, ssid, ssid_len);
-    used += ssid_len;
+    // Each byte of the ASCII bplist key expands to at most five XML bytes.
+    char insert[sizeof("<array><string></string></array>") + (sizeof(ssid) - 1) * 5];
+    size_t used = strlen(open_tag);
+    memcpy(insert, open_tag, used);
+    for (size_t i = 0; i < ssid_len; ++i) {
+        const unsigned char c = (unsigned char)ssid[i];
+        if (c < ' ' || c > '~') {
+            printf("TB710FU boot-policy: saved Wi-Fi name is outside the supported ASCII range\n");
+            return;
+        }
+        const char *entity = c == '&' ? "&amp;" : c == '<' ? "&lt;" : c == '>' ? "&gt;" : NULL;
+        if (entity) {
+            const size_t entity_len = strlen(entity);
+            memcpy(insert + used, entity, entity_len);
+            used += entity_len;
+        } else {
+            insert[used++] = (char)c;
+        }
+    }
     memcpy(insert + used, close_tag, strlen(close_tag));
     used += strlen(close_tag);
 
     const size_t head = (size_t)(empty - gBootPolicySource);
-    const size_t tail_at = head + strlen("<array/>");
+    const size_t tail_at = head + empty_len;
     if (tail_at > prefs_len || head + used + (prefs_len - tail_at) > sizeof(gBootPolicyTarget)) {
         printf("TB710FU boot-policy: airport preferences too large to repair\n");
         return;
