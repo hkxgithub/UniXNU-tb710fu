@@ -695,17 +695,17 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        const bool half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));\n',
          '        const bool half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));\n'
          '        const bool directScanout=directOn && !half && !gpuBypass && !latchRequest;\n'
-         '        const bool retryingDirectFence=directScanout && fenceFor==request && fenceSince!=0;\n'
-         '        if(!gpuBypass && !retryingDirectFence && !native_legacy_prepare_scanout()) {\n'
+         '        if(!gpuBypass && !directScanout && !native_legacy_prepare_scanout()) {\n'
          '            native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
          '        }\n'
          '        noteSurface(surface,memory);\n'),
         ('        if(directOn && !half && !gpuBypass && !latchRequest) {\n'
          '            if(!gpuWrote(request)) {transferred=true;return;}\n',
          '        if(directScanout) {\n'
-         '            // Re-check the fence on its timer without consuming another DPU frame boundary.\n'
+         '            // Sample the fence before waiting on DPU so outstanding rendering does not\n'
+         '            // consume a display boundary or delay the first fence query.\n'
          '            if(!gpuWrote(request)) {transferred=true;return;}\n'
-         '            if(retryingDirectFence && !native_legacy_prepare_scanout()) {\n'
+         '            if(!native_legacy_prepare_scanout()) {\n'
          '                native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
          '            }\n'),
         ('            if(slot>=0) {\n'
