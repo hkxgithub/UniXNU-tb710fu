@@ -119,9 +119,10 @@ unsigned gFramePct = 35;
 IOLock *gLock = nullptr;
 unsigned gStarted = 0;
 volatile uint32_t gStage = 0;
-volatile uint32_t gGovChanges[kDomains];
-volatile uint32_t gGovMeanMHz[kDomains];
-volatile uint32_t gGovMeanBusy[kDomains];
+uint64_t gGovWindowNs;
+uint32_t gGovChanges[kDomains];
+uint32_t gGovMeanMHz[kDomains];
+uint32_t gGovMeanBusy[kDomains];
 volatile uint32_t gFrameWindows = 0;
 volatile uint32_t gCurBusyPm[kDomains];
 
@@ -410,7 +411,7 @@ void governorThread(void *, wait_result_t) {
     native_adreno_fences(&submits, &retired);
 
     uint64_t winNs = 0;
-    uint64_t khzNs[kDomains] = {};
+    uint64_t mhzNs[kDomains] = {};
     uint64_t busyNs[kDomains] = {};
     uint32_t changes[kDomains] = {};
     bool fastPoll = false;
@@ -472,13 +473,18 @@ void governorThread(void *, wait_result_t) {
             }
             if (d > 0 && busy[d] > maxPBusy) maxPBusy = busy[d];
 
+            // Attribute the elapsed interval to the vote in effect before this update.
+            mhzNs[d] += static_cast<uint64_t>(l.khz[cur[d]] / 1000u) * ns;
+            busyNs[d] += busy[d] * ns;
             unsigned want = l.count - 1;
             if (busy[d] < 650) {
                 const uint64_t need = static_cast<uint64_t>(l.khz[cur[d]]) * busy[d] * 145 / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
-            if (framing) {
+            // A GPU submission can boost a CPU domain doing work for the frame.
+            // An idle domain does not need a frame floor.
+            if (framing && busy[d] != 0) {
                 const unsigned floorPct = (d > 0 && busy[d] >= 150) ? (gFramePct > 65u ? gFramePct : 65u) : gFramePct;
                 while (want + 1 < l.count &&
                        static_cast<uint64_t>(l.khz[want]) * 100 < static_cast<uint64_t>(l.khz[l.count - 1]) * floorPct) {
@@ -506,8 +512,6 @@ void governorThread(void *, wait_result_t) {
             } else {
                 down[d] = 0;
             }
-            khzNs[d] += static_cast<uint64_t>(l.khz[cur[d]]) / 1000 * ns;
-            busyNs[d] += busy[d] * ns / 10;
         }
         fastPoll = framing || maxPBusy >= 350;
 
@@ -544,6 +548,18 @@ void governorThread(void *, wait_result_t) {
                 }
             }
         }
+        if (winNs >= 10000000000ull) {
+            gGovWindowNs = winNs;
+            for (unsigned d = 0; d < kDomains; ++d) {
+                gGovChanges[d] = changes[d];
+                gGovMeanMHz[d] = static_cast<uint32_t>(mhzNs[d] / winNs);
+                gGovMeanBusy[d] = static_cast<uint32_t>(busyNs[d] / winNs / 10u);
+                changes[d] = 0;
+                mhzNs[d] = 0;
+                busyNs[d] = 0;
+            }
+            winNs = 0;
+        }
         IOLockUnlock(gLock);
 
         // CPU-side LLCC (SH0) + LPDDR5X (MC0) + ACV RPMh BCM dynamic voting (after WCN rails settle).
@@ -578,18 +594,6 @@ void governorThread(void *, wait_result_t) {
                     downDdr = 0u;
                 }
             }
-        }
-
-        if (winNs >= 10000000000ull) {
-            for (unsigned d = 0; d < kDomains; ++d) {
-                gGovChanges[d] = changes[d];
-                gGovMeanMHz[d] = static_cast<uint32_t>(khzNs[d] / winNs);
-                gGovMeanBusy[d] = static_cast<uint32_t>(busyNs[d] / winNs);
-                changes[d] = 0;
-                khzNs[d] = 0;
-                busyNs[d] = 0;
-            }
-            winNs = 0;
         }
     }
 }
@@ -651,8 +655,14 @@ extern "C" void tb710fu_cpufreq_report(void) {
            gL3.votedKHz / 1000u,
            gDdr.ready ? 1u : 0u, gDdr.curLevel, gDdr.votesOk, gDdr.votesFail);
     unsigned targetMv[kDomains] = {};
+    uint64_t windowNs = 0;
+    uint32_t meanMHz[kDomains] = {}, meanBusy[kDomains] = {}, changes[kDomains] = {};
     if (gLock && IOLockTryLock(gLock)) {
+        windowNs = gGovWindowNs;
         for (unsigned d = 0; d < kDomains; ++d) {
+            meanMHz[d] = gGovMeanMHz[d];
+            meanBusy[d] = gGovMeanBusy[d];
+            changes[d] = gGovChanges[d];
             const Window &w = gDomain[d];
             if (w.va && w.votedKHz && w.voted >= 0 && static_cast<unsigned>(w.voted) < w.rawRows &&
                 (rd32(w.va, kRegEnable) & 1u)) {
@@ -663,4 +673,12 @@ extern "C" void tb710fu_cpufreq_report(void) {
     }
     printf("TB710FU cpufreq: opp_target_mv d0=%u d1=%u d2=%u d3=%u (0=unavailable)\n",
            targetMv[0], targetMv[1], targetMv[2], targetMv[3]);
+    if (windowNs) {
+        printf("TB710FU cpufreq: window_ms=%llu mean_vote_mhz=%u/%u/%u/%u "
+               "mean_peak_core_busy_pct=%u/%u/%u/%u vote_changes=%u/%u/%u/%u\n",
+               static_cast<unsigned long long>(windowNs / 1000000u),
+               meanMHz[0], meanMHz[1], meanMHz[2], meanMHz[3],
+               meanBusy[0], meanBusy[1], meanBusy[2], meanBusy[3],
+               changes[0], changes[1], changes[2], changes[3]);
+    }
 }
