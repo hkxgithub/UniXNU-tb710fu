@@ -234,13 +234,17 @@ boot_policy_saved_ssid(const char *data, size_t len, char *ssid, size_t cap)
 }
 
 /* The saved network service for en0 was created while the interface was still
- * Tb710fuEthernet, so it is typed Ethernet in preferences.plist even though
- * NetworkInterfaces.plist already names en0 as IEEE80211 / Wi-Fi. configd treats
- * preferences.plist as authoritative, so airportd never sees a Wi-Fi service and
- * therefore never auto-joins. Dropping the stale file is the same repair this
- * file already applies to NetworkInterfaces.plist: configd rebuilds the service
- * from the interface description on the next boot, and that description is
- * already correct. */
+ * Tb710fuEthernet, so its Interface dictionary says Type = Ethernet even though
+ * Hardware is already AirPort and the user-visible name is already Wi-Fi.
+ * configd treats preferences.plist as authoritative, so airportd looks at the
+ * service, sees a wired one, and never auto-joins; the earlier attempt of
+ * deleting the file did not help because configd rewrote the same stale shape
+ * from its own cache. Rewriting just that one value in place is the smallest
+ * change that makes airportd see a Wi-Fi service again.
+ *
+ * The value is matched by walking from the Interface key to its Type key rather
+ * than by searching for a whole line, because the plist is rewritten by configd
+ * with different indentation on different boots. */
 static void
 repair_wifi_service(proc_t p, user_addr_t scratch)
 {
@@ -259,25 +263,70 @@ repair_wifi_service(proc_t p, user_addr_t scratch)
         printf("TB710FU boot-policy: preferences.plist larger than this repair reads, left alone\n");
         return;
     }
-    if (!boot_policy_find(gBootPolicySource, len, "Ethernet Adapter (en0)")) {
-        printf("TB710FU boot-policy: preferences.plist already types en0 as Wi-Fi\n");
+    const char *end = gBootPolicySource + len;
+    /* Anchor on Hardware = AirPort so only the Wi-Fi service is retyped, then
+     * take the Type key that belongs to the same Interface dictionary. */
+    const char *hardware_key = "<key>Hardware</key>";
+    const char *hardware_at = boot_policy_find(gBootPolicySource, len, hardware_key);
+    if (!hardware_at) {
+        printf("TB710FU boot-policy: preferences.plist carries no service Hardware key\n");
+        return;
+    }
+    const char *hardware = hardware_at + strlen(hardware_key);
+    while (hardware < end && (*hardware == ' ' || *hardware == '\t' || *hardware == '\n' ||
+                              *hardware == '\r')) {
+        ++hardware;
+    }
+    const char *airport_tag = "<string>AirPort</string>";
+    const size_t airport_len = strlen(airport_tag);
+    if ((size_t)(end - hardware) < airport_len ||
+        memcmp(hardware, airport_tag, airport_len) != 0) {
+        printf("TB710FU boot-policy: preferences.plist has no AirPort service to retype\n");
+        return;
+    }
+    const char *type_key = "<key>Type</key>";
+    const char *type_at = boot_policy_find(hardware + airport_len, (size_t)(end - (hardware + airport_len)), type_key);
+    if (!type_at) {
+        printf("TB710FU boot-policy: preferences.plist carries no service Type key\n");
+        return;
+    }
+    const char *value = type_at + strlen(type_key);
+    while (value < end && (*value == ' ' || *value == '\t' || *value == '\n' || *value == '\r')) {
+        ++value;
+    }
+    const char *ethernet_tag = "<string>Ethernet</string>";
+    const size_t ethernet_len = strlen(ethernet_tag);
+    if ((size_t)(end - value) < ethernet_len || memcmp(value, ethernet_tag, ethernet_len) != 0) {
+        /* Already Wi-Fi, or a shape this repair does not understand. Both are
+         * left alone: rewriting an unknown layout is worse than doing nothing. */
+        printf("TB710FU boot-policy: preferences.plist already types the service as Wi-Fi\n");
+        return;
+    }
+    const char *wifi_tag = "<string>Wi-Fi</string>";
+    const size_t wifi_len = strlen(wifi_tag);
+    const size_t head = (size_t)(value - gBootPolicySource);
+    const size_t tail_at = head + ethernet_len;
+    const size_t out_len = head + wifi_len + (len - tail_at);
+    if (out_len > sizeof(gBootPolicyTarget)) {
+        printf("TB710FU boot-policy: preferences.plist too large to repair\n");
         return;
     }
     /* Keep a copy so the previous configuration can be restored by hand if the
-     * regenerated one turns out wrong. The stale file is only dropped once that
-     * copy is on disk, so a failed backup leaves the boot working as before. */
+     * rewritten one turns out wrong. The write below only happens once that copy
+     * is on disk, so a failed backup leaves the boot working as before. */
     const char *backup = "/Library/Preferences/SystemConfiguration/preferences.plist.tb710fu-eth";
     if (boot_policy_write(p, scratch, backup, gBootPolicySource, len) != 0) {
         printf("TB710FU boot-policy: preferences.plist backup failed, stale service kept\n");
         return;
     }
-    if (copyout(path, scratch, strlen(path) + 1) != 0) {
+    memcpy(gBootPolicyTarget, gBootPolicySource, head);
+    memcpy(gBootPolicyTarget + head, wifi_tag, wifi_len);
+    memcpy(gBootPolicyTarget + head + wifi_len, gBootPolicySource + tail_at, len - tail_at);
+    if (boot_policy_write(p, scratch, path, gBootPolicyTarget, out_len) != 0) {
+        printf("TB710FU boot-policy: preferences.plist write failed, stale service kept\n");
         return;
     }
-    int32_t result = 0;
-    struct unlink_args ua = { .path = scratch };
-    const int uerr = unlink(p, &ua, &result);
-    printf("TB710FU boot-policy: removed stale preferences.plist so configd rebuilds the Wi-Fi service status=%d\n", uerr);
+    printf("TB710FU boot-policy: retyped the en0 service from Ethernet to Wi-Fi (%zu bytes)\n", out_len);
 }
 
 static void
