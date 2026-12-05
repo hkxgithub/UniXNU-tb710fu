@@ -415,6 +415,561 @@ repair_wifi_service(proc_t p, user_addr_t scratch)
            edit_count, dst);
 }
 
+/* -------------------------------------------------------------------------
+ * Duplicate AirPort service convergence.
+ *
+ * configd keeps one NetworkService per built-in interface, but a pass that
+ * decides en0 is unserved mints a new service under a fresh UUID and leaves
+ * the old one behind. Three properties of configd's own code make that
+ * possible and, together, make it accumulate instead of self-correct:
+ *
+ *  1. SCNetworkServiceCreate() always calls SCPreferencesPathCreateUniqueChild()
+ *     for NetworkServices, so a second call can never land on the existing
+ *     NetworkServices/<uuid> node - it allocates a new UUID by construction.
+ *
+ *  2. The "this interface already has a service" guards
+ *     (__SCNetworkServiceExistsForInterface(), and the
+ *     CFDictionaryContainsKey() test in
+ *     _SCNetworkConfigurationCollectMissingService()) work off
+ *     __SCNetworkInterfaceCreateMappingUsingBSDName(), a dictionary keyed by
+ *     BSD name. Several services on en0 collapse into that one key - last one
+ *     wins - so the extra services are invisible to the guard.
+ *
+ *  3. The repair path that runs when the validity check fails removes
+ *     services by CFEqual on the interface object (remove_service) but adds
+ *     them unconditionally (add_service -> SCNetworkServiceCreate). When the
+ *     rebuilt interface does not compare equal to the stored one the removal
+ *     misses while the addition still happens.
+ *
+ * The observed history matches this: the two oldest services survived while
+ * three newer ones appeared, and configd's own display names for them are
+ * "Wi-Fi", "Wi-Fi 2" ... "Wi-Fi 5", i.e. SCNetworkServiceSetName() uniquified
+ * each new service against the ones already present.
+ *
+ * The stored shape is not the problem: Type = Ethernet + Hardware = AirPort is
+ * exactly what configd writes for a Wi-Fi interface and it does resolve to
+ * IEEE80211 (see the comment above repair_wifi_service()). Retyping the
+ * entity therefore cannot stop the growth, which is why this repair stops
+ * treating the symptom and converges the file instead: before launchd starts
+ * configd, collapse the duplicates to a single AirPort service, so every boot
+ * begins from one en0 service and a pass that adds one is undone by the next
+ * boot rather than accumulated.
+ *
+ * Every AirPort service seen in the field is identical apart from its UUID and
+ * its display name - empty DNS dictionary, IPv4 DHCP, IPv6 Automatic, the
+ * default proxies - so dropping the extras loses no user configuration. The
+ * survivor keeps its whole dictionary: the one configd named "Wi-Fi" (the
+ * unqualified name it gives the first service for an interface), falling back
+ * to the first AirPort service in the file. ServiceOrder and the
+ * Network.Service __LINK__ entries for the dropped services are pruned with
+ * them, because a reference to a service that is no longer there is itself
+ * something configd repairs by creating services.
+ * ------------------------------------------------------------------------- */
+#define TB710FU_BOOTP_MAX_SERVICES 8
+#define TB710FU_BOOTP_MAX_RANGES 64
+
+struct boot_policy_range {
+    size_t at;
+    size_t len;
+    const char *text;
+    size_t text_len;
+};
+
+struct boot_policy_entry {
+    const char *key;
+    size_t key_len;
+    const char *value;
+    const char *value_end;
+    const char *entry_start;
+    const char *entry_end;
+};
+
+static const char *
+boot_policy_line_start(const char *base, const char *at)
+{
+    const char *p = at;
+    while (p > base && p[-1] != '\n') {
+        --p;
+    }
+    return p;
+}
+
+static const char *
+boot_policy_line_end(const char *at, const char *end)
+{
+    const char *p = at;
+    while (p < end && *p != '\n') {
+        ++p;
+    }
+    return p < end ? p + 1 : end;
+}
+
+/* One past the matching close tag of the plist value starting at `open`. Only
+ * the tag name is compared, so <dict>, <array> and <string> all take the same
+ * path, and a self-closing <tag/> is its own end. */
+static const char *
+boot_policy_value_end(const char *open, const char *end)
+{
+    if (open >= end || *open != '<') {
+        return NULL;
+    }
+    const char *gt = open;
+    while (gt < end && *gt != '>') {
+        ++gt;
+    }
+    if (gt >= end) {
+        return NULL;
+    }
+    if (gt[-1] == '/') {
+        return gt + 1;
+    }
+    const char *name = open + 1;
+    size_t name_len = 0;
+    while (name + name_len < gt && name[name_len] != ' ' && name[name_len] != '\t' &&
+           name[name_len] != '\n' && name[name_len] != '\r') {
+        ++name_len;
+    }
+    if (!name_len) {
+        return NULL;
+    }
+    int depth = 1;
+    const char *p = gt + 1;
+    while (p < end) {
+        const char *lt = memchr(p, '<', (size_t)(end - p));
+        if (!lt) {
+            return NULL;
+        }
+        const char *after_name = lt + 1;
+        int closing = 0;
+        if (after_name < end && *after_name == '/') {
+            closing = 1;
+            ++after_name;
+        }
+        if ((size_t)(end - after_name) >= name_len &&
+            memcmp(after_name, name, name_len) == 0) {
+            const char *tag_end = after_name + name_len;
+            while (tag_end < end && (*tag_end == ' ' || *tag_end == '\t' ||
+                                     *tag_end == '\n' || *tag_end == '\r')) {
+                ++tag_end;
+            }
+            if (tag_end < end && *tag_end == '>') {
+                if (closing) {
+                    if (--depth == 0) {
+                        return tag_end + 1;
+                    }
+                } else if (tag_end[-1] != '/') {
+                    ++depth;
+                }
+                p = tag_end + 1;
+                continue;
+            }
+        }
+        const char *next_gt = memchr(lt, '>', (size_t)(end - lt));
+        if (!next_gt) {
+            return NULL;
+        }
+        p = next_gt + 1;
+    }
+    return NULL;
+}
+
+/* Walks one key/value pair of a plist <dict> body. `*cursor` must point just
+ * past the opening <dict>. Returns 1 for an entry, 0 at the closing </dict>,
+ * and -1 when the layout is not the tab-indented one configd writes. */
+static int
+boot_policy_dict_next(const char **cursor, const char *dict_end, const char *base,
+                      struct boot_policy_entry *entry)
+{
+    static const char dict_close[] = "</dict>";
+    static const char key_open[] = "<key>";
+    static const char key_close[] = "</key>";
+    const char *p = boot_policy_skip_space(*cursor, dict_end);
+    if ((size_t)(dict_end - p) >= sizeof(dict_close) - 1 &&
+        memcmp(p, dict_close, sizeof(dict_close) - 1) == 0) {
+        return 0;
+    }
+    if ((size_t)(dict_end - p) < sizeof(key_open) - 1 ||
+        memcmp(p, key_open, sizeof(key_open) - 1) != 0) {
+        return -1;
+    }
+    const char *key = p + sizeof(key_open) - 1;
+    const char *key_end = boot_policy_find(key, (size_t)(dict_end - key), key_close);
+    if (!key_end) {
+        return -1;
+    }
+    const char *value = boot_policy_skip_space(key_end + sizeof(key_close) - 1, dict_end);
+    const char *value_end = boot_policy_value_end(value, dict_end);
+    if (!value_end) {
+        return -1;
+    }
+    entry->key = key;
+    entry->key_len = (size_t)(key_end - key);
+    entry->value = value;
+    entry->value_end = value_end;
+    entry->entry_start = boot_policy_line_start(base, p);
+    entry->entry_end = boot_policy_line_end(value_end, dict_end);
+    *cursor = value_end;
+    return 1;
+}
+
+/* The text between <string> and </string>, or 0 when the value is not a string. */
+static int
+boot_policy_string_value(const char *value, const char *value_end,
+                         const char **text, size_t *text_len)
+{
+    static const char open[] = "<string>";
+    static const char close[] = "</string>";
+    const size_t open_len = sizeof(open) - 1;
+    const size_t close_len = sizeof(close) - 1;
+    if ((size_t)(value_end - value) < open_len + close_len ||
+        memcmp(value, open, open_len) != 0 ||
+        memcmp(value_end - close_len, close, close_len) != 0) {
+        return 0;
+    }
+    *text = value + open_len;
+    *text_len = (size_t)(value_end - value) - open_len - close_len;
+    return 1;
+}
+
+static void
+dedup_wifi_services(proc_t p, user_addr_t scratch)
+{
+    unsigned wifi = 0;
+    if (!PE_parse_boot_argn("wifi", &wifi, sizeof(wifi)) || wifi < 5u) {
+        return;
+    }
+    const char *path = "/Library/Preferences/SystemConfiguration/preferences.plist";
+    const size_t len = boot_policy_read(p, scratch, path, gBootPolicySource,
+                                       sizeof(gBootPolicySource));
+    if (!len || len == sizeof(gBootPolicySource)) {
+        /* Absent or too large: repair_wifi_service() already reported it. */
+        return;
+    }
+    const char *end = gBootPolicySource + len;
+    static const char dict_open[] = "<dict>";
+    const size_t dict_open_len = sizeof(dict_open) - 1;
+    static const char ns_key[] = "<key>NetworkServices</key>";
+    const char *ns_at = boot_policy_find(gBootPolicySource, len, ns_key);
+    if (!ns_at) {
+        return;
+    }
+    const char *ns_value = boot_policy_skip_space(ns_at + sizeof(ns_key) - 1, end);
+    const char *ns_end = boot_policy_value_end(ns_value, end);
+    if (!ns_end || (size_t)(ns_end - ns_value) < dict_open_len ||
+        memcmp(ns_value, dict_open, dict_open_len) != 0) {
+        return;
+    }
+
+    struct {
+        const char *uuid;
+        size_t uuid_len;
+        const char *name;
+        size_t name_len;
+        const char *entry_start;
+        const char *entry_end;
+    } services[TB710FU_BOOTP_MAX_SERVICES];
+    size_t service_count = 0;
+    int layout_ok = 1;
+
+    static const char hardware_key[] = "<key>Hardware</key>";
+    static const char airport_tag[] = "<string>AirPort</string>";
+    static const char name_key[] = "<key>UserDefinedName</key>";
+    struct boot_policy_entry entry;
+    const char *cursor = ns_value + dict_open_len;
+    int rc;
+    while ((rc = boot_policy_dict_next(&cursor, ns_end, gBootPolicySource, &entry)) == 1) {
+        if ((size_t)(entry.value_end - entry.value) < dict_open_len ||
+            memcmp(entry.value, dict_open, dict_open_len) != 0) {
+            continue;
+        }
+        const char *hardware = boot_policy_find(entry.value,
+                                                (size_t)(entry.value_end - entry.value),
+                                                hardware_key);
+        if (!hardware) {
+            continue;
+        }
+        const char *hw_value = boot_policy_skip_space(hardware + sizeof(hardware_key) - 1,
+                                                      entry.value_end);
+        if ((size_t)(entry.value_end - hw_value) < sizeof(airport_tag) - 1 ||
+            memcmp(hw_value, airport_tag, sizeof(airport_tag) - 1) != 0) {
+            continue;
+        }
+        /* The service-level name is the last UserDefinedName in the block; the
+         * Interface dictionary carries its own copy earlier. */
+        const char *name = NULL;
+        const char *scan = entry.value;
+        for (;;) {
+            const char *hit = boot_policy_find(scan, (size_t)(entry.value_end - scan), name_key);
+            if (!hit) {
+                break;
+            }
+            name = hit;
+            scan = hit + sizeof(name_key) - 1;
+        }
+        const char *name_text = NULL;
+        size_t name_len = 0;
+        if (name) {
+            const char *name_value = boot_policy_skip_space(name + sizeof(name_key) - 1,
+                                                            entry.value_end);
+            const char *name_end = boot_policy_value_end(name_value, entry.value_end);
+            if (!name_end || !boot_policy_string_value(name_value, name_end, &name_text,
+                                                       &name_len)) {
+                name_text = NULL;
+                name_len = 0;
+            }
+        }
+        if (service_count == TB710FU_BOOTP_MAX_SERVICES) {
+            layout_ok = 0;
+            break;
+        }
+        services[service_count].uuid = entry.key;
+        services[service_count].uuid_len = entry.key_len;
+        services[service_count].name = name_text;
+        services[service_count].name_len = name_len;
+        services[service_count].entry_start = entry.entry_start;
+        services[service_count].entry_end = entry.entry_end;
+        ++service_count;
+    }
+    if (rc < 0) {
+        layout_ok = 0;
+    }
+    if (!layout_ok) {
+        printf("TB710FU boot-policy: preferences.plist layout not understood, duplicate AirPort services left alone\n");
+        return;
+    }
+    if (service_count < 2) {
+        if (service_count == 1) {
+            printf("TB710FU boot-policy: a single AirPort service, nothing to converge\n");
+        }
+        return;
+    }
+
+    /* configd names the first service for an interface without a suffix, and
+     * uniquifies later ones ("Wi-Fi 2", "Wi-Fi 3", ...). That unqualified name
+     * identifies the original service, so it is the one to keep. */
+    static const char wifi_name[] = "Wi-Fi";
+    const size_t wifi_name_len = sizeof(wifi_name) - 1;
+    size_t keep = 0;
+    for (size_t i = 0; i < service_count; ++i) {
+        if (services[i].name_len == wifi_name_len &&
+            memcmp(services[i].name, wifi_name, wifi_name_len) == 0) {
+            keep = i;
+            break;
+        }
+    }
+
+    struct boot_policy_range ranges[TB710FU_BOOTP_MAX_RANGES];
+    size_t range_count = 0;
+    for (size_t i = 0; i < service_count; ++i) {
+        if (i == keep) {
+            continue;
+        }
+        if (range_count == TB710FU_BOOTP_MAX_RANGES) {
+            layout_ok = 0;
+            break;
+        }
+        ranges[range_count].at = (size_t)(services[i].entry_start - gBootPolicySource);
+        ranges[range_count].len = (size_t)(services[i].entry_end - services[i].entry_start);
+        ranges[range_count].text = NULL;
+        ranges[range_count].text_len = 0;
+        ++range_count;
+    }
+
+    /* ServiceOrder: drop the dropped services' slots so the surviving one is
+     * the only en0 entry the set orders. */
+    static const char order_key[] = "<key>ServiceOrder</key>";
+    if (layout_ok) {
+        const char *order_at = boot_policy_find(ns_end, (size_t)(end - ns_end), order_key);
+        if (order_at) {
+            const char *order = boot_policy_skip_space(order_at + sizeof(order_key) - 1, end);
+            const char *order_end = boot_policy_value_end(order, end);
+            if (!order_end) {
+                layout_ok = 0;
+            }
+            /* Start inside the <array>, not on it: boot_policy_value_end() on
+             * the <array> tag itself would return past </array> and end the
+             * walk without ever looking at a slot. */
+            static const char array_open[] = "<array>";
+            static const char array_close[] = "</array>";
+            const char *slot = order;
+            if ((size_t)(order_end - order) >= sizeof(array_open) - 1 &&
+                memcmp(order, array_open, sizeof(array_open) - 1) == 0) {
+                slot = order + sizeof(array_open) - 1;
+            }
+            for (; layout_ok && slot < order_end;) {
+                const char *lt = memchr(slot, '<', (size_t)(order_end - slot));
+                if (!lt) {
+                    break;
+                }
+                if ((size_t)(order_end - lt) >= sizeof(array_close) - 1 &&
+                    memcmp(lt, array_close, sizeof(array_close) - 1) == 0) {
+                    break;
+                }
+                const char *slot_end = boot_policy_value_end(lt, order_end);
+                if (!slot_end) {
+                    layout_ok = 0;
+                    break;
+                }
+                const char *text = NULL;
+                size_t text_len = 0;
+                if (boot_policy_string_value(lt, slot_end, &text, &text_len)) {
+                    for (size_t i = 0; i < service_count; ++i) {
+                        if (i == keep || text_len != services[i].uuid_len ||
+                            memcmp(text, services[i].uuid, text_len) != 0) {
+                            continue;
+                        }
+                        if (range_count == TB710FU_BOOTP_MAX_RANGES) {
+                            layout_ok = 0;
+                            break;
+                        }
+                        const char *slot_start = boot_policy_line_start(gBootPolicySource, lt);
+                        const char *slot_stop = boot_policy_line_end(slot_end, end);
+                        ranges[range_count].at = (size_t)(slot_start - gBootPolicySource);
+                        ranges[range_count].len = (size_t)(slot_stop - slot_start);
+                        ranges[range_count].text = NULL;
+                        ranges[range_count].text_len = 0;
+                        ++range_count;
+                    }
+                }
+                slot = slot_end;
+            }
+        }
+    }
+
+    /* Network.Service: a __LINK__ to a service that no longer exists is itself
+     * a defect configd repairs by creating services, so remove the whole
+     * entry, not just its link. */
+    static const char service_key[] = "<key>Service</key>";
+    if (layout_ok) {
+        const char *svc_at = boot_policy_find(ns_end, (size_t)(end - ns_end), service_key);
+        if (svc_at) {
+            const char *svc = boot_policy_skip_space(svc_at + sizeof(service_key) - 1, end);
+            const char *svc_end = boot_policy_value_end(svc, end);
+            if (!svc_end || (size_t)(svc_end - svc) < dict_open_len ||
+                memcmp(svc, dict_open, dict_open_len) != 0) {
+                layout_ok = 0;
+            }
+            const char *svc_cursor = svc + dict_open_len;
+            struct boot_policy_entry link;
+            int lrc = 0;
+            while (layout_ok &&
+                   (lrc = boot_policy_dict_next(&svc_cursor, svc_end, gBootPolicySource,
+                                                &link)) == 1) {
+                for (size_t i = 0; i < service_count; ++i) {
+                    if (i == keep || link.key_len != services[i].uuid_len ||
+                        memcmp(link.key, services[i].uuid, link.key_len) != 0) {
+                        continue;
+                    }
+                    if (range_count == TB710FU_BOOTP_MAX_RANGES) {
+                        layout_ok = 0;
+                        break;
+                    }
+                    ranges[range_count].at = (size_t)(link.entry_start - gBootPolicySource);
+                    ranges[range_count].len = (size_t)(link.entry_end - link.entry_start);
+                    ranges[range_count].text = NULL;
+                    ranges[range_count].text_len = 0;
+                    ++range_count;
+                }
+            }
+            if (layout_ok && lrc < 0) {
+                layout_ok = 0;
+            }
+        }
+    }
+    if (!layout_ok) {
+        printf("TB710FU boot-policy: preferences.plist layout not understood, duplicate AirPort services left alone\n");
+        return;
+    }
+
+    /* Keep the survivor's display name at the unqualified one configd uses for
+     * a single service, so nothing downstream has to cope with a "Wi-Fi N". */
+    if (services[keep].name_len != wifi_name_len ||
+        memcmp(services[keep].name, wifi_name, wifi_name_len) != 0) {
+        if (services[keep].name && range_count < TB710FU_BOOTP_MAX_RANGES) {
+            ranges[range_count].at = (size_t)(services[keep].name - gBootPolicySource);
+            ranges[range_count].len = services[keep].name_len;
+            ranges[range_count].text = wifi_name;
+            ranges[range_count].text_len = wifi_name_len;
+            ++range_count;
+        }
+    }
+
+    for (size_t i = 1; i < range_count; ++i) {
+        struct boot_policy_range move = ranges[i];
+        size_t j = i;
+        while (j > 0 && ranges[j - 1].at > move.at) {
+            ranges[j] = ranges[j - 1];
+            --j;
+        }
+        ranges[j] = move;
+    }
+    size_t covered = 0;
+    for (size_t r = 0; r < range_count; ++r) {
+        if (ranges[r].at < covered) {
+            printf("TB710FU boot-policy: overlapping service ranges, preferences.plist left alone\n");
+            return;
+        }
+        covered = ranges[r].at + ranges[r].len;
+    }
+
+    size_t out_len = 0;
+    size_t src = 0;
+    for (size_t r = 0; r < range_count; ++r) {
+        out_len += ranges[r].at - src + ranges[r].text_len;
+        src = ranges[r].at + ranges[r].len;
+    }
+    out_len += len - src;
+    if (out_len >= len || out_len > sizeof(gBootPolicyTarget)) {
+        printf("TB710FU boot-policy: converged preferences.plist would not shrink, left alone\n");
+        return;
+    }
+    size_t dst = 0;
+    src = 0;
+    for (size_t r = 0; r < range_count; ++r) {
+        const size_t keep_bytes = ranges[r].at - src;
+        memcpy(gBootPolicyTarget + dst, gBootPolicySource + src, keep_bytes);
+        dst += keep_bytes;
+        if (ranges[r].text_len) {
+            memcpy(gBootPolicyTarget + dst, ranges[r].text, ranges[r].text_len);
+            dst += ranges[r].text_len;
+        }
+        src = ranges[r].at + ranges[r].len;
+    }
+    memcpy(gBootPolicyTarget + dst, gBootPolicySource + src, len - src);
+    dst += len - src;
+    /* A plist written by configd ends with "</plist>" and a newline, so compare
+     * against the last non-space byte, not against the last byte. */
+    static const char plist_close[] = "</plist>";
+    const size_t plist_close_len = sizeof(plist_close) - 1;
+    size_t tail = dst;
+    while (tail > 0 && (gBootPolicyTarget[tail - 1] == '\n' ||
+                        gBootPolicyTarget[tail - 1] == '\r' ||
+                        gBootPolicyTarget[tail - 1] == ' ' ||
+                        gBootPolicyTarget[tail - 1] == '\t')) {
+        --tail;
+    }
+    if (tail < plist_close_len ||
+        memcmp(gBootPolicyTarget + tail - plist_close_len, plist_close,
+               plist_close_len) != 0) {
+        printf("TB710FU boot-policy: converged preferences.plist is truncated, left alone\n");
+        return;
+    }
+    /* A separate backup from repair_wifi_service(): that one keeps the
+     * pre-retype file, this one keeps the pre-dedup file, and either can be
+     * put back by hand. Only write once the copy is on disk. */
+    const char *backup = "/Library/Preferences/SystemConfiguration/preferences.plist.tb710fu-dedup";
+    if (boot_policy_write(p, scratch, backup, gBootPolicySource, len) != 0) {
+        printf("TB710FU boot-policy: preferences.plist backup failed, duplicate services kept\n");
+        return;
+    }
+    if (boot_policy_write(p, scratch, path, gBootPolicyTarget, dst) != 0) {
+        printf("TB710FU boot-policy: preferences.plist write failed, duplicate services kept\n");
+        return;
+    }
+    printf("TB710FU boot-policy: converged %zu duplicate AirPort service(s) into one (%zu -> %zu bytes)\n",
+           service_count - 1, len, dst);
+}
+
 static void
 seed_preferred_order(proc_t p, user_addr_t scratch)
 {
@@ -642,6 +1197,8 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     probe_path(p, scratch, "/System/Volumes/Preboot/84581E99-85BE-4957-AC53-2947E887B3E4");
     clean_stale_network_interfaces(p, scratch);
     repair_wifi_service(p, scratch);
+    /* After the retype, so the duplicate scan sees the shape configd accepts. */
+    dedup_wifi_services(p, scratch);
     seed_preferred_order(p, scratch);
     install_bt_power_agent(p, scratch);
 
