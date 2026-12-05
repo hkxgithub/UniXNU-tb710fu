@@ -1117,12 +1117,16 @@ void btWorker(void *, wait_result_t)
 
     bool wasActive = false;
     bool ibsAsleep = false;
-    bool ibsWakeAcked = false;
+    uint32_t ibsWakeTimeouts = 0;
     uint32_t txLogCount = 0;
     uint32_t rxLogCount = 0;
     uint8_t buf[256];
 
     auto processUartRx = [&](bool deliverToTty) -> bool {
+        if (deliverToTty) {
+            gVscShim.drainRx(deliverShimRx);
+            if (gVscShim.rxSpace() < sizeof(buf)) return false;
+        }
         uint32_t rxLen = 0;
         const int rrc = tb_bt_geni_read(&gGeni, buf, sizeof(buf), &rxLen);
         if (!rxLen) return false;
@@ -1142,13 +1146,11 @@ void btWorker(void *, wait_result_t)
                 }
                 if (b == kIbsWakeAck) {
                     ibsAsleep = false;
-                    ibsWakeAcked = true;
                     continue;
                 }
             }
-            if (deliverToTty) {
-                filtered[filtLen++] = gVscShim.filterRxByte(gVscShim.rxFramer, b, true);
-            }
+            const uint8_t value = gVscShim.filterRxByte(gVscShim.rxFramer, b, deliverToTty);
+            if (deliverToTty) filtered[filtLen++] = value;
         }
         if (deliverToTty && filtLen) {
             if (rxLogCount < 16u) {
@@ -1160,28 +1162,26 @@ void btWorker(void *, wait_result_t)
                          filtLen > 4 ? filtered[4] : 0u, filtLen > 5 ? filtered[5] : 0u,
                          filtLen > 6 ? filtered[6] : 0u);
             }
-            size_t off = 0;
-            while (off < filtLen) {
-                const size_t took = deliverShimRx(filtered + off, filtLen - off);
-                if (!took) break;
-                off += took;
-            }
+            // A short TTY receive leaves the suffix queued, in wire order.
+            (void)gVscShim.enqueueRx(filtered, filtLen);
+            gVscShim.drainRx(deliverShimRx);
         }
         return true;
     };
 
-    auto ibsEnsureAwake = [&](bool deliverToTty) {
-        if (!ibsAsleep) return;
-        ibsWakeAcked = false;
-        for (unsigned attempt = 0; attempt < 2u && !ibsWakeAcked; ++attempt) {
+    auto ibsEnsureAwake = [&]() -> bool {
+        for (unsigned attempt = 0; attempt < 2u && ibsAsleep; ++attempt) {
             const uint8_t wake = kIbsWakeInd;
             (void)tb_bt_geni_write(&gGeni, &wake, 1u);
             const uint64_t dl = nowNs() + 25000000ull; /* 25 ms */
-            while (nowNs() < dl && !ibsWakeAcked) {
-                if (!processUartRx(deliverToTty)) delayUs(200);
+            while (nowNs() < dl && ibsAsleep) {
+                if (!processUartRx(true)) delayUs(200);
             }
         }
-        ibsAsleep = false;
+        if (!ibsAsleep) return true;
+        if (++ibsWakeTimeouts == 1u || ibsWakeTimeouts % 100u == 0u)
+            btprintf("IBS wake ACK timeout (%u), HCI frame remains queued\n", ibsWakeTimeouts);
+        return false;
     };
 
     uint32_t idleTicks = 0;
@@ -1207,8 +1207,13 @@ void btWorker(void *, wait_result_t)
                     continue;
                 }
                 if (action == 1) {
-                    ibsEnsureAwake(true);
+                    if (!ibsEnsureAwake()) break;
                     const int wrc = tb_bt_geni_write(&gGeni, gVscShim.txBuf, (uint32_t)gVscShim.txHave);
+                    if (gVscShim.txBuf[0] == 0x01 && gVscShim.txHave >= 4) {
+                        const uint16_t op = uint16_t(gVscShim.txBuf[1]) | (uint16_t(gVscShim.txBuf[2]) << 8);
+                        if (Tb710fuBtVscShim::isConnectionCommand(op))
+                            btprintf("hci connect opcode=0x%04x uart_result=%d\n", op, wrc);
+                    }
                     if (txLogCount < 16u) {
                         ++txLogCount;
                         const uint16_t op = gVscShim.txHave >= 3 ? (uint16_t)(gVscShim.txBuf[1] | ((uint16_t)gVscShim.txBuf[2] << 8)) : 0u;

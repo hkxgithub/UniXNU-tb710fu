@@ -117,6 +117,16 @@ struct Tb710fuBtVscShim {
             return b;
         }
         if (f.pos < sizeof(f.hdr)) f.hdr[f.pos] = b;
+        if (logPatch && f.hdr[0] == 0x04) {
+            const uint8_t event = f.hdr[1];
+            if ((event == 0x03 || event == 0x06 || event == 0x08) && f.pos == 3)
+                printf("TB710FU BT: hci event=0x%02x status=0x%02x\n", event, b);
+            if (event == 0x3e && f.pos == 4 &&
+                (f.hdr[3] == 0x01 || f.hdr[3] == 0x0a || f.hdr[3] == 0x29))
+                printf("TB710FU BT: hci LE event=0x%02x status=0x%02x\n", f.hdr[3], b);
+            if (event == 0x05 && f.pos == 6)
+                printf("TB710FU BT: hci disconnect status=0x%02x reason=0x%02x\n", f.hdr[3], b);
+        }
         if (f.hdr[0] == 0x04 && f.pos == 2) {
             f.total = 3u + b;
         } else if (f.hdr[0] == 0x03 && f.pos == 3) {
@@ -165,8 +175,15 @@ struct Tb710fuBtVscShim {
         return totalAccepted;
     }
 
+    static bool isConnectionCommand(uint16_t opcode) {
+        return opcode == 0x0405u || opcode == 0x0409u ||
+               opcode == 0x200du || opcode == 0x2043u;
+    }
+
+    size_t rxSpace() const { return sizeof(rxBuf) - rxLen; }
+
     bool enqueueRx(const uint8_t *data, size_t len) {
-        if (len > sizeof(rxBuf) - rxLen) return false;
+        if (len > rxSpace()) return false;
         for (size_t i = 0; i < len; ++i)
             rxBuf[(rxHead + rxLen + i) % sizeof(rxBuf)] = data[i];
         rxLen += len;
@@ -304,6 +321,8 @@ struct Tb710fuBtVscShim {
             if (txBuf[0] == 0x01 && txNeed >= 4) {
                 const uint16_t opcode = uint16_t(txBuf[1]) | (uint16_t(txBuf[2]) << 8);
                 if ((opcode >> 10) == 0x3fu || opcode == 0x0c5au || opcode == 0x0c5bu) {
+                    // Real and synthesized events share a stream. Finish any partial real frame first.
+                    if (rxFramer.pos != 0) return 0;
                     if (handleVsc(opcode, txBuf + 4, txBuf[3])) {
                         txHave = 0;
                         txNeed = 0;
