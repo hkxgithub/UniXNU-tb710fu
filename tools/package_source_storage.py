@@ -29,7 +29,6 @@ from check_adt_identity import inspect as inspect_adt, name_of, read_nodes
 from check_payload_fat import geometry
 from verify_kernel import verify_image
 from verify_storage_integration import force_load_count, hook_symbol, load_audit
-from verify_reporter_transform import verify_reporter_transform
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = json.loads((ROOT / 'upstream.lock.json').read_text())
@@ -827,6 +826,10 @@ def package(manifest_path, manifest_sha, output):
         kernel = candidate
         final_kernel_path = paths['standard_kernel']
     if DIAGNOSTIC_INPUTS <= set(paths):
+        require((ROOT / 'tools/verify_reporter_transform.py').is_file(),
+                'Reporter derivative requires its verifier from the diagnostic source tree')
+        from verify_reporter_transform import verify_reporter_transform
+
         require(cdc is not None and 'tb710fu-cdc=1' in manifest['boot_args'].split(),
                 'Reporter derivative requires the complete CDC-enabled integration evidence')
         diagnostic_report = json_bytes(paths['diagnostic_report'].read_bytes())
