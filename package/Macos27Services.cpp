@@ -105,6 +105,19 @@ extern "C" void native_tb710fu_services_start(void)
     if (IOService *aks = native_keyevents_allocate()) {
         const char *step = !aks->init() ? "init" : !aks->attach(resources) ? "attach" :
                            !aks->start(resources) ? "start" : nullptr;
+        /* The sandbox names no AppleKeyStore user client class, so every task that opens one is
+         * refused by MACF with kIOReturnNotPermitted before this service ever sees it. Without it
+         * no process can reach AKS, contextstored cannot build the keychain, and airportd and
+         * bluetoothd have nowhere to keep a remembered network or a pairing - which is why both
+         * still need a manual connect after every boot. NativeSandboxGrantProcess stands in for
+         * the sandbox's verdict on the names listed here; the kernel grants it per service, and
+         * Tb710fuWifiNet.cpp already uses the same property for the interface it publishes.
+         * The names are what proc_selfname() reports, so long ones are their first 16 characters. */
+        if (step == nullptr) {
+            aks->setProperty("NativeSandboxGrantProcess",
+                             "contextstored,ContextStoreAgen,linkd,securityd,trustd,airportd,"
+                             "bluetoothd,wifip2pd,audiomxd,pboard");
+        }
         printf("TB710FU Services: AppleKeyStore %s\n", step ? step : "started");
     } else {
         printf("TB710FU Services: AppleKeyStore alloc failed\n");
