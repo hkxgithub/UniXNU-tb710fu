@@ -89,14 +89,25 @@ static OSData *tb710fu_display_edid(void)
     const char *name = "TB710FU";
     for (int i = 0; i < 13; i++) { e[77 + i] = (i < 7) ? (uint8_t)name[i] : ' '; }
     e[89] = 0x0A;
-    /* Range limits: 48-60 Hz, 30-90 kHz, 480 MHz -- the span this port can actually scan.
-     * The panel's datasheet span is wider (it is a 144 Hz part), but the DPU is still scanning
-     * the mode the bootloader left programmed, measured at 60.14 Hz from the INTF frame
-     * counters, and an EDID must not advertise a rate the scanout cannot deliver. v68 widened
-     * this to 48-144 Hz while nothing had been reprogrammed and was reverted for that reason.
-     * The old 50-61 Hz / 30-90 kHz / 400 MHz block was a third defect: it described a 60 Hz
-     * panel and left Display Settings nothing to offer above 60. Widen both this block and the
-     * one in publishDisplayContainer() together with the DSI/DPU reprogram, not before. */
+    /* Range limits: 48-60 Hz, 30-90 kHz, 480 MHz.
+     * The panel is actually scanning at 120 Hz. Two independent measurements agree: the INTF
+     * frame counters (8 complete intervals, errorNs < ns/16) and the hardware vblank interrupt
+     * period of 8.33175 ms both give 120 Hz, and "disp" prints panel measured_hz=120
+     * boot_vsync=120. This block's 477.85 MHz pixel clock is exactly the 60 Hz clock for this
+     * timing (477850000 / (3524 * 2260) = 60.00 Hz), so the EDID describes a mode at half the
+     * rate the DPU is running; 955.70 MHz is the matching 120 Hz clock
+     * (955700000 / (3524 * 2260) = 120.00 Hz).
+     * An earlier revision of this comment justified the 48-60 Hz span as "measured at 60.14 Hz
+     * from the INTF frame counters". That reading is wrong and is the reason this note is being
+     * rewritten: the counters measure 120 Hz, not 60.
+     * The 120 Hz clock cannot be encoded here. A detailed timing descriptor carries the pixel
+     * clock as a 16-bit count of 10 kHz units, which tops out at 655.35 MHz, below 955.70 MHz.
+     * Advertising 120 Hz therefore needs a mechanism this descriptor cannot provide - a second
+     * detailed timing, or a CTA-861 extension block - and that must land together with the
+     * DSI/DPU reprogram, not before. v68 widened this range to 48-144 Hz while nothing had been
+     * reprogrammed and was reverted for that reason, which remains correct. The old
+     * 50-61 Hz / 30-90 kHz / 400 MHz block was a third defect: it described a 60 Hz panel and
+     * left Display Settings nothing to offer above 60. */
     e[90] = 0x00; e[91] = 0x00; e[92] = 0x00; e[93] = 0xFD; e[94] = 0x00;
     e[95] = 48; e[96] = 60; e[97] = 30; e[98] = 90; e[99] = 48;
     e[100] = 0x00; e[101] = 0x0A;
