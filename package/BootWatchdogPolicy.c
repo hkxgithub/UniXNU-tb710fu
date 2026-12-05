@@ -393,9 +393,14 @@ tb710fu_dump_procs(void)
 #define TB710FU_SHELL_LS_BYTES 5120
 #define TB710FU_SHELL_LS_ENTRIES 96
 #define TB710FU_SHELL_CAT_BYTES 4096
+#define TB710FU_SHELL_TAIL_BYTES 8192
 
 static uint8_t gShellLsBuf[TB710FU_SHELL_LS_BYTES];
-static char gShellCatBuf[TB710FU_SHELL_CAT_BYTES];
+/* cat and tail share one buffer: the same single worker drives both verbs and
+ * neither is re-entrant, so a separate array would only add BSS. The extra 512
+ * bytes are the read window tail can overshoot by after it aligns its offset
+ * down to a sector; without them the newest sector would be left unread. */
+static char gShellCatBuf[TB710FU_SHELL_TAIL_BYTES + 512];
 
 static const char
 *shell_type(enum vtype type)
@@ -577,10 +582,135 @@ tb710fu_shell_cat(const char *path)
     return bytes;
 }
 
+/* Last TB710FU_SHELL_TAIL_BYTES bytes of a regular file, or the last <bytes>
+ * when the argument is a plain decimal count. The logs that matter here
+ * (wifi.log, system.log) are append-only and run to megabytes, and the reason a
+ * daemon took a decision is always the newest part of them. Offsets are aligned
+ * down to 512 bytes so one read is enough: APFS serves a single vn_rdwr of
+ * 8 KiB without a scatter-gather chain. */
+int
+tb710fu_shell_tail(const char *args)
+{
+    char path[TB710FU_SHELL_PATH_MAX];
+    size_t want = TB710FU_SHELL_TAIL_BYTES;
+    /* Trailing form: "<path> <count>", so a token made only of digits at the
+     * end is the count and everything before it is the path. */
+    size_t length = args ? strlen(args) : 0u;
+    while (length > 0u && args[length - 1u] == ' ') --length;
+    size_t digits = 0u;
+    while (digits < length && args[length - 1u - digits] >= '0' &&
+           args[length - 1u - digits] <= '9') {
+        ++digits;
+    }
+    if (digits > 0u && digits < length && args[length - 1u - digits] == ' ') {
+        size_t path_length = length - 1u - digits;
+        while (path_length > 0u && args[path_length - 1u] == ' ') --path_length;
+        unsigned long long count = 0;
+        for (size_t i = length - digits; i < length; ++i) {
+            if (count > 1024u) break;
+            count = count * 10u + (unsigned long long)(args[i] - '0');
+        }
+        if (count >= 256u && count <= TB710FU_SHELL_TAIL_BYTES) want = (size_t)count;
+        if (path_length == 0u || length - 1u - digits >= sizeof(path)) {
+            printf("TB710FU TAIL: needs an absolute path\n");
+            return EINVAL;
+        }
+        memcpy(path, args, path_length);
+        path[path_length] = '\0';
+    } else {
+        if (length == 0u) {
+            printf("TB710FU TAIL: needs an absolute path\n");
+            return EINVAL;
+        }
+        if (length >= sizeof(path)) {
+            printf("TB710FU TAIL: path too long (max %d)\n", (int)sizeof(path) - 1);
+            return ENAMETOOLONG;
+        }
+        memcpy(path, args, length);
+        path[length] = '\0';
+    }
+    vnode_t vp = NULL;
+    vfs_context_t ctx = NULL;
+    int error = shell_lookup(path, &vp, &ctx);
+    if (error) {
+        return error;
+    }
+    if (!vnode_isreg(vp)) {
+        printf("TB710FU TAIL: %s is not a regular file (%s)\n", path,
+               shell_type(vnode_vtype(vp)));
+        vnode_put(vp);
+        return EINVAL;
+    }
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_data_size);
+    error = vnode_getattr(vp, &va, ctx);
+    if (error != 0) {
+        printf("TB710FU TAIL: %s getattr -> %d\n", path, (int)error);
+        vnode_put(vp);
+        return error;
+    }
+    const off_t size = (off_t)va.va_data_size;
+    off_t offset = size > (off_t)want ? size - (off_t)want : 0;
+    offset &= ~(off_t)511;
+    const size_t span = (size_t)(size - offset) < sizeof(gShellCatBuf) ?
+        (size_t)(size - offset) : sizeof(gShellCatBuf);
+    int resid = 0;
+    error = vn_rdwr(UIO_READ, vp, (caddr_t)gShellCatBuf, (int)span, offset,
+                    UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(ctx), &resid,
+                    kernproc);
+    vnode_put(vp);
+    if (error != 0 || resid < 0) {
+        printf("TB710FU TAIL: %s read -> %d\n", path, error);
+        return error != 0 ? error : EIO;
+    }
+    const int bytes = (int)span - resid;
+    char text[192];
+    unsigned used = 0;
+    unsigned lines = 0;
+    printf("TB710FU TAIL: begin %s size=%lld offset=%lld span=%d\n", path,
+           (long long)size, (long long)offset, bytes);
+    for (int i = 0; i < bytes; ++i) {
+        const char ch = gShellCatBuf[i];
+        char piece[4];
+        unsigned count = 0;
+        if (ch == '\n' || ch == '\t') {
+            piece[count++] = ch;
+        } else if (ch == '\\') {
+            piece[count++] = '\\';
+            piece[count++] = '\\';
+        } else if (ch >= 0x20 && ch < 0x7f) {
+            piece[count++] = ch;
+        } else {
+            static const char hex[] = "0123456789abcdef";
+            piece[count++] = '\\';
+            piece[count++] = 'x';
+            piece[count++] = hex[((unsigned)ch >> 4) & 0xfu];
+            piece[count++] = hex[(unsigned)ch & 0xfu];
+        }
+        if (used + count >= sizeof(text)) {
+            text[used] = '\0';
+            printf("%s", text);
+            used = 0;
+        }
+        memcpy(text + used, piece, count);
+        used += count;
+        if (ch == '\n') ++lines;
+    }
+    if (used) {
+        text[used] = '\0';
+        printf("%s", text);
+    }
+    if (bytes > 0 && gShellCatBuf[bytes - 1] != '\n') {
+        printf("\n");
+    }
+    printf("TB710FU TAIL: %s bytes=%d lines=%u\n", path, bytes, lines);
+    return bytes;
+}
+
 /* size/mode/uid/gid/type without opening the file: VNOP_GETATTR is allowed to
  * come without a preceding open, which keeps this usable on directories and on
- * paths the caller may not write. */
-int
+ * paths the caller may not write. */int
 tb710fu_shell_stat(const char *path)
 {
     vnode_t vp = NULL;

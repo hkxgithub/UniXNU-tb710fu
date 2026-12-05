@@ -53,6 +53,10 @@ extern int tb710fu_shell_cat(const char *path)
     __attribute__((weak_import));
 extern int tb710fu_shell_stat(const char *path)
     __attribute__((weak_import));
+/* Last 8 KiB of a file: the daemon logs that explain a decision run to
+ * megabytes and only their tail carries the newest ones. */
+extern int tb710fu_shell_tail(const char *args)
+    __attribute__((weak_import));
 /* IOKit side: Macos27Services.cpp owns the registry plane. */
 extern void tb710fu_ioreg_dump(const char *filter)
     __attribute__((weak_import));
@@ -717,7 +721,7 @@ static unsigned cdc_verb(const char *verb)
     static const char *const names[] = {
         NULL, "edl", "reboot", "bootloader", "recovery", "ps",
         "help", "ls", "cat", "stat", "ioreg", "disp", "frame", "gpu",
-        "bl", "input", "wifi", "type", "cpu"
+        "bl", "input", "wifi", "type", "cpu", "tail"
     };
     for (unsigned id = 1u; id < sizeof(names) / sizeof(names[0]); ++id) {
         const char *name = names[id];
@@ -894,6 +898,7 @@ static void cdc_shell_help(void)
     cdc_log("TB710FU SHELL:   help            this text\n");
     cdc_log("TB710FU SHELL:   ls <path>       list a directory (VFS readdir)\n");
     cdc_log("TB710FU SHELL:   cat <path>      first 4096 bytes of a file\n");
+    cdc_log("TB710FU SHELL:   tail <path> [n] last 8192 bytes of a file\n");
     cdc_log("TB710FU SHELL:   stat <path>     size/mode/uid/gid/type\n");
     cdc_log("TB710FU SHELL:   ioreg <text>    IORegistry services matching text\n");
     cdc_log("TB710FU SHELL:   ps              dump BSD processes\n");
@@ -998,6 +1003,14 @@ static void cdc_exec_pending_cmd(void)
         cdc_log("TB710FU CDC: cmd=cpu\n");
         if (tb710fu_cpufreq_report) tb710fu_cpufreq_report();
         else cdc_log("TB710FU SHELL: cpu unavailable\n");
+        return;
+    } else if (cmd == 19u) {
+        if (!tb710fu_shell_tail) { cdc_log("TB710FU SHELL: tail unavailable\n"); return; }
+        const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
+        if (!arg) { cdc_log("TB710FU SHELL: tail needs a path\n"); return; }
+        cdc_log("TB710FU SHELL: tail begin %s\n", arg);
+        (void)tb710fu_shell_tail(arg);
+        cdc_log("TB710FU SHELL: tail end\n");
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
