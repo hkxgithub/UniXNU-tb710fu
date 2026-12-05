@@ -1120,6 +1120,7 @@ void btWorker(void *, wait_result_t)
     uint32_t ibsWakeTimeouts = 0;
     uint32_t txLogCount = 0;
     uint32_t rxLogCount = 0;
+    uint64_t summaryDueNs = 0;
     uint8_t buf[256];
 
     auto processUartRx = [&](bool deliverToTty) -> bool {
@@ -1236,6 +1237,10 @@ void btWorker(void *, wait_result_t)
         bool busy = false;
         const bool active = qbt_transport_active();
         if (active != wasActive) {
+            /* Close out the session that is ending before the shim state is cleared, so a boot log
+             * always records what the host asked the radio for and what came back. Without this a
+             * reconnect that never happened looks exactly like a reconnect that was never attempted. */
+            if (!active) gVscShim.printSummary();
             gVscShim.reset();
             txLogCount = 0;
             rxLogCount = 0;
@@ -1281,6 +1286,13 @@ void btWorker(void *, wait_result_t)
             idleTicks = 0;
         } else {
             ++idleTicks;
+            /* bluetoothd keeps /dev/cu.BLTH open for the whole uptime, so the end-of-session summary
+             * never fires on its own. Repeat it on a slow timer instead: the first line after boot is
+             * the one that says whether a reconnect was attempted at all. */
+            if (active && nowNs() >= summaryDueNs) {
+                summaryDueNs = nowNs() + 60000000000ull; /* 60 s */
+                gVscShim.printSummary();
+            }
             /* Graded idle sleep; see the tier table above. busy resets idleTicks, so the first idle
              * iteration after any traffic still sleeps 1 ms and latency is unchanged there. */
             const uint32_t sleepMs = idleTicks < kIdleFastTicks ? kIdleFastSleepMs

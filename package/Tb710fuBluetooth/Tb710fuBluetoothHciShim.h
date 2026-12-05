@@ -44,6 +44,27 @@ struct Tb710fuBtVscShim {
     uint32_t leSanitizedCount;
     uint8_t lastScanEnable;
 
+    // Reconnect forensics. A boot that never reconnects is indistinguishable from a boot that never
+    // looked, unless the bridge counts what the host asked for and what the radio heard. These
+    // counters are cheap (one compare per frame) and are printed as a single line when they change,
+    // so the reconnect window stays readable in a 64 KiB console ring.
+    uint32_t leScanEnableLogs;
+    uint32_t leScanOn;          // last LE_Set_Scan_Enable value the host sent (0xff = never)
+    uint32_t leAdvReports;      // LE Advertising Report events seen since the bridge went active
+    uint32_t leAdvLogs;         // how many of them were printed with an address
+    uint32_t classicConnects;   // Connection Complete (0x03) events, any status
+    uint32_t classicConnectLogs;
+    uint32_t connRequests;      // Connection Request (0x04) events: the device paged us
+    uint32_t leConnects;        // LE Connection Complete (0x3e/0x01) events, any status
+    uint8_t  peerAddr[6];       // peer of the last connection event, for the summary line
+    uint8_t  peerAddrKind;      // 0 = BR/EDR, 1 = LE
+
+    // Whole-frame capture for the events that decide a reconnect. filterRxByte only ever sees the
+    // seven header bytes in RxFramer::hdr, and every address a reconnect needs lives past byte 6, so
+    // the interesting events are copied out here and decoded once the frame is complete.
+    uint8_t  evCap[64];
+    uint8_t  evCapLen;
+
     void reset() {
         txHave = 0;
         txNeed = 0;
@@ -54,6 +75,18 @@ struct Tb710fuBtVscShim {
         hasRandomAddress = false;
         leSanitizedCount = 0;
         lastScanEnable = 0xff;
+        leScanEnableLogs = 0;
+        leScanOn = 0xffu;
+        leAdvReports = 0;
+        leAdvLogs = 0;
+        classicConnects = 0;
+        classicConnectLogs = 0;
+        connRequests = 0;
+        leConnects = 0;
+        peerAddr[0] = peerAddr[1] = peerAddr[2] = 0;
+        peerAddr[3] = peerAddr[4] = peerAddr[5] = 0;
+        peerAddrKind = 0;
+        evCapLen = 0;
     }
 
     void sanitizeStandardCmd(uint16_t opcode, uint8_t *params, uint8_t plen) {
@@ -74,6 +107,12 @@ struct Tb710fuBtVscShim {
         } else if (opcode == 0x200cu && plen == 2u) {
             if (params[0] > 1u) params[0] = 1u;
             if (params[1] > 1u) params[1] = 1u;
+            leScanOn = params[0];
+            if (leScanEnableLogs < 8u) {
+                ++leScanEnableLogs;
+                printf("TB710FU BT shim: 0x200c LE_Set_Scan_Enable=%u filter_dups=%u\n",
+                       params[0], params[1]);
+            }
         } else if (opcode == 0x2041u && plen >= 3u) {
             if (!hasRandomAddress && (params[0] == 0x01u || params[0] == 0x03u)) {
                 params[0] = uint8_t(params[0] & ~0x01u);
@@ -103,6 +142,82 @@ struct Tb710fuBtVscShim {
         }
     }
 
+    // One line per reconnect-relevant event, decoded from the whole frame. Everything printed here is
+    // an address, a status or a counter: no key material is ever copied out of the controller.
+    // Layout (HCI 4.x): ev[0]=type(0x04) ev[1]=event ev[2]=plen ev[3..]=payload, so a field named
+    // "first" in the spec sits at index 3, not 2. Getting that off by one turns every address into
+    // the previous field, which is exactly the kind of evidence a reconnect hunt cannot afford.
+    void noteEvent(const uint8_t *ev, size_t len) {
+        if (len < 4u) return;
+        const uint8_t event = ev[1];
+        if (event == 0x03u && len >= 14u) {
+            /* Connection Complete: status, handle(2), bdaddr(6), link_type, encryption_enabled */
+            ++classicConnects;
+            peerAddrKind = 0u;
+            for (unsigned i = 0; i < 6u; ++i) peerAddr[i] = ev[6u + i];
+            if (classicConnectLogs < 4u) {
+                ++classicConnectLogs;
+                printf("TB710FU BT: conn complete status=0x%02x peer=%02x:%02x:%02x:%02x:%02x:%02x "
+                       "link=%u encr=%u count=%u\n", ev[3], peerAddr[5], peerAddr[4], peerAddr[3],
+                       peerAddr[2], peerAddr[1], peerAddr[0], ev[12], ev[13], classicConnects);
+            }
+        } else if (event == 0x3eu && len >= 4u) {
+            const uint8_t sub = ev[3];
+            if (sub == 0x01u && len >= 22u) {
+                /* LE Connection Complete: status, handle(2), role, peer_addr_type, peer(6), ... */
+                ++leConnects;
+                peerAddrKind = 1u;
+                for (unsigned i = 0; i < 6u; ++i) peerAddr[i] = ev[9u + i];
+                printf("TB710FU BT: le conn complete status=0x%02x role=%u oat=%u "
+                       "peer=%02x:%02x:%02x:%02x:%02x:%02x count=%u\n", ev[4], ev[7], ev[8],
+                       peerAddr[5], peerAddr[4], peerAddr[3], peerAddr[2], peerAddr[1], peerAddr[0],
+                       leConnects);
+            } else if (sub == 0x02u && len >= 14u) {
+                /* LE Advertising Report: num, event_type, addr_type, addr(6), data_len, data, rssi */
+                ++leAdvReports;
+                if (leAdvLogs < 4u) {
+                    const size_t dlen = ev[13];
+                    const size_t rssiAt = 14u + dlen;
+                    const int rssi = rssiAt < len ? (int)(int8_t)ev[rssiAt] : 0;
+                    ++leAdvLogs;
+                    printf("TB710FU BT: le adv report n=%u type=%u oat=%u "
+                           "peer=%02x:%02x:%02x:%02x:%02x:%02x rssi=%d count=%u\n",
+                           ev[4], ev[5], ev[6], ev[12], ev[11], ev[10], ev[9], ev[8], ev[7], rssi,
+                           leAdvReports);
+                }
+            } else if (sub == 0x0au && len >= 12u) {
+                printf("TB710FU BT: le conn update status=0x%02x handle=0x%02x%02x\n",
+                       ev[4], ev[6], ev[5]);
+            }
+        } else if (event == 0x04u && len >= 13u) {
+            /* Connection Request: the *inbound* half of a reconnect, and the one event the old shim
+             * never printed. Without it "the host never asked" and "the device asked and we never
+             * answered" look identical in a boot log, and those two have opposite fixes. Payload has
+             * no status: bdaddr(6), class_of_device(3), link_type(1). */
+            ++connRequests;
+            for (unsigned i = 0; i < 6u; ++i) peerAddr[i] = ev[3u + i];
+            peerAddrKind = 0u;
+            printf("TB710FU BT: conn REQUEST peer=%02x:%02x:%02x:%02x:%02x:%02x cod=0x%02x%02x%02x "
+                   "link=%u count=%u\n", peerAddr[5], peerAddr[4], peerAddr[3], peerAddr[2],
+                   peerAddr[1], peerAddr[0], ev[11], ev[10], ev[9], ev[12], connRequests);
+        } else if (event == 0x06u && len >= 6u) {
+            printf("TB710FU BT: auth complete status=0x%02x handle=0x%02x%02x\n",
+                   ev[3], ev[5], ev[4]);
+        } else if (event == 0x08u && len >= 7u) {
+            printf("TB710FU BT: encryption change status=0x%02x handle=0x%02x%02x enabled=%u\n",
+                   ev[3], ev[5], ev[4], ev[6]);
+        }
+    }
+
+    // One line that answers "did the host even ask?" without a full packet trace: what the host
+    // enabled, and what came back. Printed when the bridge goes idle, so a boot log always ends with
+    // the state the reconnect window left behind.
+    void printSummary() const {
+        printf("TB710FU BT: reconnect summary scan=0x%02x adv=%u classic_conn=%u conn_req=%u "
+               "le_conn=%u vsc=%u sanitized=%u\n", (unsigned)leScanOn, leAdvReports, classicConnects,
+               connRequests, leConnects, vscCount, leSanitizedCount);
+    }
+
     uint8_t filterRxByte(RxFramer &f, uint8_t b, bool logPatch) {
         if (f.pos == 0) {
             f.hdr[0] = b;
@@ -114,8 +229,22 @@ struct Tb710fuBtVscShim {
             case 0x05: f.pos = 1; f.total = 5; break;
             default:   f.pos = 0; f.total = 0; break;
             }
+            // A command-complete payload is longer than hdr[]; keep the head of every event frame so
+            // noteEvent can read a peer address once the length is known. Only the pass that logs
+            // (logPatch) records: forwardRealRx() also runs this over a copy of the framer to learn
+            // how much the tty will take, and that speculative pass runs past the bytes the real pass
+            // has consumed. Letting it touch evCap would zero the capture of a frame that straddles
+            // two chunks, which is most of them at 3 Mbaud.
+            if (logPatch) {
+                evCapLen = (f.hdr[0] == 0x04u) ? 1u : 0u;
+                if (evCapLen) evCap[0] = b;
+            }
             return b;
         }
+        // Gated on logPatch as well as on evCapLen: forwardRealRx() runs this same function over a
+        // copy of the framer to learn how much the tty will take, and that speculative pass must not
+        // append into the capture buffer the real pass is still filling.
+        if (logPatch && evCapLen && evCapLen < sizeof(evCap)) evCap[evCapLen++] = b;
         if (f.pos < sizeof(f.hdr)) f.hdr[f.pos] = b;
         if (logPatch && f.hdr[0] == 0x04) {
             const uint8_t event = f.hdr[1];
@@ -151,9 +280,14 @@ struct Tb710fuBtVscShim {
         }
         ++f.pos;
         if (f.pos >= f.total) {
+            if (logPatch && evCapLen >= 3u) noteEvent(evCap, evCapLen);
             f.pos = 0;
             f.total = 0;
             f.patchCmdMask = false;
+            // Only the logging pass owns the capture. The speculative pass in forwardRealRx runs on a
+            // copy of the framer but shares this buffer, and clearing it there would throw away the
+            // head of a frame whose tail has not been read yet.
+            if (logPatch) evCapLen = 0;
         }
         return b;
     }
