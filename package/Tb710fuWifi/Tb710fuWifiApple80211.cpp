@@ -135,6 +135,7 @@ uint8_t gMac[6];
 lck_grp_t *gGrp;
 lck_mtx_t *gLock;
 bool gPower = true;
+unsigned gPowerReads;
 bool gLinkSuppressed;   // hide the old station snapshot while an explicit disconnect drains
 bool gKeepJoin;         // wifi-aj=2: the unattended test join owns the association; the wireless daemon's disconnects are not carried out
 bool gKeyed;   // the last join used a passphrase
@@ -573,7 +574,20 @@ int apple80211(bool set, apple80211req &rq) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: {
+      uint32_t in[6];
+      if (rq.req_len < 3 * sizeof(in[0])) return EINVAL;
+      if (int error = copy_in(rq, in, sizeof in)) return error;
+      gUserJoin = true;
+      gPower = in[2] != 0;
+      gPowerReads = 0;
+      log(6, "wifi-net: power set %u (version %u, radios %u)", in[2], in[0], in[1]);
+      if (!gPower) disconnect_user();
+      nw_wifi_power(gPower);
+      sheng_wifi_wake();
+      post_event(kEvPowerChanged, nullptr, 0);
+      return 0;
+    }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
       if (gLinkSuppressed) {
@@ -638,7 +652,13 @@ int apple80211(bool set, apple80211req &rq) {
     }
   }
   switch (type) {
-  case kPower: w[0] = 1; w[1] = 1; w[2] = gPower ? 1 : 0; return copy_out(rq, w, 24);
+  case kPower:
+    w[0] = 1; w[1] = 1; w[2] = gPower ? 1 : 0;
+    if (gPowerReads < 3) {
+      ++gPowerReads;
+      log(6, "wifi-net: power get %u (version %u, radios %u)", w[2], w[0], w[1]);
+    }
+    return copy_out(rq, w, 24);
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}

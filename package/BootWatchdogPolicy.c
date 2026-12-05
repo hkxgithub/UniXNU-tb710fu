@@ -198,14 +198,29 @@ boot_policy_write(proc_t p, user_addr_t scratch, const char *path, const char *s
         sent += piece;
     }
     struct fchown_args owner = { .fd = fd, .uid = 0, .gid = 0 };
-    (void)fchown(p, &owner, &result);
     struct fchmod_args mode = { .fd = fd, .mode = 0644 };
-    (void)fchmod(p, &mode, &result);
     struct fsync_args sync = { .fd = fd };
-    (void)fsync(p, &sync, &result);
+    int error = sent == len ? fchown(p, &owner, &result) : EIO;
+    if (!error) error = fchmod(p, &mode, &result);
+    if (!error) error = fsync(p, &sync, &result);
     struct close_args cl = { .fd = fd };
-    (void)sys_close(p, &cl, &result);
-    return sent == len ? 0 : -1;
+    const int close_error = sys_close(p, &cl, &result);
+    return error ? error : close_error;
+}
+
+static int
+boot_policy_replace(proc_t p, user_addr_t scratch, const char *path, const char *temp,
+                    const char *src, size_t len)
+{
+    int error = boot_policy_write(p, scratch, temp, src, len);
+    if (!error) error = copyout(temp, scratch, strlen(temp) + 1);
+    if (!error) error = copyout(path, scratch + 0x200, strlen(path) + 1);
+    if (!error) {
+        int32_t result = 0;
+        struct rename_args mv = { .from = scratch, .to = scratch + 0x200 };
+        error = rename(p, &mv, &result);
+    }
+    return error;
 }
 
 /* The saved SSID as the store spells it, or 0 when the layout is not the one
@@ -233,25 +248,9 @@ boot_policy_saved_ssid(const char *data, size_t len, char *ssid, size_t cap)
     return 0;
 }
 
-/* The saved network service for en0 was created while the interface was still
- * Tb710fuEthernet, so its Interface dictionary says Type = Ethernet even though
- * Hardware is already AirPort and the user-visible name is already Wi-Fi.
- * configd treats preferences.plist as authoritative, so airportd looks at the
- * service, sees a wired one, and never auto-joins; the earlier attempt of
- * deleting the file did not help because configd rewrote the same stale shape
- * from its own cache.
- *
- * The value stored here is SCNetworkInterfaceType, and for a Wi-Fi interface
- * that constant is "IEEE80211", not "Wi-Fi". NetworkInterfaces.plist already
- * names en0 as IEEE80211, so the two stores disagreed and configd adopted
- * neither: it kept the stale Ethernet service and built a second en0 service
- * beside it. Writing IEEE80211 into every AirPort service makes them agree.
- *
- * configd can leave more than one service for en0 (the stale one plus the one
- * it built later), so every AirPort service is retyped, not just the first.
- * The value is matched by walking from the Hardware key to its Type key rather
- * than by searching for a whole line, because the plist is rewritten by configd
- * with different indentation on different boots. */
+/* configd 585b7f2, SCNetworkInterface.c: _SCNetworkInterfaceCreateWithEntity
+ * maps Type=Ethernet plus Hardware=AirPort to SCNetworkInterfaceType IEEE80211.
+ * Repair the on-disk entity types written by 1471d42 and abc02c6. */
 #define TB710FU_BOOTP_MAX_EDITS 4
 
 struct boot_policy_edit {
@@ -269,6 +268,20 @@ boot_policy_skip_space(const char *cursor, const char *end)
         ++cursor;
     }
     return cursor;
+}
+
+static const char *
+boot_policy_xml_value(const char *start, const char *end, const char *key)
+{
+    const char *at = boot_policy_find(start, (size_t)(end - start), key);
+    return at ? boot_policy_skip_space(at + strlen(key), end) : end;
+}
+
+static bool
+boot_policy_xml_matches(const char *value, const char *end, const char *tag)
+{
+    const size_t n = strlen(tag);
+    return (size_t)(end - value) >= n && memcmp(value, tag, n) == 0;
 }
 
 static void
@@ -290,63 +303,48 @@ repair_wifi_service(proc_t p, user_addr_t scratch)
         return;
     }
     const char *end = gBootPolicySource + len;
-    /* Anchor on Hardware = AirPort so only Wi-Fi services are retyped, then take
-     * the Type key that belongs to the same Interface dictionary. */
-    static const char hardware_key[] = "<key>Hardware</key>";
-    static const char airport_tag[] = "<string>AirPort</string>";
-    static const char type_key[] = "<key>Type</key>";
-    static const char ieee_tag[] = "<string>IEEE80211</string>";
-    /* Values seen in the field: the original Ethernet, and the "Wi-Fi" this
-     * repair wrote before the stored constant was known. */
+    static const char ethernet_tag[] = "<string>Ethernet</string>";
     static const char *const wrong_tags[] = {
-        "<string>Ethernet</string>",
         "<string>Wi-Fi</string>",
+        "<string>IEEE80211</string>",
     };
-    const size_t hardware_key_len = sizeof(hardware_key) - 1;
-    const size_t airport_len = sizeof(airport_tag) - 1;
-    const size_t type_key_len = sizeof(type_key) - 1;
 
     struct boot_policy_edit edits[TB710FU_BOOTP_MAX_EDITS];
     size_t edit_count = 0;
     const char *cursor = gBootPolicySource;
     while (cursor < end && edit_count < TB710FU_BOOTP_MAX_EDITS) {
-        const char *hardware_at = boot_policy_find(cursor, (size_t)(end - cursor), hardware_key);
-        if (!hardware_at) {
-            break;
-        }
-        const char *hardware = boot_policy_skip_space(hardware_at + hardware_key_len, end);
-        if ((size_t)(end - hardware) < airport_len ||
-            memcmp(hardware, airport_tag, airport_len) != 0) {
-            cursor = hardware_at + hardware_key_len;
-            continue;
-        }
-        const char *after_airport = hardware + airport_len;
-        const char *type_at = boot_policy_find(after_airport, (size_t)(end - after_airport), type_key);
-        if (!type_at) {
-            break;
-        }
-        const char *value = boot_policy_skip_space(type_at + type_key_len, end);
+        const char *dict = boot_policy_xml_value(cursor, end, "<key>Interface</key>");
+        if (dict == end) break;
+        cursor = dict;
+        if (!boot_policy_xml_matches(dict, end, "<dict>")) continue;
+        const char *start = dict + sizeof("<dict>") - 1;
+        const char *limit = boot_policy_find(start, (size_t)(end - start), "</dict>");
+        if (!limit) break;
+        cursor = limit + sizeof("</dict>") - 1;
+        if (boot_policy_find(start, (size_t)(limit - start), "<dict>")) continue;
+        if (!boot_policy_xml_matches(boot_policy_xml_value(start, limit, "<key>DeviceName</key>"),
+                                     limit, "<string>en0</string>") ||
+            !boot_policy_xml_matches(boot_policy_xml_value(start, limit, "<key>Hardware</key>"),
+                                     limit, "<string>AirPort</string>")) continue;
+        const char *value = boot_policy_xml_value(start, limit, "<key>Type</key>");
         size_t old_len = 0;
         for (size_t w = 0; w < sizeof(wrong_tags) / sizeof(wrong_tags[0]); ++w) {
             const size_t wrong_len = strlen(wrong_tags[w]);
-            if ((size_t)(end - value) >= wrong_len && memcmp(value, wrong_tags[w], wrong_len) == 0) {
+            if (boot_policy_xml_matches(value, limit, wrong_tags[w])) {
                 old_len = wrong_len;
                 break;
             }
         }
         if (!old_len) {
-            cursor = after_airport;
             continue;
         }
         edits[edit_count].at = (size_t)(value - gBootPolicySource);
         edits[edit_count].old_len = old_len;
-        edits[edit_count].text = ieee_tag;
-        edits[edit_count].text_len = sizeof(ieee_tag) - 1;
+        edits[edit_count].text = ethernet_tag;
+        edits[edit_count].text_len = sizeof(ethernet_tag) - 1;
         ++edit_count;
-        cursor = value + old_len;
     }
     if (!edit_count) {
-        printf("TB710FU boot-policy: every AirPort service is already typed IEEE80211\n");
         return;
     }
     size_t out_len = len;
@@ -372,16 +370,17 @@ repair_wifi_service(proc_t p, user_addr_t scratch)
     /* Keep a copy so the previous configuration can be restored by hand if the
      * rewritten one turns out wrong. The write below only happens once that copy
      * is on disk, so a failed backup leaves the boot working as before. */
-    const char *backup = "/Library/Preferences/SystemConfiguration/preferences.plist.tb710fu-eth";
+    const char *backup = "/Library/Preferences/SystemConfiguration/preferences.plist.tb710fu-before-entity-repair";
     if (boot_policy_write(p, scratch, backup, gBootPolicySource, len) != 0) {
         printf("TB710FU boot-policy: preferences.plist backup failed, stale service kept\n");
         return;
     }
-    if (boot_policy_write(p, scratch, path, gBootPolicyTarget, dst) != 0) {
+    const char *temp = "/Library/Preferences/SystemConfiguration/.tb710fu-preferences.tmp";
+    if (boot_policy_replace(p, scratch, path, temp, gBootPolicyTarget, dst) != 0) {
         printf("TB710FU boot-policy: preferences.plist write failed, stale service kept\n");
         return;
     }
-    printf("TB710FU boot-policy: typed %zu AirPort service(s) as IEEE80211 (%zu bytes)\n",
+    printf("TB710FU boot-policy: repaired %zu en0 AirPort service entity type(s) (%zu bytes)\n",
            edit_count, dst);
 }
 
@@ -545,6 +544,42 @@ install_bt_power_agent(proc_t p, user_addr_t scratch)
     printf("TB710FU boot-policy: installed bt-power LaunchAgent (%zu bytes)\n", total);
 }
 
+/* v91 launched watchdogd even after writing the pre-launch override.
+ * Ask the running system domain to unload the job for this boot. The
+ * existing kernel guard still covers exits before launchctl can run. */
+static const char watchdog_bootout_plist[] =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    "<plist version=\"1.0\"><dict>"
+    "<key>Label</key><string>org.unixnu.tb710fu.watchdog-bootout</string>"
+    "<key>RunAtLoad</key><true/>"
+    "<key>ProgramArguments</key><array>"
+    "<string>/bin/sh</string><string>-c</string>"
+    "<string>args=$(/usr/sbin/sysctl -n kern.bootargs) || exit 1; "
+    "case \" $args \" in *\" disable-watchdogd=1 \"*) ;; *) exit 0;; esac; "
+    "output=$(/bin/launchctl bootout system/com.apple.watchdogd 2&gt;&amp;1); rc=$?; "
+    "/usr/bin/logger -t tb710fu-watchdog \"bootout status=$rc $output\"; exit \"$rc\"</string>"
+    "</array></dict></plist>\n";
+
+static void
+install_watchdog_bootout(proc_t p, user_addr_t scratch)
+{
+    const char *dir = "/Library/LaunchDaemons";
+    const char *path = "/Library/LaunchDaemons/org.unixnu.tb710fu.watchdog-bootout.plist";
+    const char *temp = "/Library/LaunchDaemons/.tb710fu-watchdog-bootout.tmp";
+    int32_t result = 0;
+    int error = copyout(dir, scratch, strlen(dir) + 1);
+    if (!error) {
+        struct mkdir_args md = { .path = scratch, .mode = 0755 };
+        error = mkdir(p, &md, &result);
+        if (error == EEXIST) error = 0;
+    }
+    if (!error) {
+        error = boot_policy_replace(p, scratch, path, temp, watchdog_bootout_plist,
+                                    sizeof(watchdog_bootout_plist) - 1);
+    }
+    printf("TB710FU boot-policy: watchdogd bootout job install status=%d\n", error);
+}
+
 volatile int tb710fu_watchdog_policy_status = -1;
 
 static int
@@ -614,6 +649,7 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     repair_wifi_service(p, scratch);
     seed_preferred_order(p, scratch);
     install_bt_power_agent(p, scratch);
+    if (enabled == 1u) install_watchdog_bootout(p, scratch);
 
     if (!enabled && !jobs[0]) {
         tb710fu_watchdog_policy_status = 0;

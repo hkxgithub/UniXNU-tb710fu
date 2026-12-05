@@ -185,7 +185,6 @@ enum {
     TB_BT_GENI_OK = 0,
     TB_BT_GENI_ERROR = -1,      /* SE answered but not with what the driver needs */
     TB_BT_GENI_TIMEOUT = -2,
-    TB_BT_GENI_OVERFLOW = -3,   /* caller's buffer too small for the bytes in the FIFO */
     TB_BT_GENI_ARGUMENT = -4,
 };
 
@@ -205,8 +204,8 @@ int tb_bt_geni_set_flow(TbBtGeni *geni, bool enabled);
 bool tb_bt_geni_cts(TbBtGeni *geni);
 /* One whole H4 packet of len bytes; returns bytes queued (len) or a TB_BT_GENI_* code. */
 int tb_bt_geni_write(TbBtGeni *geni, const uint8_t *bytes, uint32_t len);
-/* Drains the RX FIFO into out, up to cap bytes; returns 0 and sets *got, or TB_BT_GENI_OVERFLOW with *got
- * set to cap when the FIFO held more (the excess is discarded so the stream stays in step). */
+/* Reads into a buffer of at least one FIFO word. On success *got is the number
+ * of bytes copied. Words that do not fit stay queued for the next read. */
 int tb_bt_geni_read(TbBtGeni *geni, uint8_t *out, uint32_t cap, uint32_t *got);
 /* Clears the latched M/S status words and returns the bits that were set (for the poll thread's counters). */
 uint32_t tb_bt_geni_service(TbBtGeni *geni);
