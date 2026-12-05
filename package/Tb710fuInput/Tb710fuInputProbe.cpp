@@ -185,6 +185,8 @@ uint8_t gLastPointer[TB710FU_HID_POINTER_BYTES];
 volatile uint32_t gTouchFrames = 0u;
 volatile uint32_t gTouchErrors = 0u;
 volatile uint32_t gTouchContacts = 0u;
+volatile uint32_t gTouchActiveReports = 0u;
+volatile uint32_t gTouchReportFailures = 0u;
 volatile uint32_t gTouchLastX = 0u;
 volatile uint32_t gTouchLastY = 0u;
 volatile uint32_t gPointerReports = 0u;
@@ -1002,13 +1004,6 @@ void touch_submit(const struct tb710fu_track_point *points, int count)
         }
     }
 
-    gPrevTouchCount = downCount;
-    for (unsigned j = 0u; j < downCount; ++j) {
-        gPrevTouchIds[j] = nextIds[j];
-        gPrevTouchX[j] = nextX[j];
-        gPrevTouchY[j] = nextY[j];
-    }
-
     /* When no fingers are down and none just lifted, do not flood idle reports. */
     if (slot == 0u && gTouchReportSent) return;
 
@@ -1016,9 +1011,20 @@ void touch_submit(const struct tb710fu_track_point *points, int count)
     if (length == 0u) return;
     if (gTouchReportSent && memcmp(report, gLastTouch, length) == 0) return;
     if (submit_report(gTouchDevice, gBuf->touchVtable, gTouchReport, report, length) != kIOReturnSuccess) {
-        TB710FU_LOG("touch: report rejected\n");
+        const uint32_t failures = __atomic_add_fetch(&gTouchReportFailures, 1u, __ATOMIC_RELAXED);
+        if (failures == 1u || failures % 100u == 0u) {
+            TB710FU_LOG("touch: report rejected (%u)\n", failures);
+        }
         return;
     }
+    // Track the contacts accepted by HID so a failed tip-up is retried on the next poll.
+    gPrevTouchCount = downCount;
+    for (unsigned j = 0u; j < downCount; ++j) {
+        gPrevTouchIds[j] = nextIds[j];
+        gPrevTouchX[j] = nextX[j];
+        gPrevTouchY[j] = nextY[j];
+    }
+    if (downCount) __atomic_add_fetch(&gTouchActiveReports, 1u, __ATOMIC_RELAXED);
     memcpy(gLastTouch, report, length);
     gTouchReportSent = true;
 }
@@ -1627,7 +1633,7 @@ extern "C" void tb710fu_input_type(const char *text)
 extern "C" void tb710fu_input_report(void)
 {
     printf("TB710FU Input: touch_ready=%u mode=%u fw=0x%02x buf=0x%06x frames=%u errors=%u contacts=%u last=%u,%u ptr=%u "
-           "keys_ready=%u pwr=%u wakes=%u sleeps=%u vol_up=%u vol_down=%u bl_off=%u\n",
+           "keys_ready=%u pwr=%u wakes=%u sleeps=%u vol_up=%u vol_down=%u bl_off=%u touch_hid=%u touch_hid_fail=%u\n",
            __atomic_load_n(&gTouchReady, __ATOMIC_RELAXED),
            __atomic_load_n(&gTouchSpiMode, __ATOMIC_RELAXED),
            __atomic_load_n(&gTouchFwVer, __ATOMIC_RELAXED),
@@ -1644,7 +1650,9 @@ extern "C" void tb710fu_input_report(void)
            __atomic_load_n(&gKeySleeps, __ATOMIC_RELAXED),
            __atomic_load_n(&gKeyVolUpPresses, __ATOMIC_RELAXED),
            __atomic_load_n(&gKeyVolDownPresses, __ATOMIC_RELAXED),
-           tb710fu_backlight_is_off() ? 1u : 0u);
+           tb710fu_backlight_is_off() ? 1u : 0u,
+           __atomic_load_n(&gTouchActiveReports, __ATOMIC_RELAXED),
+           __atomic_load_n(&gTouchReportFailures, __ATOMIC_RELAXED));
 }
 
 /* ---- entry point used by the boot-time service list ---- */
