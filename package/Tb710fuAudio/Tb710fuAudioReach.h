@@ -111,7 +111,7 @@ uint32_t tb710fu_ar_config_speaker(uint8_t *out, uint32_t capacity, const Tb710f
  * connects into the speaker device graph's sink. */
 uint32_t tb710fu_ar_open_playback(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr, uint32_t token);
 uint32_t tb710fu_ar_config_playback(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr, uint32_t token,
-                                    const Tb710fuFormat *format);
+                                    const Tb710fuFormat *client, const Tb710fuFormat *speaker);
 /* The shared-memory endpoint's input media format; the destination port is the module instance. */
 uint32_t tb710fu_ar_config_playback_shmem(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr,
                                           uint32_t token, const Tb710fuFormat *format);

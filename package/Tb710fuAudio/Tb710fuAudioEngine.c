@@ -99,6 +99,8 @@ static int emit(Tb710fuAudioGraph *g, uint64_t now_us, uint8_t *packet)
     const uint32_t opcode = step_opcode(g->step, &dst);
     uint32_t token = 0;
     uint32_t size;
+    Tb710fuFormat client = g->config.speaker;
+    client.bits = TB710FU_AUDIO_CLIENT_PCM_BITS;
 
     switch (g->step) {
     case Tb710fuGraphSpfProbe: {
@@ -115,10 +117,10 @@ static int emit(Tb710fuAudioGraph *g, uint64_t now_us, uint8_t *packet)
                                          &g->config.tdm);
         break;
     case Tb710fuGraphPlaybackCfg:
-        size = tb710fu_ar_config_playback(packet, TB710FU_GPR_MAX_PACKET, &g->gpr, 0, &g->config.speaker);
+        size = tb710fu_ar_config_playback(packet, TB710FU_GPR_MAX_PACKET, &g->gpr, 0, &client, &g->config.speaker);
         break;
     case Tb710fuGraphShmemCfg:
-        size = tb710fu_ar_config_playback_shmem(packet, TB710FU_GPR_MAX_PACKET, &g->gpr, 0, &g->config.speaker);
+        size = tb710fu_ar_config_playback_shmem(packet, TB710FU_GPR_MAX_PACKET, &g->gpr, 0, &client);
         break;
     case Tb710fuGraphSpeakerPrepare:
     case Tb710fuGraphPlaybackPrepare:

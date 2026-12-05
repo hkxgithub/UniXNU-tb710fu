@@ -530,11 +530,19 @@ static void testReach(void)
     const uint32_t cfgPlain = tb710fu_ar_config_speaker(packet, (uint32_t)sizeof packet, &gpr, 10, &speaker, &tdm);
     CHECK_EQ(cfgTdm, cfgPlain + 24, "and it is only there when asked for");
 
-    const uint32_t playbackCfg = tb710fu_ar_config_playback(packet, (uint32_t)sizeof packet, &gpr, 11, &speaker);
+    Tb710fuFormat client = speaker;
+    client.bits = TB710FU_AUDIO_CLIENT_PCM_BITS;
+    const uint32_t playbackCfg = tb710fu_ar_config_playback(packet, (uint32_t)sizeof packet, &gpr, 11, &client, &speaker);
     CHECK_EQ(tb710fu_gpr_decode(packet, playbackCfg, &decoded), Tb710fuGprOk, "playback config decodes");
     CHECK(containsWord(packet, playbackCfg, 0x08001008u), "PCM output parameter is present");
+    const uint8_t *decoderParam = packet + TB710FU_GPR_HEADER_BYTES + 16;
+    const uint8_t *converterParam = decoderParam + 16 + le32(decoderParam + 8);
+    CHECK_EQ(le32(decoderParam), TB710FU_AR_IID_PLAY_DEC, "decoder parameter");
+    CHECK_EQ(le32(converterParam), TB710FU_AR_IID_PLAY_CNV, "converter parameter");
+    CHECK_EQ(le32(decoderParam + 28) & 0xffffu, 16, "decoder keeps the client bit depth");
+    CHECK_EQ(le32(converterParam + 28) & 0xffffu, 32, "converter feeds the speaker bit depth");
 
-    const uint32_t shmem = tb710fu_ar_config_playback_shmem(packet, (uint32_t)sizeof packet, &gpr, 12, &speaker);
+    const uint32_t shmem = tb710fu_ar_config_playback_shmem(packet, (uint32_t)sizeof packet, &gpr, 12, &client);
     CHECK_EQ(tb710fu_gpr_decode(packet, shmem, &decoded), Tb710fuGprOk, "shared-memory config decodes");
     CHECK_EQ(decoded.dst_port, TB710FU_AR_IID_PLAY_SHMEM, "the endpoint's own port receives its media format");
 

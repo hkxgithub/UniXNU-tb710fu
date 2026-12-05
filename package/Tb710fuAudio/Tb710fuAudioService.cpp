@@ -248,14 +248,13 @@ int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
         IOLockUnlock(stateLock);
         return -1;
     }
-    int16_t *samples = (int16_t *)((char *)sharedHeader + TB710FU_AUDIO_SHARED_HEADER +
-                                   chunk * TB710FU_AUDIO_CHUNK_BYTES);
+    const uint64_t offset = TB710FU_AUDIO_SHARED_HEADER + chunk * TB710FU_AUDIO_CHUNK_BYTES;
+    int16_t *samples = reinterpret_cast<int16_t *>(reinterpret_cast<char *>(sharedHeader) + offset);
     if (muted) {
         memset(samples, 0, TB710FU_AUDIO_CHUNK_BYTES);
     } else {
         tb710fu_audio_apply_gain(samples, TB710FU_AUDIO_CHUNK_BYTES / sizeof(*samples), volumeDb);
     }
-    const uint64_t offset = chunk * TB710FU_AUDIO_CHUNK_BYTES;
     int rc = 0;
     if (tb710fu_graph_write(&graph, offset, TB710FU_AUDIO_CHUNK_BYTES, nowUs())) {
         rc = -1;

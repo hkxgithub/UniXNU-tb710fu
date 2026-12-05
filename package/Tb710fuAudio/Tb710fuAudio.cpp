@@ -352,7 +352,7 @@ bool Tb710fuAudioDevice::bringUpGraph()
     graphConfig.open_capture = 1;
     graphConfig.map_buffer = options.stage >= Tb710fuAudioStreaming;
     graphConfig.buffer_address = sharedPhysical;
-    graphConfig.buffer_bytes = sharedBytes;
+    graphConfig.buffer_bytes = shared ? static_cast<uint32_t>(shared->getLength()) : 0;
     const Tb710fuAudioPort port = {&Tb710fuAudioDevice::portSend, this};
     tb710fu_graph_init(&graph, &port, &graphConfig);
     tb710fu_audio_note("graph armed spk=%uch@%u/%ubit tdm intf=%u sd=%u ws=%u cap=%uch gpr=%u->%u\n",
@@ -365,33 +365,36 @@ bool Tb710fuAudioDevice::bringUpGraph()
 bool Tb710fuAudioDevice::mapBuffer()
 {
     const uint32_t bytes = TB710FU_AUDIO_SHARED_HEADER + TB710FU_AUDIO_SHARED_BYTES;
+    const uint32_t mappedBytes = (bytes + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
     IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::withOptions(
-        static_cast<IOOptionBits>(kIODirectionOutIn) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
-        (vm_size_t)bytes, (vm_size_t)PAGE_SIZE);
-    shared = buf;
+        static_cast<IOOptionBits>(kIODirectionOutIn) |
+        static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) | kIOMemoryMapperNone,
+        (vm_size_t)mappedBytes, (vm_size_t)PAGE_SIZE);
     if (!buf) {
-        tb710fu_audio_note("buffer: no contiguous %u bytes\n", bytes);
+        tb710fu_audio_note("buffer: no contiguous %u bytes\n", mappedBytes);
         lastError = Tb710fuAudioErrorBuffer;
         return false;
     }
-    IOPhysicalAddress physical = 0;
-    if (buf->getPhysicalSegment(0, &physical, 0) != (IOByteCount)bytes) {
-        tb710fu_audio_note("buffer: the region is not contiguous\n");
+    IOByteCount segmentBytes = 0;
+    const addr64_t physical = buf->getPhysicalSegment(0, &segmentBytes, kIOMemoryMapperNone);
+    void *address = buf->getBytesNoCopy();
+    if (!physical || (physical & (PAGE_SIZE - 1u)) || segmentBytes < mappedBytes || !address) {
+        tb710fu_audio_note("buffer: the physical mapping is unavailable\n");
         lastError = Tb710fuAudioErrorBuffer;
+        buf->release();
         return false;
     }
+    memset(address, 0, mappedBytes);
+    shared = buf;
     sharedBytes = bytes;
-    sharedPhysical = (uint64_t)physical;
-    sharedHeader = (Tb710fuAudioSharedHeader *)buf->getBytesNoCopy();
-    memset(sharedHeader, 0, sizeof *sharedHeader);
-    char *data = (char *)sharedHeader + TB710FU_AUDIO_SHARED_HEADER;
-    memset(data, 0, TB710FU_AUDIO_SHARED_BYTES);
+    sharedPhysical = physical;
+    sharedHeader = static_cast<Tb710fuAudioSharedHeader *>(address);
     sharedHeader->magic = TB710FU_AUDIO_ABI_MAGIC;
     sharedHeader->version = TB710FU_AUDIO_ABI_VERSION;
     sharedHeader->bytes = bytes;
     sharedHeader->chunk_bytes = TB710FU_AUDIO_CHUNK_BYTES;
     sharedHeader->chunks = TB710FU_AUDIO_CHUNKS;
-    tb710fu_audio_note("buffer %u bytes at 0x%llx\n", bytes, sharedPhysical);
+    tb710fu_audio_note("buffer %u bytes (%u mapped) at 0x%llx\n", bytes, mappedBytes, sharedPhysical);
     return true;
 }
 

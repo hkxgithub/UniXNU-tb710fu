@@ -329,13 +329,13 @@ static void pcm_output(W *w, uint32_t iid, const Tb710fuFormat *f, uint32_t inte
 }
 
 uint32_t tb710fu_ar_config_playback(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr, uint32_t token,
-                                    const Tb710fuFormat *format)
+                                    const Tb710fuFormat *client, const Tb710fuFormat *speaker)
 {
     W w;
     begin(&w, out, capacity, gpr, TB710FU_AR_APM_IID, token, TB710FU_AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
-    pcm_output(&w, TB710FU_AR_IID_PLAY_DEC, format, INTERLEAVED);
-    pcm_output(&w, TB710FU_AR_IID_PLAY_CNV, format, DEINTERLEAVED_UNPACKED);
+    pcm_output(&w, TB710FU_AR_IID_PLAY_DEC, client, INTERLEAVED);
+    pcm_output(&w, TB710FU_AR_IID_PLAY_CNV, speaker, DEINTERLEAVED_UNPACKED);
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }
