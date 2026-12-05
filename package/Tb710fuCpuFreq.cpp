@@ -64,6 +64,42 @@ constexpr uint32_t kCpuDdrKbps[kDdrLevels] = {
     8171875u, 10687500u, 12449218u, 14398437u, 16500000u
 };
 
+// ---------------------------------------------------------------------------
+// Static-desktop power tuning (rationale + rollback: scratch/reports/cpufreq-governor.md).
+//
+// Measured on a static desktop: an instantaneous sample reads d3 = 2956 MHz/100 %
+// while the 10 s mean is d0 708/15 %, d1 2281/67 %, d2 724/4 %, d3 1109/19 %.
+// The background load migrates between cores, so a one-window spike keeps
+// maxPBusy pinned at 1000 and holds L3 at 2035 MHz plus DDR at level 9/9.
+// The constants below separate "a single core was momentarily busy" from
+// "the machine is really loaded"; framing (GPU submission in flight) is exempt
+// and keeps the original instantaneous escalation, because under-provisioned
+// DDR bandwidth during a frame is what historically produced severe stutter.
+// ---------------------------------------------------------------------------
+// Aggregate utilisation at or above which the window counts as "really loaded"
+// without waiting for the sustain counter. This is the mean of the 4 per-domain
+// peak busy rates (‰), so the sum must reach 2000: one core pinned at 100 %
+// yields only 250 and a single hot domain plus a moderately busy one still stays
+// under, while two domains saturating do trip it. The measured static desktop
+// averages roughly 260 ‰ by this metric.
+constexpr uint32_t kSustainedAvgPm = 500u;
+// A single performance domain must stay this hot for kHotSustainTicks windows
+// before a one-thread workload is treated as sustained (~6 windows × 8–16 ms
+// ≈ 50–100 ms). A migrating background thread never reaches this.
+constexpr uint32_t kHotBusyPm = 800u;
+constexpr unsigned kHotSustainTicks = 6u;
+// Ceiling for DDR when the window is not "really loaded": one background core
+// cannot consume the full LPDDR5X tier, and level 7 still leaves >12 GB/s.
+// Raising this to kDdrLevels - 2u (level 8) or kDdrLevels - 1u (level 9) is the
+// single-constant rollback for the DDR part of this change.
+constexpr unsigned kTopCeilDdr = kDdrLevels - 3u;
+// Deep-idle polling: below this rate for kDeepIdleTicks windows the governor
+// may sleep kDeepIdleSleepMs instead of 16 ms. Kept at 24 ms so a touch-induced
+// load spike is still seen within roughly one frame.
+constexpr uint32_t kDeepIdleBusyPm = 120u;
+constexpr unsigned kDeepIdleTicks = 8u;
+constexpr unsigned kDeepIdleSleepMs = 24u;
+
 struct BcmInfo {
     uint32_t addr;
     uint32_t unit;
@@ -418,9 +454,15 @@ void governorThread(void *, wait_result_t) {
     bool ddrInitTried = false;
     unsigned ddrDelayTicks = 0;
     unsigned downDdr = 0;
+    // Hysteresis state for the static-desktop policy (see kHotSustainTicks).
+    unsigned hotTicks = 0;      // consecutive windows with one domain really hot
+    unsigned deepIdleTicks = 0; // consecutive windows below kDeepIdleBusyPm
+    bool deepIdle = false;
+    bool sustained = false;
 
     for (;;) {
-        IOSleep(fastPoll ? 8 : 16);
+        // Deep idle may poll slower; framing and any load keep the 16 ms cadence.
+        IOSleep(fastPoll ? 8 : (deepIdle ? kDeepIdleSleepMs : 16u));
         const uint64_t t = mach_absolute_time();
         const uint64_t dt = t - lastT;
         lastT = t;
@@ -513,6 +555,37 @@ void governorThread(void *, wait_result_t) {
                 down[d] = 0;
             }
         }
+        // Sustained-load classification, evaluated once per window for L3 + DDR.
+        // `sustained` means "the window is genuinely loaded". A single core
+        // briefly spiking to 100 % is NOT enough: either the aggregate of the
+        // per-domain peaks says the machine is busy, or one domain must stay hot
+        // for kHotSustainTicks windows. Background threads that migrate between
+        // cores fail both tests, which is exactly the measured case.
+        // `framing` bypasses this entirely — see the call sites below.
+        uint64_t sumBusy = 0;
+        for (unsigned d = 0; d < kDomains; ++d) sumBusy += busy[d];
+        const uint32_t avgBusy = static_cast<uint32_t>(sumBusy / kDomains);
+        if (maxPBusy >= kHotBusyPm) {
+            if (hotTicks < kHotSustainTicks) ++hotTicks;
+        } else {
+            hotTicks = 0;
+        }
+        sustained = (avgBusy >= kSustainedAvgPm) || (hotTicks >= kHotSustainTicks);
+
+        // maxPBusy deliberately excludes d0 (it only aggregates the performance
+        // domains, see the `d > 0` guard on its update), so a quiet big cluster
+        // with a busy little cluster - exactly what a touch or a UI thread looks
+        // like - must not count as deep idle. Slowing the governor to 24 ms while
+        // d0 is loaded would delay the boost that a drag needs by up to three
+        // 120 Hz frames, so d0 gates this tier too.
+        const bool allDomainsQuiet = maxPBusy < kDeepIdleBusyPm && busy[0] < kDeepIdleBusyPm;
+        if (allDomainsQuiet) {
+            if (deepIdleTicks < kDeepIdleTicks) ++deepIdleTicks;
+        } else {
+            deepIdleTicks = 0;
+        }
+        deepIdle = deepIdleTicks >= kDeepIdleTicks;
+
         fastPoll = framing || maxPBusy >= 350;
 
         if (gL3.va && (rd32(gL3.va, kRegEnable) & 1)) {
@@ -526,19 +599,33 @@ void governorThread(void *, wait_result_t) {
             }
             if (l3Ready && gL3Levels.count) {
                 unsigned wantL3 = gL3Levels.count - 1;
+                // Static-desktop fix: a lone core spiking to 100 % used to jump
+                // straight to the top L3 slot (2035 MHz measured on an idle
+                // desktop) because the `>= 650` branch below unconditionally
+                // selected the highest level. Outside framing, the top slot now
+                // requires a genuinely sustained load; a single-core burst tops
+                // out at 60 % of the ladder until kHotSustainTicks confirms it.
+                const unsigned ceilL3 = (gL3Levels.count - 1) * 60u / 100u;
                 if (maxPBusy < 650) {
                     wantL3 = static_cast<unsigned>(maxPBusy * (gL3Levels.count - 1) / 650);
                     if (framing) {
                         const unsigned floorL3 = (gL3Levels.count - 1) * 30u / 100u;
                         if (wantL3 < floorL3) wantL3 = floorL3;
                     }
+                    if (!framing && !sustained && wantL3 > ceilL3) wantL3 = ceilL3;
+                } else if (!framing && !sustained) {
+                    wantL3 = ceilL3;
                 }
                 if (wantL3 > curL3) {
                     curL3 = wantL3;
                     downL3 = 0;
                     setL3Level(curL3);
                 } else if (wantL3 < curL3) {
-                    if (++downL3 >= 8) {
+                    // Static-desktop fix: 8 windows (~64–128 ms) of hold before dropping
+                    // L3. Dropping to 3 windows in the quiet, non-framing case removes
+                    // needless latency; framing keeps the original 8 for stability.
+                    const unsigned holdL3 = (!framing && !fastPoll) ? 3u : 8u;
+                    if (++downL3 >= holdL3) {
                         curL3 = wantL3;
                         downL3 = 0;
                         setL3Level(curL3);
@@ -573,20 +660,40 @@ void governorThread(void *, wait_result_t) {
             if (gDdr.ready) {
                 unsigned wantDdr = 0u;
                 if (maxPBusy >= 500u) {
-                    wantDdr = kDdrLevels - 1u;
+                    // Static-desktop fix: an instantaneous 50 % across a single
+                    // background core is not a bandwidth emergency. Only a real
+                    // sustained load may request the top tier; otherwise the
+                    // ceiling is kTopCeilDdr.
+                    // FRAMING IS EXEMPT AND STILL GETS THE TOP TIER: the first
+                    // term keeps the original `kDdrLevels - 1u` unconditionally
+                    // whenever a GPU submission is in flight, so the historical
+                    // stutter protection is untouched.
+                    wantDdr = (framing || sustained) ? (kDdrLevels - 1u) : kTopCeilDdr;
                 } else if (framing && maxPBusy >= 150u) {
+                    // Framing escalation is unchanged: any GPU submission with a
+                    // measurably busy CPU domain goes straight to level 6.
                     wantDdr = 6u;
                 } else if (maxPBusy >= 200u) {
                     wantDdr = 3u + static_cast<unsigned>((maxPBusy - 200u) * (kDdrLevels - 4u) / 300u);
                     if (wantDdr >= kDdrLevels) wantDdr = kDdrLevels - 1u;
+                    // Same ceiling outside framing: a single hot core tops out at
+                    // kTopCeilDdr instead of the full 16.5 GB/s tier.
+                    if (!framing && !sustained && wantDdr > kTopCeilDdr) wantDdr = kTopCeilDdr;
                 } else if (framing || maxPBusy >= 80u || busy[0] >= 500u) {
                     wantDdr = 2u;
                 }
+                // Never leave a framing window on a reduced tier: if the previous
+                // static window had already dropped the vote, framing must be able
+                // to climb back immediately (upgrade path is unconditional below).
                 if (wantDdr > gDdr.curLevel) {
                     downDdr = 0u;
                     sendCpuDdrVote(wantDdr);
                 } else if (wantDdr < gDdr.curLevel) {
-                    if (++downDdr >= (fastPoll ? 24u : 12u)) {
+                    // Static-desktop fix: 12/24 windows (~190–380 ms) held DDR high
+                    // long after a transient. 4 windows (~32–64 ms) in the quiet
+                    // non-framing case; framing keeps the original 24 for stability.
+                    const unsigned holdDdr = (!framing && !fastPoll) ? 4u : (fastPoll ? 24u : 12u);
+                    if (++downDdr >= holdDdr) {
                         downDdr = 0u;
                         sendCpuDdrVote(wantDdr);
                     }
