@@ -16,8 +16,11 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOUserClient.h>
+#include <IOKit/pwr_mgt/IOPM.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSArray.h>
@@ -547,6 +550,70 @@ static uint64_t gApiPowerOn;
 static uint64_t gApiPowerFailed;
 static uint64_t gApiPowerSkipped;
 
+namespace {
+uint32_t gWranglerObservationStarted;
+uint32_t gWranglerAttached;
+int gWranglerDesired;
+bool gWranglerOwnsOff;
+thread_call_t gWranglerBacklightCall;
+
+void applyWranglerBacklight(thread_call_param_t, thread_call_param_t)
+{
+    const bool on = __atomic_load_n(&gWranglerDesired, __ATOMIC_ACQUIRE) != 0;
+    if (on) {
+        if (gWranglerOwnsOff && tb710fu_backlight_power(true)) gWranglerOwnsOff = false;
+    } else if (!tb710fu_backlight_is_off() && tb710fu_backlight_power(false)) {
+        gWranglerOwnsOff = true;
+    }
+}
+
+IOReturn wranglerPowerChanged(void *, void *, UInt32 message, IOService *, void *argument, vm_size_t size)
+{
+    if (message != kIOMessageDeviceWillPowerOff && message != kIOMessageDeviceHasPoweredOn) {
+        return kIOReturnUnsupported;
+    }
+    if (!argument || size < sizeof(IOPowerStateChangeNotification)) return kIOReturnBadArgument;
+    const auto *notification = static_cast<const IOPowerStateChangeNotification *>(argument);
+    const auto state = notification->stateNumber;
+    const bool on = message == kIOMessageDeviceHasPoweredOn;
+    printf("TB710FU GopDisplay: wrangler power %s state=%lu apply=%u\n",
+           on ? "up" : "down", static_cast<unsigned long>(state), gWranglerBacklightCall ? 1u : 0u);
+    // Match the display sleep and wake ordinals used by IOPMrootDomain. Leave dim alone.
+    if (gWranglerBacklightCall && ((on && state == 4) || (!on && state <= 2))) {
+        __atomic_store_n(&gWranglerDesired, on ? 1 : 0, __ATOMIC_RELEASE);
+        thread_call_enter(gWranglerBacklightCall);
+    }
+    return kIOReturnSuccess;
+}
+
+bool wranglerMatched(void *, void *, IOService *wrangler, IONotifier *)
+{
+    if (__atomic_exchange_n(&gWranglerAttached, 1u, __ATOMIC_ACQ_REL)) return true;
+    if (!wrangler->registerInterest(gIOGeneralInterest, wranglerPowerChanged, nullptr)) {
+        __atomic_store_n(&gWranglerAttached, 0u, __ATOMIC_RELEASE);
+        return false;
+    }
+    printf("TB710FU GopDisplay: IODisplayWrangler power observer registered\n");
+    return true;
+}
+
+void startWranglerObservation()
+{
+    if (__atomic_exchange_n(&gWranglerObservationStarted, 1u, __ATOMIC_ACQ_REL)) return;
+    unsigned mode = 1;
+    PE_parse_boot_argn("tb710fu-backlight", &mode, sizeof(mode));
+    if (mode == 2) {
+        gWranglerBacklightCall = thread_call_allocate_with_options(applyWranglerBacklight, nullptr,
+            THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    }
+    OSDictionary *matching = IOService::serviceMatching("IODisplayWrangler");
+    if (matching) {
+        (void)IOService::addMatchingNotification(gIOFirstMatchNotification, matching, wranglerMatched, nullptr);
+        matching->release();
+    }
+}
+} // namespace
+
 extern "C" void native_legacy_api_power_observed(uint32_t skip, uint32_t powered, int status)
 {
     uint64_t *counter = powered ? &gApiPowerOn : &gApiPowerOff;
@@ -608,6 +675,7 @@ extern "C" void native_legacy_registration_observed(IOService *display)
 {
     if (display) {
         printf("TB710FU GopDisplay: registered %s\n", display->getName());
+        startWranglerObservation();
     }
 }
 
