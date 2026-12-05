@@ -544,42 +544,6 @@ install_bt_power_agent(proc_t p, user_addr_t scratch)
     printf("TB710FU boot-policy: installed bt-power LaunchAgent (%zu bytes)\n", total);
 }
 
-/* v91 launched watchdogd even after writing the pre-launch override.
- * Ask the running system domain to unload the job for this boot. The
- * existing kernel guard still covers exits before launchctl can run. */
-static const char watchdog_bootout_plist[] =
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-    "<plist version=\"1.0\"><dict>"
-    "<key>Label</key><string>org.unixnu.tb710fu.watchdog-bootout</string>"
-    "<key>RunAtLoad</key><true/>"
-    "<key>ProgramArguments</key><array>"
-    "<string>/bin/sh</string><string>-c</string>"
-    "<string>args=$(/usr/sbin/sysctl -n kern.bootargs) || exit 1; "
-    "case \" $args \" in *\" disable-watchdogd=1 \"*) ;; *) exit 0;; esac; "
-    "output=$(/bin/launchctl bootout system/com.apple.watchdogd 2&gt;&amp;1); rc=$?; "
-    "/usr/bin/logger -t tb710fu-watchdog \"bootout status=$rc $output\"; exit \"$rc\"</string>"
-    "</array></dict></plist>\n";
-
-static void
-install_watchdog_bootout(proc_t p, user_addr_t scratch)
-{
-    const char *dir = "/Library/LaunchDaemons";
-    const char *path = "/Library/LaunchDaemons/org.unixnu.tb710fu.watchdog-bootout.plist";
-    const char *temp = "/Library/LaunchDaemons/.tb710fu-watchdog-bootout.tmp";
-    int32_t result = 0;
-    int error = copyout(dir, scratch, strlen(dir) + 1);
-    if (!error) {
-        struct mkdir_args md = { .path = scratch, .mode = 0755 };
-        error = mkdir(p, &md, &result);
-        if (error == EEXIST) error = 0;
-    }
-    if (!error) {
-        error = boot_policy_replace(p, scratch, path, temp, watchdog_bootout_plist,
-                                    sizeof(watchdog_bootout_plist) - 1);
-    }
-    printf("TB710FU boot-policy: watchdogd bootout job install status=%d\n", error);
-}
-
 volatile int tb710fu_watchdog_policy_status = -1;
 
 static int
@@ -649,7 +613,6 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     repair_wifi_service(p, scratch);
     seed_preferred_order(p, scratch);
     install_bt_power_agent(p, scratch);
-    if (enabled == 1u) install_watchdog_bootout(p, scratch);
 
     if (!enabled && !jobs[0]) {
         tb710fu_watchdog_policy_status = 0;

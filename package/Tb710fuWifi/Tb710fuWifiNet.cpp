@@ -19,6 +19,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/libkern.h>
 #include <mach/kmod.h>
+#include <net/if.h>
 #include <net/if_types.h>
 #include <net/kpi_interface.h>
 #include <pexpert/pexpert.h>
@@ -35,6 +36,7 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" volatile int32_t native_tb710fu_wifi_stats[16];
 extern "C" void tb710fu_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_Tb710fuWifiNet.cpp");
 extern "C" errno_t ifnet_set_link_quality(ifnet_t interface, int quality);
+extern "C" void dlil_post_sifflags_msg(ifnet_t interface);
 
 #define TB_SIOCSA80211 0x802869c8UL
 #define TB_SIOCGA80211 0xc02869c9UL
@@ -361,7 +363,17 @@ IOReturn iface_attachToDataLinkLayer(void *self, IOOptionBits options, void *par
         char name[16];
         snprintf(name, sizeof(name), "%s%u", prefix ? prefix : "en", (unsigned)unit);
         reinterpret_cast<IOService *>(self)->setProperty("IOInterfaceName", name);
-        printf("TB710FU WifiNet: attachToDataLinkLayer %s (IFNET_SUBFAMILY_WIFI)\n", name);
+        /* 26C5035r airportd applies the saved radio preference when the BSD
+         * interface is administratively up. A down attach requests radio-off.
+         * Publish the initial flag transition through XNU's SIOCSIFFLAGS event. */
+        typedef ifnet_t (*GetIfnetFn)(const void *);
+        ifnet_t ifp = ifaceSlot<GetIfnetFn>(kIfaceSlotGetIfnet)(self);
+        if (ifp && (ifnet_flags(ifp) & IFF_UP) == 0 &&
+            ifnet_set_flags(ifp, IFF_UP, IFF_UP) == 0) {
+            dlil_post_sifflags_msg(ifp);
+        }
+        printf("TB710FU WifiNet: attachToDataLinkLayer %s (IFNET_SUBFAMILY_WIFI, flags 0x%x)\n",
+               name, ifp ? (unsigned)ifnet_flags(ifp) : 0u);
     }
     return result;
 }
