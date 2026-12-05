@@ -1184,6 +1184,53 @@ void btWorker(void *, wait_result_t)
         return false;
     };
 
+    /* ---- graded idle sleep ---------------------------------------------------------------------
+     * The bridge thread has no wake channel: kTtyOps.wake is a no-op (L1070) and GENI raises no
+     * interrupt (SE_IRQ_EN is cleared in Tb710fuBluetoothGeni.c:143), so every RX/TX byte is found by
+     * polling. The cost of that polling is this loop's sleep, and the old shape
+     * (IOSleep(idleTicks < 40u ? 1u : 4u)) kept a permanent ~250 wakeups/s even when nothing had
+     * happened for hours.
+     *
+     * Why the tiers are safe. At the negotiated 3.2 Mbaud (TB_BT_MAX_SPEED,
+     * Tb710fuBluetoothBoard.h:126) 8N1 delivers ~320 bytes/ms, while the GENI RX FIFO holds only
+     * rx_depth_words - 2 words (typically 14 words / ~56 bytes, Tb710fuBluetoothGeni.c:188) -- about
+     * 0.18 ms of wire time. The FIFO is therefore far too small to absorb a poll interval at ANY
+     * tier, including the original 1..4 ms one: the RX path has always depended on the SE deasserting
+     * RFR (S_PARAM_RFR_OPEN + TB_GENI_RX_RFR_WATERMARK, Tb710fuBluetoothGeni.c:188-190, :210) so the
+     * controller holds the surplus in its own buffer. HCI init (0x0c03/0x1001/0x1002/0x0c1a) and
+     * keyboard pairing are the proof that this mechanism works on this part. Lengthening the sleep
+     * does not add a new dependency on flow control, it only lengthens an existing one.
+     *
+     * What the tiers actually gate is the first look after a quiet period, never sustained
+     * throughput: processUartRx() returns true as soon as it reads a single byte, which sets `busy`
+     * and resets idleTicks, so the very next iteration is back on the 1 ms tier. A running transfer
+     * therefore cannot be throttled by this table -- it only bounds how long the first byte of a new
+     * burst may sit in the controller, i.e. latency, not loss.
+     *
+     * Tiers (idleTicks counts consecutive loop iterations that moved no data):
+     *   1..39   -> 1 ms   (unchanged) fresh traffic
+     *   40..399 -> 4 ms   (unchanged, ~250 wakeups/s) the old steady state. Deliberately left at the
+     *                     old value: this window is reached after only ~40 ms of silence, which is
+     *                     ordinary between keystrokes, so slowing it here would add latency to
+     *                     exactly the interactive case without buying much.
+     *   >= 400  -> 20 ms  (~50 wakeups/s) ~1.5 s of continuous silence: deep idle. This is the tier
+     *                     that fixes the reported problem -- a paired, open, otherwise untouched
+     *                     link used to stay at 250 wakeups/s forever.
+     * The deep tier is capped at 20 ms on purpose: this thread is the only path for BLE HID input,
+     * so the first report after a quiet period waits at most one tier period, and 20 ms keeps that
+     * near one 60 Hz frame. Raise kIdleSlowSleepMs only together with the wake channel below.
+     *
+     * Deliberately not done here: a real wake channel. bt_kick() (Tb710fuBtTty.c:78) is already called
+     * after every tty write and after TX room frees, and it only needs kTtyOps.wake (currently a no-op
+     * lambda at L1070) to become a thread_wakeup on this thread. That would let the deep tier go to
+     * 100 ms or more at zero latency cost. It is not done here because it changes who may touch this
+     * loop's state (a second thread waking a sleeping worker) and cannot be validated without the
+     * hardware; see scratch/reports/bt-idle.md. */
+    static constexpr uint32_t kIdleFastTicks    = 40u;   /* < this many ticks: 1 ms */
+    static constexpr uint32_t kIdleSlowTicks    = 400u;  /* >= this many ticks: 20 ms */
+    static constexpr uint32_t kIdleFastSleepMs  = 1u;
+    static constexpr uint32_t kIdleMidSleepMs   = 4u;    /* unchanged from the old steady state */
+    static constexpr uint32_t kIdleSlowSleepMs  = 20u;
     uint32_t idleTicks = 0;
     for (;;) {
         bool busy = false;
@@ -1234,7 +1281,12 @@ void btWorker(void *, wait_result_t)
             idleTicks = 0;
         } else {
             ++idleTicks;
-            IOSleep(idleTicks < 40u ? 1u : 4u);
+            /* Graded idle sleep; see the tier table above. busy resets idleTicks, so the first idle
+             * iteration after any traffic still sleeps 1 ms and latency is unchanged there. */
+            const uint32_t sleepMs = idleTicks < kIdleFastTicks ? kIdleFastSleepMs
+                                   : idleTicks < kIdleSlowTicks ? kIdleMidSleepMs
+                                                                : kIdleSlowSleepMs;
+            IOSleep(sleepMs);
         }
     }
 }
