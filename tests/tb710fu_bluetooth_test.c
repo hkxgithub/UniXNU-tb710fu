@@ -433,7 +433,7 @@ static void testGeniWriteRead(void)
     CHECK(memcmp(got, gFake.rx, 7) == 0);
     CHECK_EQ(got[6], 0x77u);
 
-    /* A buffer smaller than the FIFO reports the overflow instead of silently dropping. */
+    /* A bounded read leaves whole FIFO words queued, including the partial tail. */
     resetFake(&gFake);
     CHECK_EQ(tb_bt_geni_probe(&geni, &kFakeOps), TB_BT_GENI_OK);
     geni.baud = TB_BT_INIT_SPEED;
@@ -441,12 +441,20 @@ static void testGeniWriteRead(void)
     geni.clk_div = 4u;
     CHECK_EQ(tb_bt_geni_set_rate(&geni, TB_BT_INIT_SPEED, 7372800u, 4u), TB_BT_GENI_OK);
     CHECK_EQ(tb_bt_geni_config(&geni), TB_BT_GENI_OK);
-    memset(gFake.rx, 0xab, 20u);
-    gFake.rx_bytes = 20u;
-    uint8_t small[8];
+    for (unsigned i = 0; i < 19u; ++i) gFake.rx[i] = (uint8_t)i;
+    gFake.rx_bytes = 19u;
+    gFake.rx_last_burst = true;
+    uint8_t small[9];
     have = 0;
-    CHECK_EQ(tb_bt_geni_read(&geni, small, sizeof small, &have), TB_BT_GENI_OVERFLOW);
+    CHECK_EQ(tb_bt_geni_read(&geni, small, sizeof small, &have), TB_BT_GENI_OK);
     CHECK_EQ(have, 8u);
+    CHECK(memcmp(small, gFake.rx, have) == 0);
+    CHECK_EQ(tb_bt_geni_read(&geni, small, sizeof small, &have), TB_BT_GENI_OK);
+    CHECK_EQ(have, 8u);
+    CHECK(memcmp(small, gFake.rx + 8u, have) == 0);
+    CHECK_EQ(tb_bt_geni_read(&geni, small, sizeof small, &have), TB_BT_GENI_OK);
+    CHECK_EQ(have, 3u);
+    CHECK(memcmp(small, gFake.rx + 16u, have) == 0);
 
     /* Flow control: masking CTS writes the manual RFR and sets the mask; releasing clears both. */
     CHECK_EQ(tb_bt_geni_set_flow(&geni, false), TB_BT_GENI_OK);

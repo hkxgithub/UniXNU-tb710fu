@@ -489,6 +489,12 @@ bool wifi_start(void *self, IOService *provider)
         return false;
     }
     obj->iface = iface;
+    /* IONetworkInterface::isPrimaryInterface() answers from these two flags, and
+     * airportd ignores an interface that does not claim to be the primary one:
+     * it scans through it but never asks the driver to associate. The controller
+     * already carries IOBuiltin; the interface needs its own copy. */
+    iface->setProperty("IOBuiltin", true);
+    iface->setProperty("IOPrimaryInterface", true);
     iface->setProperty("IO80211InterfaceRole", "Infrastructure");
     iface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd");
     iface->registerService();

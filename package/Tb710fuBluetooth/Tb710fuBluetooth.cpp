@@ -272,7 +272,7 @@ uint32_t rxPump()
             total += got;
             (void)tb_bt_h4_parser_feed(&gParser, bytes, got);
         }
-        if (rc == TB_BT_GENI_OVERFLOW) native_tb710fu_bt_stats[1] = -TB_BT_GENI_OVERFLOW;
+        if (rc != TB_BT_GENI_OK) native_tb710fu_bt_stats[1] = -rc;
         if (!got) break;
     }
     return total;
