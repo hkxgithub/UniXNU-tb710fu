@@ -84,6 +84,283 @@ clean_stale_network_interfaces(proc_t p, user_addr_t scratch)
     printf("TB710FU boot-policy: removed stale NetworkInterfaces.plist (Tb710fuEthernet -> en0 WifiNet) status=%d\n", uerr);
 }
 
+/* -------------------------------------------------------------------------
+ * Wi-Fi auto-join repair.
+ *
+ * Two separate defects keep the saved network from coming back by itself:
+ *
+ *  1. The Tb710fuEthernet -> Tb710fuWifiNet migration left the en0
+ *     NetworkService typed as "Ethernet". NetworkInterfaces.plist already names
+ *     en0 as IEEE80211 / Wi-Fi, so configd rebuilds a correct service once the
+ *     stale preferences.plist is gone. That is the same repair this file already
+ *     applies to NetworkInterfaces.plist, and it has to run before launchd
+ *     because configd rewrites the file from memory afterwards.
+ *
+ *  2. airportd auto-joins by walking PreferredOrder in
+ *     com.apple.airport.preferences.plist. The list is empty here because every
+ *     association so far was started by the kernel, never by the daemon itself,
+ *     so the daemon has nothing to walk. Fill it from the saved networks.
+ *
+ * The saved-network store is a binary plist whose dictionary key is the literal
+ * string "wifi.network.ssid." followed by the SSID. A bplist ASCII string of 15
+ * or more bytes is encoded as 0x5F, an int marker 0x10, then the byte length, so
+ * the SSID length is exactly length - 18 and no printable-run guessing is
+ * needed. Anything else is treated as an unexpected layout and left alone.
+ * ------------------------------------------------------------------------- */
+#define TB710FU_BOOTP_FILE_MAX 16384
+#define TB710FU_BOOTP_SSID_MARK "wifi.network.ssid."
+#define TB710FU_BOOTP_SSID_SKIP (sizeof(TB710FU_BOOTP_SSID_MARK) - 1)
+
+static char gBootPolicySource[TB710FU_BOOTP_FILE_MAX];
+static char gBootPolicyTarget[TB710FU_BOOTP_FILE_MAX];
+
+static const char *
+boot_policy_find(const char *hay, size_t hay_len, const char *needle)
+{
+    const size_t nlen = strlen(needle);
+    if (!nlen || hay_len < nlen) {
+        return NULL;
+    }
+    for (size_t i = 0; i + nlen <= hay_len; ++i) {
+        if (memcmp(hay + i, needle, nlen) == 0) {
+            return hay + i;
+        }
+    }
+    return NULL;
+}
+
+static size_t
+boot_policy_read(proc_t p, user_addr_t scratch, const char *path, char *dst, size_t cap)
+{
+    if (copyout(path, scratch, strlen(path) + 1) != 0) {
+        return 0;
+    }
+    int32_t result = 0;
+    struct open_args op = { .path = scratch, .flags = O_RDONLY, .mode = 0 };
+    if (open(p, &op, &result) != 0 || result < 0) {
+        return 0;
+    }
+    int fd = result;
+    size_t total = 0;
+    while (total < cap) {
+        size_t want = cap - total;
+        if (want > 0x1f0) {
+            want = 0x1f0;
+        }
+        struct read_args rd = { .fd = fd, .cbuf = scratch + 0x200, .nbyte = want };
+        user_ssize_t nread = 0;
+        if (read(p, &rd, &nread) != 0 || nread <= 0) {
+            break;
+        }
+        if (copyin(scratch + 0x200, dst + total, (size_t)nread) != 0) {
+            break;
+        }
+        total += (size_t)nread;
+        if ((size_t)nread < want) {
+            break;
+        }
+    }
+    struct close_args cl = { .fd = fd };
+    (void)sys_close(p, &cl, &result);
+    return total;
+}
+
+static int
+boot_policy_write(proc_t p, user_addr_t scratch, const char *path, const char *src, size_t len)
+{
+    if (copyout(path, scratch, strlen(path) + 1) != 0) {
+        return -1;
+    }
+    int32_t result = 0;
+    struct open_args op = {
+        .path = scratch,
+        .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
+        .mode = 0644,
+    };
+    if (open(p, &op, &result) != 0 || result < 0) {
+        return -1;
+    }
+    int fd = result;
+    size_t sent = 0;
+    while (sent < len) {
+        size_t piece = len - sent;
+        if (piece > 0x1f0) {
+            piece = 0x1f0;
+        }
+        if (copyout(src + sent, scratch + 0x200, piece) != 0) {
+            break;
+        }
+        struct write_args wr = { .fd = fd, .cbuf = scratch + 0x200, .nbyte = piece };
+        user_ssize_t written = 0;
+        if (write(p, &wr, &written) != 0 || written != (user_ssize_t)piece) {
+            break;
+        }
+        sent += piece;
+    }
+    struct fchown_args owner = { .fd = fd, .uid = 0, .gid = 0 };
+    (void)fchown(p, &owner, &result);
+    struct fchmod_args mode = { .fd = fd, .mode = 0644 };
+    (void)fchmod(p, &mode, &result);
+    struct fsync_args sync = { .fd = fd };
+    (void)fsync(p, &sync, &result);
+    struct close_args cl = { .fd = fd };
+    (void)sys_close(p, &cl, &result);
+    return sent == len ? 0 : -1;
+}
+
+/* The saved SSID as the store spells it, or 0 when the layout is not the one
+ * this repair understands. */
+static size_t
+boot_policy_saved_ssid(const char *data, size_t len, char *ssid, size_t cap)
+{
+    const size_t skip = TB710FU_BOOTP_SSID_SKIP;
+    for (size_t i = 0; i + skip < len; ++i) {
+        if (memcmp(data + i, TB710FU_BOOTP_SSID_MARK, skip) != 0) {
+            continue;
+        }
+        if (i < 3 || (unsigned char)data[i - 3] != 0x5f ||
+            (unsigned char)data[i - 2] != 0x10) {
+            continue;
+        }
+        const size_t total = (unsigned char)data[i - 1];
+        if (total <= skip || total - skip > cap || i + total > len) {
+            continue;
+        }
+        const size_t name_len = total - skip;
+        memcpy(ssid, data + i + skip, name_len);
+        return name_len;
+    }
+    return 0;
+}
+
+/* The saved network service for en0 was created while the interface was still
+ * Tb710fuEthernet, so it is typed Ethernet in preferences.plist even though
+ * NetworkInterfaces.plist already names en0 as IEEE80211 / Wi-Fi. configd treats
+ * preferences.plist as authoritative, so airportd never sees a Wi-Fi service and
+ * therefore never auto-joins. Dropping the stale file is the same repair this
+ * file already applies to NetworkInterfaces.plist: configd rebuilds the service
+ * from the interface description on the next boot, and that description is
+ * already correct. */
+static void
+repair_wifi_service(proc_t p, user_addr_t scratch)
+{
+    unsigned wifi = 0;
+    if (!PE_parse_boot_argn("wifi", &wifi, sizeof(wifi)) || wifi < 5u) {
+        return;
+    }
+    const char *path = "/Library/Preferences/SystemConfiguration/preferences.plist";
+    const size_t len = boot_policy_read(p, scratch, path, gBootPolicySource,
+                                       sizeof(gBootPolicySource));
+    if (!len) {
+        printf("TB710FU boot-policy: preferences.plist absent, configd builds the Wi-Fi service\n");
+        return;
+    }
+    if (len == sizeof(gBootPolicySource)) {
+        printf("TB710FU boot-policy: preferences.plist larger than this repair reads, left alone\n");
+        return;
+    }
+    if (!boot_policy_find(gBootPolicySource, len, "Ethernet Adapter (en0)")) {
+        printf("TB710FU boot-policy: preferences.plist already types en0 as Wi-Fi\n");
+        return;
+    }
+    /* Keep a copy so the previous configuration can be restored by hand if the
+     * regenerated one turns out wrong. The stale file is only dropped once that
+     * copy is on disk, so a failed backup leaves the boot working as before. */
+    const char *backup = "/Library/Preferences/SystemConfiguration/preferences.plist.tb710fu-eth";
+    if (boot_policy_write(p, scratch, backup, gBootPolicySource, len) != 0) {
+        printf("TB710FU boot-policy: preferences.plist backup failed, stale service kept\n");
+        return;
+    }
+    if (copyout(path, scratch, strlen(path) + 1) != 0) {
+        return;
+    }
+    int32_t result = 0;
+    struct unlink_args ua = { .path = scratch };
+    const int uerr = unlink(p, &ua, &result);
+    printf("TB710FU boot-policy: removed stale preferences.plist so configd rebuilds the Wi-Fi service status=%d\n", uerr);
+}
+
+static void
+seed_preferred_order(proc_t p, user_addr_t scratch)
+{
+    unsigned wifi = 0;
+    if (!PE_parse_boot_argn("wifi", &wifi, sizeof(wifi)) || wifi < 5u) {
+        return;
+    }
+    const char *known = "/Library/Preferences/com.apple.wifi.known-networks.plist";
+    const size_t known_len = boot_policy_read(p, scratch, known, gBootPolicySource,
+                                              sizeof(gBootPolicySource));
+    if (!known_len) {
+        printf("TB710FU boot-policy: no saved Wi-Fi network, preferred order left empty\n");
+        return;
+    }
+    if (known_len == sizeof(gBootPolicySource)) {
+        printf("TB710FU boot-policy: saved network store larger than this repair reads\n");
+        return;
+    }
+    char ssid[33] = { 0 };
+    const size_t ssid_len = boot_policy_saved_ssid(gBootPolicySource, known_len, ssid, 32);
+    if (!ssid_len) {
+        printf("TB710FU boot-policy: saved network store has no ssid key this build reads\n");
+        return;
+    }
+    const char *prefs = "/Library/Preferences/SystemConfiguration/com.apple.airport.preferences.plist";
+    const size_t prefs_len = boot_policy_read(p, scratch, prefs, gBootPolicySource,
+                                              sizeof(gBootPolicySource));
+    if (!prefs_len) {
+        printf("TB710FU boot-policy: airport preferences unreadable, preferred order left empty\n");
+        return;
+    }
+    if (prefs_len == sizeof(gBootPolicySource)) {
+        printf("TB710FU boot-policy: airport preferences larger than this repair reads\n");
+        return;
+    }
+    const char *at = boot_policy_find(gBootPolicySource, prefs_len, "PreferredOrder</key>");
+    if (!at) {
+        printf("TB710FU boot-policy: airport preferences carry no PreferredOrder key\n");
+        return;
+    }
+    const size_t seen = (size_t)(at - gBootPolicySource);
+    const char *value = boot_policy_find(at, prefs_len - seen, "<array");
+    if (!value) {
+        printf("TB710FU boot-policy: airport preferences carry no array after PreferredOrder\n");
+        return;
+    }
+    /* "<array" is six bytes, so the tag ends at value[5]; an empty list is
+     * "<array/>" and a filled one is "<array>". */
+    if (value[6] != '/') {
+        printf("TB710FU boot-policy: preferred order for \"%s\" already populated\n", ssid);
+        return;
+    }
+    const char *empty = value;
+    char insert[96];
+    size_t used = 0;
+    const char *open_tag = "<array><string>";
+    const char *close_tag = "</string></array>";
+    memcpy(insert + used, open_tag, strlen(open_tag));
+    used += strlen(open_tag);
+    memcpy(insert + used, ssid, ssid_len);
+    used += ssid_len;
+    memcpy(insert + used, close_tag, strlen(close_tag));
+    used += strlen(close_tag);
+
+    const size_t head = (size_t)(empty - gBootPolicySource);
+    const size_t tail_at = head + strlen("<array/>");
+    if (tail_at > prefs_len || head + used + (prefs_len - tail_at) > sizeof(gBootPolicyTarget)) {
+        printf("TB710FU boot-policy: airport preferences too large to repair\n");
+        return;
+    }
+    memcpy(gBootPolicyTarget, gBootPolicySource, head);
+    memcpy(gBootPolicyTarget + head, insert, used);
+    memcpy(gBootPolicyTarget + head + used, gBootPolicySource + tail_at, prefs_len - tail_at);
+    const size_t out_len = head + used + (prefs_len - tail_at);
+    if (boot_policy_write(p, scratch, prefs, gBootPolicyTarget, out_len) != 0) {
+        printf("TB710FU boot-policy: airport preferences write failed\n");
+        return;
+    }
+    printf("TB710FU boot-policy: preferred Wi-Fi network \"%s\" added to the airport order\n", ssid);
+}
+
 static const char bt_power_agent_plist[] =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -217,6 +494,8 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     probe_path(p, scratch, "/System/Volumes/Preboot/Cryptexes/OS");
     probe_path(p, scratch, "/System/Volumes/Preboot/84581E99-85BE-4957-AC53-2947E887B3E4");
     clean_stale_network_interfaces(p, scratch);
+    repair_wifi_service(p, scratch);
+    seed_preferred_order(p, scratch);
     install_bt_power_agent(p, scratch);
 
     if (!enabled && !jobs[0]) {
