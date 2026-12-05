@@ -182,6 +182,11 @@ int nw_mainline_init(void) {
   spin_lock_init(&boundary_lock); memset(&status, 0, sizeof(status)); stopping = false;
   memzero_explicit(&ui, sizeof(ui)); bss_count = rx_drops = 0; scan_ack_pending = false;
   memset(&radio, 0, sizeof(radio)); radio.enabled = true; scan_waiting = false; scan_deadline = 0;
+  /* The radio is powered as soon as the module starts, so the station is idle and
+   * not off. Leaving the zeroed NW_STA_OFF here makes every caller that asks for
+   * the radio power read "off" until a join happens, and macOS then writes power
+   * zero back and never associates. */
+  status.state = NW_STA_IDLE;
   join_waiting = false; join_deadline = 0;
   INIT_WORK(&transmit_work, transmit_run);
   /* Keep the UI snapshot outside the kernel collection's fixed data gap. */
