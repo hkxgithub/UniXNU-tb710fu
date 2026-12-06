@@ -529,13 +529,13 @@ void governorThread(void *, wait_result_t) {
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
-            // A GPU submission can boost a CPU domain doing work for the frame.
-            // An idle domain does not need a frame floor.
-            if (framing && (busy[d] != 0 || touchBoost)) {
-                const unsigned minP = touchBoost ? 75u : 65u;
-                const unsigned floorPct = (d > 0 && (busy[d] >= 150 || touchBoost))
+            // A GPU submission or touch can boost a CPU domain doing work for the frame.
+            // Avoid slamming idle Prime/Gold clusters to 75% on every touch.
+            if (framing && (busy[d] >= 50 || (touchBoost && d <= 1))) {
+                const unsigned minP = touchBoost ? 50u : 45u;
+                const unsigned floorPct = (d > 0 && (busy[d] >= 200 || (touchBoost && busy[d] >= 50)))
                                               ? (gFramePct > minP ? gFramePct : minP)
-                                              : (touchBoost ? 55u : gFramePct);
+                                              : (touchBoost ? 45u : gFramePct);
                 while (want + 1 < l.count &&
                        static_cast<uint64_t>(l.khz[want]) * 100 < static_cast<uint64_t>(l.khz[l.count - 1]) * floorPct) {
                     ++want;
@@ -667,20 +667,12 @@ void governorThread(void *, wait_result_t) {
             }
             if (gDdr.ready) {
                 unsigned wantDdr = 0u;
-                if (maxPBusy >= 500u) {
-                    // Static-desktop fix: an instantaneous 50 % across a single
-                    // background core is not a bandwidth emergency. Only a real
-                    // sustained load may request the top tier; otherwise the
-                    // ceiling is kTopCeilDdr.
-                    // FRAMING IS EXEMPT AND STILL GETS THE TOP TIER: the first
-                    // term keeps the original `kDdrLevels - 1u` unconditionally
-                    // whenever a GPU submission is in flight, so the historical
-                    // stutter protection is untouched.
+                if (maxPBusy >= 700u || sustained) {
                     wantDdr = (framing || sustained) ? (kDdrLevels - 1u) : kTopCeilDdr;
+                } else if (maxPBusy >= 500u) {
+                    wantDdr = framing ? 6u : kTopCeilDdr;
                 } else if (framing && maxPBusy >= 150u) {
-                    // Framing escalation is unchanged: any GPU submission with a
-                    // measurably busy CPU domain goes straight to level 6.
-                    wantDdr = 6u;
+                    wantDdr = kTopCeilDdr; /* level 5 (8.17 GB/s), keeps ACV perfmode off */
                 } else if (maxPBusy >= 200u) {
                     wantDdr = 3u + static_cast<unsigned>((maxPBusy - 200u) * (kDdrLevels - 4u) / 300u);
                     if (wantDdr >= kDdrLevels) wantDdr = kDdrLevels - 1u;

@@ -1790,8 +1790,9 @@ void dcvsWorker(void *, wait_result_t)
         prevTime = now;
         const bool ok = ns && ns <= 1000000000ull && busyNs <= ns + 1000000ull &&
                         readGpuTemperature(thermal->getVirtualAddress(), temp);
-        constexpr int kCoolTemp = kTbGpuTripDeciC - kTbGpuHysteresisDeciC;
-        constexpr int kResumeTemp = kTbGpuTripDeciC - 2 * kTbGpuHysteresisDeciC;
+        constexpr int kSoftTemp = 720; /* 72.0C: start smooth frequency taper */
+        constexpr int kCoolTemp = 820; /* 82.0C: hard thermal cool floor */
+        constexpr int kResumeTemp = 760; /* 76.0C: exit hard thermal cool */
         if (!ok || temp >= kCoolTemp) cooling = true;
         else if (temp <= kResumeTemp) cooling = false;
 
@@ -1816,55 +1817,56 @@ void dcvsWorker(void *, wait_result_t)
         if (lastTouch && now >= lastTouch) {
             absolutetime_to_nanoseconds(now - lastTouch, &touchAgeNs);
         }
-        const bool touchBoost = (touchAgeNs <= 250000000ull);
+        const bool touchBoost = (touchAgeNs <= 200000000ull);
         const uint64_t busy = ok ? (busyNs < ns ? busyNs : ns) : 0u;
         const unsigned pct = ok ? static_cast<unsigned>((busy * 100u) / ns) : 0u;
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);
 
-        /* Proportional DCVS scaling across the 12 OPP levels (231..903 MHz):
-         * stay at 231 MHz (100 ms backoff) when idle, jump immediately to 629 MHz on
-         * touch input-boost, and scale promptly to 629/720/903 MHz under load. */
+        /* Thermal-aware proportional DCVS across the 12 OPP levels (231..903 MHz):
+         * keep light UI/scrolling cool at 366..500 MHz instead of jumping straight
+         * to 629..903 MHz, ramp smoothly up to 903 MHz under sustained >= 55-75%
+         * load, and taper linearly between 72C and 82C to prevent bang-bang stutter. */
         const bool extended = (stockDvfs == 1u && ceiling == kTop);
         const unsigned uiFloor = (extended && ok && touchBoost)
-                                     ? 7u
-                                     : ((extended && ok && fenceAgeNs <= 200000000ull) ? 5u : 1u);
-        idleSleepMs = (level == 1u && !cooling && !touchBoost && pct < 3u && fenceAgeNs >= 500000000ull)
+                                     ? 4u /* 422 MHz */
+                                     : ((extended && ok && fenceAgeNs <= 150000000ull) ? 3u /* 366 MHz */ : 1u);
+        idleSleepMs = (level == 1u && !cooling && !touchBoost && pct < 3u && fenceAgeNs >= 400000000ull)
                           ? 100u
                           : ((stockDvfs == 1u) ? 16u : 32u);
         unsigned target = level;
         if (cooling) {
-            target = 1u;
+            target = (level > 3u) ? 3u : 1u;
             quietNs = 0;
-        } else if (pct >= 60u) {
-            target = ceiling;
+        } else if (pct >= 75u) {
+            target = (level + 2u <= ceiling) ? level + 2u : ceiling;
+            quietNs = 0;
+        } else if (pct >= 55u) {
+            target = (level + 1u <= ceiling) ? level + 1u : ceiling;
             quietNs = 0;
         } else if (pct >= 35u) {
-            const unsigned step = (level + 3u <= ceiling) ? level + 3u : ceiling;
-            target = (extended && step < 9u) ? 9u : step;
+            if (level < 6u && level < ceiling) target = level + 1u;
             quietNs = 0;
-        } else if (pct >= 18u) {
-            const unsigned step = (level + 2u <= ceiling) ? level + 2u : ceiling;
-            target = (extended && step < 7u) ? 7u : step;
-            quietNs = 0;
-        } else if (pct >= 8u || touchBoost) {
+        } else if (pct >= 20u || touchBoost) {
             if (level < uiFloor) target = uiFloor;
             quietNs = 0;
-        } else if (pct >= 3u) {
+        } else if (pct >= 5u) {
             quietNs += ns;
-            if (quietNs >= 250000000ull) {
-                target = (level > 1u) ? level - 1u : 1u;
+            if (quietNs >= 120000000ull) {
+                const unsigned floorLvl = (fenceAgeNs <= 150000000ull) ? uiFloor : 1u;
+                target = (level > floorLvl) ? level - 1u : floorLvl;
                 quietNs = 0;
             }
         } else {
             quietNs += ns;
-            if (quietNs >= 200000000ull) {
+            if (quietNs >= 180000000ull) {
                 target = 1u;
                 quietNs = 0;
             }
         }
-        if (!cooling && extended && ok && temp > kResumeTemp) {
-            const unsigned headroom = static_cast<unsigned>(kCoolTemp - temp);
-            const unsigned limit = 1u + (ceiling - 1u) * headroom / kTbGpuHysteresisDeciC;
+        if (!cooling && extended && ok && temp > kSoftTemp) {
+            const unsigned span = static_cast<unsigned>(kCoolTemp - kSoftTemp);
+            const unsigned headroom = (temp < kCoolTemp) ? static_cast<unsigned>(kCoolTemp - temp) : 0u;
+            const unsigned limit = 3u + (ceiling - 3u) * headroom / span;
             if (target > limit) target = limit;
         }
         if (target != level) {

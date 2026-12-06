@@ -227,8 +227,11 @@ bool Tb710fuAudioDevice::loadAcf()
     void *handle = nullptr;
     uint64_t size = 0;
     if (tb710fu_fw_open(options.acfPath, &handle, &size) || !handle || !size) {
-        tb710fu_audio_note("acf: %s not readable\n", options.acfPath);
-        return false;
+        if (!tb710fu_fw_open_addon ||
+            tb710fu_fw_open_addon("aw88461_tb710fu.bin", &handle, &size) || !handle || !size) {
+            tb710fu_audio_note("acf: %s not readable\n", options.acfPath);
+            return false;
+        }
     }
     if (size > 64 * 1024) { tb710fu_fw_close(handle); return false; }
     acfBytes = (uint8_t *)IOMalloc((vm_size_t)size);

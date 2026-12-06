@@ -171,6 +171,7 @@ kernel_args = [
   "gpu-bundle-system=1",
   "gpu-stock-dvfs=1",
   "adsp=2",
+  "audio=4",
   "battery=1",
   "tb710fu-cpufreq=4",
   "tb710fu-touch=3",
