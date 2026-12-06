@@ -193,6 +193,9 @@ def main() -> None:
                 f'Adreno740 override revision {actual_adreno[:12]} != pinned {ADRENO740_COMMIT[:12]}'
             )
         adreno = adreno_override
+        # NativeAdrenoAccelerator.cpp includes "../AdrenoMetal/OriginalAcceleratorABI.h"
+        # relative to its realpath, so expose AdrenoMetal alongside .work/Adreno740.
+        ensure_symlink(adreno_override.parent / 'AdrenoMetal', framework / 'drivers/AdrenoMetal', replace=True)
         submodules['drivers/Adreno740'] = actual_adreno
         print(f'Using pinned UniXNU/Adreno740 R16 override ({actual_adreno[:12]})', flush=True)
     else:
