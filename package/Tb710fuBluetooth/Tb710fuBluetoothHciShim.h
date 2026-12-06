@@ -142,6 +142,11 @@ struct Tb710fuBtVscShim {
                 printf("TB710FU BT shim: 0x0c1a Write_Scan_Enable=0x%02x (#%u)\n",
                        params[0], scanEnableLogs);
             }
+        } else if (opcode == 0x0c1cu && plen == 4u) {
+            const uint16_t interval = uint16_t(params[0]) | (uint16_t(params[1]) << 8);
+            const uint16_t window = uint16_t(params[2]) | (uint16_t(params[3]) << 8);
+            printf("TB710FU BT shim: 0x0c1c Write_Page_Scan_Activity interval=0x%04x window=0x%04x\n",
+                   interval, window);
         } else if ((opcode == 0x0405u || opcode == 0x0409u || opcode == 0x040bu || opcode == 0x040cu) && plen >= 6u) {
             printf("TB710FU BT shim: tx classic cmd 0x%04x peer=%02x:%02x:%02x:%02x:%02x:%02x\n",
                    opcode, params[5], params[4], params[3], params[2], params[1], params[0]);
@@ -202,6 +207,9 @@ struct Tb710fuBtVscShim {
                        peerAddr[5], peerAddr[4], peerAddr[3], peerAddr[2], peerAddr[1], peerAddr[0],
                        leConnects);
             }
+        } else if (event == 0x0eu && len >= 13u && ev[4] == 0x09u && ev[5] == 0x10u) {
+            printf("TB710FU BT: Read_BD_ADDR status=0x%02x addr=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                   ev[6], ev[12], ev[11], ev[10], ev[9], ev[8], ev[7]);
         } else if (event == 0x17u && len >= 9u) {
             printf("TB710FU BT: link key request peer=%02x:%02x:%02x:%02x:%02x:%02x\n",
                    ev[8], ev[7], ev[6], ev[5], ev[4], ev[3]);

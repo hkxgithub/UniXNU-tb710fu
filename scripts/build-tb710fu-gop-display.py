@@ -243,6 +243,7 @@ static constexpr unsigned kLegacyDefaultSurface={display['default_surface']};
 #define NATIVE_LEGACY_LEAVES(LEAF) {' '.join(f'LEAF({slot})' for slot in leaf_slots)}
 extern "C" void native_tb710fu_gop_adopt(void *);
 extern "C" void tb710fu_gop_blank_now(void);
+extern "C" void native_legacy_blank_power(bool off);
 extern "C" void native_legacy_parent_free(void *);
 extern "C" bool native_legacy_parent_start(void *,IOService *);
 extern "C" void native_legacy_parent_stop(void *,IOService *);
@@ -750,7 +751,8 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '            uint32_t planeIova=0;\n'
          '            if(slot>=0 && tb710fu_gop_plane_iova(directSlots[slot].iova,sourceBaseOffset,memory->getLength(),&planeIova)) {\n'
          '                native_legacy_swap_stage(1);\n'
-         '                flip(planeIova,uint32_t(sourceStride));directBoot=false;\n'),
+         '                flip(planeIova,uint32_t(sourceStride));directBoot=false;\n'
+         '                native_legacy_blank_power(false);\n'),
         ('        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);\n'
          '        if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {\n'
          '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;\n'
@@ -1073,7 +1075,8 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        if((mdp[tbDirectCtlFlush[0]/4u]&tbDirectFlushMask) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}\n'),
         ('        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;\n',
          '        tb710fu_gop_blank_now();\n'
-         '        flip(tbDirectBootIova,tbDirectBootStride);directBoot=true;shownSlot=-1;\n'),
+         '        flip(tbDirectBootIova,tbDirectBootStride);directBoot=true;shownSlot=-1;\n'
+         '        native_legacy_blank_power(true);\n'),
     )
     for before, after in direct_patches:
         if text.count(before) != 1:

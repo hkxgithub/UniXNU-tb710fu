@@ -23,6 +23,7 @@
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <libkern/OSKextLib.h>
+extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
@@ -653,7 +654,52 @@ extern "C" void tb710fu_gop_blank_now(void)
     for (uint64_t i = 0; i < count; ++i) {
         pixels[i] = 0xff000000u;
     }
+    flush_dcache64((addr64_t)va, (unsigned)bytes, false);
     __asm__ volatile("dsb sy" ::: "memory");
+}
+
+namespace {
+int gBlankPowerMode = -1;
+int gBlankDesired = 1;
+uint32_t gBlankOwnsOff = 0;
+thread_call_t gBlankBacklightCall = nullptr;
+
+void applyBlankBacklight(thread_call_param_t, thread_call_param_t)
+{
+    const bool on = __atomic_load_n(&gBlankDesired, __ATOMIC_ACQUIRE) != 0;
+    if (on) {
+        if (__atomic_load_n(&gBlankOwnsOff, __ATOMIC_ACQUIRE) && tb710fu_backlight_power(true)) {
+            __atomic_store_n(&gBlankOwnsOff, 0u, __ATOMIC_RELEASE);
+            printf("TB710FU GopDisplay: blank wake -> backlight ON\n");
+        }
+    } else if (!tb710fu_backlight_is_off() && tb710fu_backlight_power(false)) {
+        __atomic_store_n(&gBlankOwnsOff, 1u, __ATOMIC_RELEASE);
+        printf("TB710FU GopDisplay: blank sleep -> backlight OFF\n");
+    }
+}
+} // namespace
+
+extern "C" void native_legacy_blank_power(bool off)
+{
+    if (gBlankPowerMode < 0) {
+        unsigned mode = 1;
+        PE_parse_boot_argn("tb710fu-backlight", &mode, sizeof(mode));
+        gBlankPowerMode = (int)mode;
+        if (gBlankPowerMode >= 2 && !gBlankBacklightCall) {
+            gBlankBacklightCall = thread_call_allocate_with_options(
+                applyBlankBacklight, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+        }
+    }
+    if (gBlankPowerMode < 2 || !gBlankBacklightCall) return;
+    if (off) {
+        if (tb710fu_backlight_is_off()) return;
+        __atomic_store_n(&gBlankDesired, 0, __ATOMIC_RELEASE);
+        thread_call_enter(gBlankBacklightCall);
+    } else {
+        if (!__atomic_load_n(&gBlankOwnsOff, __ATOMIC_ACQUIRE)) return;
+        __atomic_store_n(&gBlankDesired, 1, __ATOMIC_RELEASE);
+        thread_call_enter(gBlankBacklightCall);
+    }
 }
 
 extern "C" void native_legacy_power_transition(bool on)
