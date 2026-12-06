@@ -7,6 +7,7 @@
 #include <sys/errno.h>
 
 #include "../Tb710fuA750/QcomRpmh.h"
+#include "Tb710fuIrisClock.h"
 
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void);
 extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t, uint32_t, uint32_t);
@@ -25,6 +26,9 @@ constexpr uint32_t kMinCorner = 56;
 constexpr uint32_t kActiveMode = 1u << 16;
 constexpr uint32_t kCmdResponseComplete = (1u << 16) | (1u << 8);
 constexpr unsigned kRails = 2;
+constexpr uint64_t kGcc = 0x00100000ull, kVideoCc = 0x0aaf0000ull;
+constexpr uint64_t kGccVideoBytes = 0x33000ull, kVideoCcBytes = 0x10000ull;
+uint32_t gClockCycleAttempted;
 
 IOMemoryMap *mapRange(uint64_t address, uint64_t bytes)
 {
@@ -127,6 +131,31 @@ int issueVote(uintptr_t rsc, const uint32_t addresses[kRails], const uint32_t va
     IOLockUnlock(lock);
     return result;
 }
+struct IrisClockWindows {
+    uintptr_t gcc;
+    uintptr_t video;
+};
+
+uintptr_t clockBase(void *context, IrisClockBank bank)
+{
+    const auto &windows = *static_cast<const IrisClockWindows *>(context);
+    return bank == IrisClockBank::Gcc ? windows.gcc : windows.video;
+}
+
+uint32_t clockRead(void *context, IrisClockBank bank, uint32_t offset)
+{
+    return read(clockBase(context, bank), offset);
+}
+
+void clockWrite(void *context, IrisClockBank bank, uint32_t offset, uint32_t value)
+{
+    write(clockBase(context, bank), offset, value);
+}
+
+void clockDelay(void *, unsigned us)
+{
+    IODelay(us);
+}
 } // namespace
 
 extern "C" int tb710fu_iris_prepare_rails(void)
@@ -140,4 +169,31 @@ extern "C" int tb710fu_iris_prepare_rails(void)
     rsc->release();
     printf("TB710FU Iris: RPMh MXC/MMCX indices=%u/%u result=%d\n", values[0], values[1], result);
     return result;
+}
+
+extern "C" int tb710fu_iris_exercise_clocks(void)
+{
+    // The one-shot test can leave parents powered if a domain won't collapse.
+    if (__atomic_exchange_n(&gClockCycleAttempted, 1u, __ATOMIC_ACQ_REL)) return EBUSY;
+    IOMemoryMap *gcc = mapRange(kGcc, kGccVideoBytes);
+    if (!gcc) return ENXIO;
+    IOMemoryMap *video = mapRange(kVideoCc, kVideoCcBytes);
+    if (!video) {
+        gcc->release();
+        return ENXIO;
+    }
+
+    IrisClockWindows windows{uintptr_t(gcc->getVirtualAddress()),
+                             uintptr_t(video->getVirtualAddress())};
+    IrisClockReport report{};
+    const IrisClockIo io{&windows, clockRead, clockWrite, clockDelay};
+    const bool ready = tb710fu_iris_clock_cycle(io, report);
+    video->release();
+    gcc->release();
+    printf("TB710FU Iris: VideoCC result=%d stage=%u restore=%u controller=%u codec=%u\n",
+           ready ? 0 : EIO, static_cast<unsigned>(report.stage),
+           static_cast<unsigned>(report.restore_failed), report.controller_hz, report.codec_hz);
+    if (report.restore_failed != IrisClockStage::None)
+        printf("TB710FU Iris: VideoCC cleanup failed; remaining parent clocks held until reboot\n");
+    return ready ? 0 : EIO;
 }

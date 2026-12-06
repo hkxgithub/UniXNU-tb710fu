@@ -2,8 +2,10 @@
 
 The firmware staging step is host-verified. The TB710FU boot path also
 checks the optional addon's MDT layout before releasing the addon. An
-opt-in boot path can request Iris regulator votes. VideoCC clocks and
-reset, SMMU setup, HFI sessions and VideoToolbox delivery are still open.
+opt-in boot path can request Iris regulator votes and exercise the
+VideoCC clock and reset sequence for the lowest OPP. The clock sequence
+has passed host tests. SMMU setup, HFI sessions and VideoToolbox delivery
+are still open.
 
 ## Hardware and source pins
 
@@ -37,9 +39,33 @@ For the rail test, use an experimental boot image with the Iris addon and
 `vpu=1`, keeping the final boot argument payload within the board limit.
 `TB710FU Iris: rail bring-up result=0` indicates a completed rail vote.
 The test holds its two RPMh votes for the boot. The default boot profile
-leaves this path disabled. After rail verification, the next stages are
-Caihong's VPU 3.3 clock sequence and TB710FU's two nonsecure SMMU streams.
-Open the VideoToolbox transport after the firmware acknowledges HFI init.
+leaves this path disabled.
+
+`vpu=2` performs the same vote and then exercises VideoCC once. It uses
+the SM8650 588 MHz PLL0 rate from the
+[Linux VideoCC driver](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux.git/+/361efac9e90e03d97e46743c49558466dd5b4bb6/drivers/clk/qcom/videocc-sm8550.c)
+and reads the hardware dividers. It proceeds only with an idle controller
+and a 196 MHz codec clock, enables MVS0C before MVS0, then restores the
+clock and reset fields. If a cleanup wait fails, it holds the remaining
+parents until reboot. This test leaves PAS and HFI inactive. Use it to
+confirm the clock stage before configuring the two nonsecure SMMU streams.
+
+A successful cycle reports `TB710FU Iris: VideoCC result=0 stage=12 restore=0`
+and `codec=196000000`. The controller rate reflects its own divider.
+Open the VideoToolbox transport after firmware acknowledges HFI init.
+The TB710FU baseline boot log reports Apps SMMU `sCR0=0x002b0406`,
+`ID0=0x4c017e6b` and 36-bit output addresses. It already faults unmatched
+streams. The Iris port can preserve that global policy and
+use exact matching for its two SIDs in a separate context.
+
+To exercise the same clock sequence and failure paths without hardware:
+
+```sh
+c++ -std=c++17 -Wall -Wextra -Werror -I package/Tb710fuIris \
+  scripts/tests/tb710fu_iris_clock_test.cpp package/Tb710fuIris/Tb710fuIrisClock.cpp \
+  -o /tmp/tb710fu-iris-clock-test
+/tmp/tb710fu-iris-clock-test
+```
 
 ## Packaging and verification
 
