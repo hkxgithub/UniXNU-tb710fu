@@ -64,6 +64,8 @@ extern int tb710fu_shell_threads(const char *args)
 /* IOKit side: Macos27Services.cpp owns the registry plane. */
 extern void tb710fu_ioreg_dump(const char *filter)
     __attribute__((weak_import));
+extern void tb710fu_iris_inspect_smmu(uintptr_t base, void (*log)(const char *, ...))
+    __attribute__((weak_import));
 /* Display bring-up lives in the GopDisplay archive. It never runs on the poll
  * thread: the worker spawns a separate thread for it only once the host has
  * opened the CDC port (configured && dtr) and that port has streamed live log
@@ -143,7 +145,7 @@ static unsigned gRxLen;
 /* Pending verb: 1=edl, 2=reboot, 3=bootloader, 4=recovery, 5=ps,
  * 6=help, 7=ls, 8=cat, 9=stat, 10=ioreg, 11=disp, 12=frame, 13=gpu,
  * 14=bl, 15=input, 16=wifi, 17=type, 18=cpu, 19=tail, 20=power, 21=cores,
- * 22=threads. */
+ * 22=threads, 23=iris. */
 static unsigned gPendingCmd;
 
 static const char *gStage;
@@ -736,7 +738,7 @@ static unsigned cdc_verb(const char *verb)
         NULL, "edl", "reboot", "bootloader", "recovery", "ps",
         "help", "ls", "cat", "stat", "ioreg", "disp", "frame", "gpu",
         "bl", "input", "wifi", "type", "cpu", "tail", "power", "cores",
-        "threads"
+        "threads", "iris"
     };
     for (unsigned id = 1u; id < sizeof(names) / sizeof(names[0]); ++id) {
         const char *name = names[id];
@@ -920,6 +922,7 @@ static void cdc_shell_help(void)
     cdc_log("TB710FU SHELL:   disp            GopDisplay clients/frames/swap summary\n");
     cdc_log("TB710FU SHELL:   frame           GOP capture: arm, status, read <id> <src|dst> <row>\n");
     cdc_log("TB710FU SHELL:   gpu             GPU submission and completion counters\n");
+    cdc_log("TB710FU SHELL:   iris            Inspect Iris Apps SMMU routes\n");
     cdc_log("TB710FU SHELL:   bl [off|on|N]   SY7758 backlight status or control\n");
     cdc_log("TB710FU SHELL:   input           Touchscreen and PMIC keys status\n");
     cdc_log("TB710FU SHELL:   power           measured battery and USB input power\n");
@@ -1055,6 +1058,12 @@ static void cdc_exec_pending_cmd(void)
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
         if (!arg) { cdc_log("TB710FU SHELL: threads needs a pid\n"); return; }
         (void)tb710fu_shell_threads(arg);
+        return;
+    } else if (cmd == 23u) {
+        if (tb710fu_iris_inspect_smmu && gCdc.smmu)
+            tb710fu_iris_inspect_smmu(gCdc.smmu, cdc_log);
+        else
+            cdc_log("TB710FU SHELL: iris unavailable\n");
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;

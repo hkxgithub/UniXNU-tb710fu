@@ -4,8 +4,9 @@ The firmware staging step is host-verified. The TB710FU boot path also
 checks the optional addon's MDT layout before releasing the addon. An
 opt-in boot path can request Iris regulator votes and exercise the
 VideoCC clock and reset sequence for the lowest OPP. The clock sequence
-has passed host tests. SMMU setup, HFI sessions and VideoToolbox delivery
-are still open.
+has passed host tests. The experimental boot path can also inspect both
+Iris streams on the Apps SMMU. SMMU attachment, HFI sessions and
+VideoToolbox delivery are still open.
 
 ## Hardware and source pins
 
@@ -53,18 +54,52 @@ confirm the clock stage before configuring the two nonsecure SMMU streams.
 A successful cycle reports `TB710FU Iris: VideoCC result=0 stage=12 restore=0`
 and `codec=196000000`. The controller rate reflects its own divider.
 Open the VideoToolbox transport after firmware acknowledges HFI init.
+
+## Apps SMMU inspection
+
 The TB710FU baseline boot log reports Apps SMMU `sCR0=0x002b0406`,
 `ID0=0x4c017e6b` and 36-bit output addresses. It already faults unmatched
-streams. The Iris port can preserve that global policy and
-use exact matching for its two SIDs in a separate context.
+streams. The stock FDT describes separate command and pixel context banks
+and sets ACTLR to 0x103 for both SIDs. Mainline Linux lists both streams on
+the same Iris node. The stock command pool spans 0x25800000–0xdfffffff
+and the pixel pool spans 0x00100000–0xdfffffff.
 
-To exercise the same clock sequence and failure paths without hardware:
+After the experimental image has booted and Wi-Fi has initialized, run
+`iris` on COM5. The command uses CDC's existing mapping of the Apps SMMU
+at physical `0x15000000`.
+The Iris addon is optional for this mode. The snapshot reads 32-bit
+registers in the global page. The command leaves the rail vote, VideoCC,
+PAS and HFI untouched. Capture these lines from COM5.
+
+- `TB710FU Iris: SMMU snapshot result=0` followed by the global policy,
+  identification registers and recorded global fault status.
+- `sid=1940` and `sid=1947` with exact and masked match counts. The fields
+  `first`, `smr` and `s2cr` describe the lowest matching slot. With zero
+  matches, `first` equals the total slot count.
+- `invalid_fault_slots` and the `unrouted` bitmap. The bitmap's
+  rightmost word starts at bank 0. It excludes stage-2-only banks, banks
+  referenced by any valid translating route, and the board's top eight
+  UFS-reserved banks. The slot count excludes the last, UFS-reserved slot.
+
+Before attaching either SID, verify the selected bank's state and establish
+a shared bank/slot/ASID lease and SMMU fault handling.
+Apps SMMU has reported SLVERR on non-32-bit accesses. Wi-Fi programs TTBR0
+with two 32-bit writes to a disabled bank. The current ArmSmmu4K context
+API requires a real 64-bit TTBR access, so Iris needs a platform-supported
+context programming path before enabling DMA.
+
+To exercise the clock sequence and the SMMU snapshot without hardware:
 
 ```sh
 c++ -std=c++17 -Wall -Wextra -Werror -I package/Tb710fuIris \
   scripts/tests/tb710fu_iris_clock_test.cpp package/Tb710fuIris/Tb710fuIrisClock.cpp \
   -o /tmp/tb710fu-iris-clock-test
 /tmp/tb710fu-iris-clock-test
+
+c++ -std=c++17 -Wall -Wextra -Werror -I package/Tb710fuIris \
+  scripts/tests/tb710fu_iris_smmu_test.cpp package/Tb710fuIris/Tb710fuIrisSmmu.cpp \
+  -o /tmp/tb710fu-iris-smmu-test
+/tmp/tb710fu-iris-smmu-test
 ```
 
 ## Packaging and verification

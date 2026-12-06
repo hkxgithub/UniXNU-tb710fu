@@ -8,6 +8,7 @@
 
 #include "../Tb710fuA750/QcomRpmh.h"
 #include "Tb710fuIrisClock.h"
+#include "Tb710fuIrisSmmu.h"
 
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void);
 extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t, uint32_t, uint32_t);
@@ -156,7 +157,40 @@ void clockDelay(void *, unsigned us)
 {
     IODelay(us);
 }
+uint32_t smmuRead(void *cookie, unsigned offset)
+{
+    const uintptr_t address = reinterpret_cast<uintptr_t>(cookie) + offset;
+    uint32_t value;
+    // Apps SMMU accepts scalar 32-bit accesses. The compiler must not pair reads.
+    __asm__ volatile("ldr %w0, [%1]" : "=r"(value) : "r"(address) : "memory");
+    return value;
+}
+
+using IrisLog = void (*)(const char *, ...);
+
+void logStream(IrisLog log, unsigned sid, const IrisSmmuStream &stream)
+{
+    log("TB710FU Iris: SMMU sid=%04x exact=%u masked=%u first=%u smr=%08x s2cr=%08x\n",
+           sid, stream.exact, stream.masked, stream.first_slot, stream.smr, stream.s2cr);
+}
 } // namespace
+
+extern "C" void tb710fu_iris_inspect_smmu(uintptr_t base, IrisLog log)
+{
+    IrisSmmuReport report{};
+    const auto status = tb710fu_iris_scan_smmu(smmuRead, reinterpret_cast<void *>(base), report);
+    log("TB710FU Iris: SMMU snapshot result=%u sCR0=%08x ID=%08x/%08x/%08x sGFSR=%08x\n",
+           static_cast<unsigned>(status), report.scr0, report.id0, report.id1, report.id2, report.gfsr);
+    if (status != IrisSmmuStatus::Ok) return;
+
+    logStream(log, kIrisCommandSid, report.command);
+    logStream(log, kIrisPixelSid, report.pixel);
+    log("TB710FU Iris: SMMU slots=%u invalid_fault_slots=%u banks=%u stage2=%u OAS=%u "
+           "unrouted=%08x:%08x:%08x:%08x\n",
+           report.slots, report.invalid_fault_slots, report.banks, report.stage2_banks, report.output_bits,
+           report.unrouted[3], report.unrouted[2],
+           report.unrouted[1], report.unrouted[0]);
+}
 
 extern "C" int tb710fu_iris_prepare_rails(void)
 {
