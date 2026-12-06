@@ -1029,6 +1029,13 @@ void touch_submit(const struct tb710fu_track_point *points, int count)
     gTouchReportSent = true;
 }
 
+static volatile uint64_t gTouchLastMach = 0;
+
+extern "C" uint64_t tb710fu_touch_last_mach(void)
+{
+    return __atomic_load_n(&gTouchLastMach, __ATOMIC_RELAXED);
+}
+
 void touch_loop(void)
 {
     unsigned frames = 0u;
@@ -1108,6 +1115,7 @@ void touch_loop(void)
             continue;
         }
         if (count > 0) {
+            __atomic_store_n(&gTouchLastMach, mach_absolute_time(), __ATOMIC_RELAXED);
             __atomic_add_fetch(&gTouchContacts, 1u, __ATOMIC_RELAXED);
             __atomic_store_n(&gTouchLastX, (uint32_t)rawPoints[0].x, __ATOMIC_RELAXED);
             __atomic_store_n(&gTouchLastY, (uint32_t)rawPoints[0].y, __ATOMIC_RELAXED);

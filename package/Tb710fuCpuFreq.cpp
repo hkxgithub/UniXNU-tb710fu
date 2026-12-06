@@ -28,6 +28,7 @@
 extern "C" {
 extern uint64_t tb710fu_cpu_idle_mach(int cpu);
 extern bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
+extern uint64_t tb710fu_touch_last_mach(void);
 }
 
 namespace {
@@ -441,8 +442,9 @@ void governorThread(void *, wait_result_t) {
     unsigned curL3 = 0;
     unsigned downL3 = 0;
 
-    uint64_t frameAbs = 0, frameEnd = 0;
+    uint64_t frameAbs = 0, frameEnd = 0, touchBoostAbs = 0;
     nanoseconds_to_absolutetime(static_cast<uint64_t>(gFrameMs) * 1000000ull, &frameAbs);
+    nanoseconds_to_absolutetime(250000000ull, &touchBoostAbs);
     uint32_t submits = 0, retired = 0;
     native_adreno_fences(&submits, &retired);
 
@@ -477,7 +479,9 @@ void governorThread(void *, wait_result_t) {
                 submits = now;
             }
         }
-        const bool framing = t < frameEnd;
+        const uint64_t lastTouch = tb710fu_touch_last_mach();
+        const bool touchBoost = (lastTouch != 0 && t >= lastTouch && (t - lastTouch) < touchBoostAbs);
+        const bool framing = (t < frameEnd) || touchBoost;
         if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
 
         uint64_t busy[kDomains] = {};
@@ -526,8 +530,11 @@ void governorThread(void *, wait_result_t) {
             }
             // A GPU submission can boost a CPU domain doing work for the frame.
             // An idle domain does not need a frame floor.
-            if (framing && busy[d] != 0) {
-                const unsigned floorPct = (d > 0 && busy[d] >= 150) ? (gFramePct > 65u ? gFramePct : 65u) : gFramePct;
+            if (framing && (busy[d] != 0 || touchBoost)) {
+                const unsigned minP = touchBoost ? 75u : 65u;
+                const unsigned floorPct = (d > 0 && (busy[d] >= 150 || touchBoost))
+                                              ? (gFramePct > minP ? gFramePct : minP)
+                                              : (touchBoost ? 55u : gFramePct);
                 while (want + 1 < l.count &&
                        static_cast<uint64_t>(l.khz[want]) * 100 < static_cast<uint64_t>(l.khz[l.count - 1]) * floorPct) {
                     ++want;

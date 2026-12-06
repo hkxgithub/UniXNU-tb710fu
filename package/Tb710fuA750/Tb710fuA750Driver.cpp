@@ -1734,6 +1734,8 @@ bool sendDcvsVote(unsigned level)
     return true;
 }
 
+extern "C" uint64_t tb710fu_touch_last_mach(void);
+
 void dcvsWorker(void *, wait_result_t)
 {
     constexpr uint32_t kBusyMask = 0x23b0eu, kCtrSel = 0x1f841u, kCtrEn = 0x1f840u, kBusyLo = 0x1f844u;
@@ -1807,16 +1809,24 @@ void dcvsWorker(void *, wait_result_t)
         if (lastFenceTime && now >= lastFenceTime) {
             absolutetime_to_nanoseconds(now - lastFenceTime, &fenceAgeNs);
         }
+        uint64_t touchAgeNs = 1000000000ull;
+        const uint64_t lastTouch = tb710fu_touch_last_mach();
+        if (lastTouch && now >= lastTouch) {
+            absolutetime_to_nanoseconds(now - lastTouch, &touchAgeNs);
+        }
+        const bool touchBoost = (touchAgeNs <= 250000000ull);
         const uint64_t busy = ok ? (busyNs < ns ? busyNs : ns) : 0u;
         const unsigned pct = ok ? static_cast<unsigned>((busy * 100u) / ns) : 0u;
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);
 
         /* Proportional DCVS scaling across the 12 OPP levels (231..903 MHz):
-         * stay at 231 MHz (100 ms backoff) when idle, but jump promptly to 500-720 MHz
-         * during active window drags/animations so 2944x1840 compositing meets 8.33 ms. */
+         * stay at 231 MHz (100 ms backoff) when idle, jump immediately to 629 MHz on
+         * touch input-boost, and scale promptly to 629/720/903 MHz under load. */
         const bool extended = (stockDvfs == 1u && ceiling == kTop);
-        const unsigned uiFloor = (extended && ok && fenceAgeNs <= 200000000ull) ? 5u : 1u;
-        idleSleepMs = (level == 1u && !cooling && pct < 3u && fenceAgeNs >= 500000000ull)
+        const unsigned uiFloor = (extended && ok && touchBoost)
+                                     ? 7u
+                                     : ((extended && ok && fenceAgeNs <= 200000000ull) ? 5u : 1u);
+        idleSleepMs = (level == 1u && !cooling && !touchBoost && pct < 3u && fenceAgeNs >= 500000000ull)
                           ? 100u
                           : ((stockDvfs == 1u) ? 16u : 32u);
         unsigned target = level;
@@ -1834,7 +1844,7 @@ void dcvsWorker(void *, wait_result_t)
             const unsigned step = (level + 2u <= ceiling) ? level + 2u : ceiling;
             target = (extended && step < 7u) ? 7u : step;
             quietNs = 0;
-        } else if (pct >= 8u) {
+        } else if (pct >= 8u || touchBoost) {
             if (level < uiFloor) target = uiFloor;
             quietNs = 0;
         } else if (pct >= 3u) {

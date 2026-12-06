@@ -37,8 +37,9 @@ class BluetoothLoginAgent(unittest.TestCase):
 MODEL = r"""
 const assert = require('node:assert/strict');
 const script = new (require('node:vm').Script)(require('node:fs').readFileSync(0, 'utf8'));
-function run(frames, expected) {
+function run(frames, expectedCalls, expectedWaits) {
     const calls = [];
+    const waits = [];
     let pass = -1;
     const $ = () => null;
     $.IOBluetoothHostController = {get defaultController() {
@@ -52,28 +53,34 @@ function run(frames, expected) {
     function device(addressString, classOfDevice, overrides = {}) {
         return {addressString, classOfDevice, isPaired: true, isConnected: false,
             openConnectionWithPageTimeoutAuthenticationRequired(target, timeout, auth) {
-                assert.deepEqual([target, timeout, auth], [null, 0x2000, true]);
+                assert.equal(target, null);
+                assert.equal(auth, true);
+                assert.ok(timeout === 0x2000 || timeout === 0x1000);
                 calls.push([pass, addressString]);
-                if (this.race) this.isConnected = true;
+                if (this.connectOnOpen) this.isConnected = true;
                 return this.error || 0;
             }, ...overrides};
     }
     frames = frames.map(f => Array.isArray(f) ? f.map(d => device(...d)) : f);
-    script.runInNewContext({$, ObjC: {import() {}, unwrap: x => x},
-        delay(seconds) { assert.equal(seconds, [2, 5, 10][++pass]); }}, {timeout: 1000});
-    assert.deepEqual(calls, expected);
+    try {
+        script.runInNewContext({$, ObjC: {import() {}, unwrap: x => x},
+            delay(seconds) {
+                waits.push(seconds);
+                if (++pass >= frames.length) throw new Error('STOP');
+            }}, {timeout: 1000});
+    } catch (e) {
+        if (e.message !== 'STOP') throw e;
+    }
+    assert.deepEqual(calls, expectedCalls);
+    if (expectedWaits) assert.deepEqual(waits, expectedWaits);
 }
 const kb = ['keyboard', 0x2540], mouse = ['mouse', 0x0580], combo = ['combo', 0x05c0];
-const failed = [...kb, {error: 1}], removed = [...kb, {isPaired: false}];
-run(['off', null, [kb]], [[2, 'keyboard']]);
-run([[], [mouse, combo], [mouse, combo]], [[1, 'mouse'], [1, 'combo']]);
-run([[failed], [failed], [failed]], [[0, 'keyboard'], [1, 'keyboard'], [2, 'keyboard']]);
-run([[failed], [kb], [kb]], [[0, 'keyboard'], [1, 'keyboard']]);
-run([[[...kb, {error: 1, race: true}]], [kb], [kb]], [[0, 'keyboard']]);
-run([[failed], 'off', [kb]], [[0, 'keyboard']]);
-run([[failed], [removed], []], [[0, 'keyboard']]);
-run([[[...kb, {isConnected: true}]], [kb], [kb]], []);
-run([[removed, ['audio', 0x0440], ['gamepad', 0x0508], ['unknown', 0]], [], []], []);
+const kbConn = [...kb, {isConnected: true}], failed = [...kb, {error: 1}], removed = [...kb, {isPaired: false}];
+run(['off', null, [kb]], [[2, 'keyboard']], [2, 5, 10, 6]);
+run([[], [mouse, combo], [mouse, combo]], [[1, 'mouse'], [1, 'combo'], [2, 'mouse'], [2, 'combo']]);
+run([[kbConn], [kbConn], [kbConn], [kb], [kbConn]], [[3, 'keyboard']], [2, 5, 10, 12, 6, 12]);
+run([[failed], 'off', [kb]], [[0, 'keyboard'], [2, 'keyboard']], [2, 5, 10, 6]);
+run([[removed, ['audio', 0x0440], ['gamepad', 0x0508], ['unknown', 0]], [], []], [], [2, 5, 10, 12]);
 """
 
 

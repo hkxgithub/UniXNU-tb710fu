@@ -1064,11 +1064,10 @@ seed_preferred_order(proc_t p, user_addr_t scratch)
 }
 
 // LoginWindow only powers the controller. In the user's session give bluetoothd
-// time to restore its paired list, then page Classic keyboards and pointers.
-// A successful or already connected device is retired for this login so a
-// subsequent user disconnect is respected. Never initiate pairing from here.
-// Recheck isConnected after errors because a concurrent connection can
-// return Connection Exists instead of success.
+// time to restore its paired list, then page paired Classic HID keyboards and
+// pointers (both at login and after mid-session keyboard sleep/power-cycle).
+// When all paired Classic HID devices are already connected, sleep 12 s with
+// zero HCI traffic. Never initiate pairing from here.
 static const char bt_power_agent_plist[] =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -1084,24 +1083,30 @@ static const char bt_power_agent_plist[] =
     "[ \"$(/usr/bin/id -u)\" != 0 ] || exit 0\n"
     "exec /usr/bin/osascript -l JavaScript -e '\n"
     "ObjC.import(\"IOBluetooth\");\n"
-    "var done = Object.create(null), waits = [2, 5, 10], ready = false;\n"
-    "for (var pass = 0; pass &lt; waits.length; ++pass) {\n"
-    "  delay(waits[pass]);\n"
+    "var waits = [2, 5, 10], pass = 0, waitSec = waits[0];\n"
+    "for (;;) {\n"
+    "  delay(waitSec);\n"
     "  var host = $.IOBluetoothHostController.defaultController;\n"
-    "  if (!host || host.powerState !== 1) { if (ready) break; continue; }\n"
-    "  ready = true;\n"
-    "  var paired = $.IOBluetoothDevice.pairedDevices;\n"
-    "  if (!paired) continue;\n"
-    "  for (var i = 0; i &lt; paired.count; ++i) {\n"
-    "    var dev = paired.objectAtIndex(i), cod = dev.classOfDevice;\n"
-    "    if ((cod &amp; 0x1f00) !== 0x0500 || !(cod &amp; 0xc0)) continue;\n"
-    "    var addr = ObjC.unwrap(dev.addressString);\n"
-    "    if (!addr || done[addr] || !dev.isPaired) continue;\n"
-    "    if (host.powerState !== 1) break;\n"
-    "    if (dev.isConnected) { done[addr] = true; continue; }\n"
-    "    var rc = dev.openConnectionWithPageTimeoutAuthenticationRequired($(), 0x2000, true);\n"
-    "    if (rc === 0 || dev.isConnected) done[addr] = true;\n"
+    "  if (!host || host.powerState !== 1) {\n"
+    "    waitSec = pass &lt; waits.length - 1 ? waits[++pass] : 15;\n"
+    "    continue;\n"
     "  }\n"
+    "  var paired = $.IOBluetoothDevice.pairedDevices;\n"
+    "  var anyMissing = false;\n"
+    "  if (paired) {\n"
+    "    var timeout = pass &lt; waits.length ? 0x2000 : 0x1000;\n"
+    "    for (var i = 0; i &lt; paired.count; ++i) {\n"
+    "      var dev = paired.objectAtIndex(i), cod = dev.classOfDevice;\n"
+    "      if ((cod &amp; 0x1f00) !== 0x0500 || !(cod &amp; 0xc0)) continue;\n"
+    "      var addr = ObjC.unwrap(dev.addressString);\n"
+    "      if (!addr || !dev.isPaired) continue;\n"
+    "      if (host.powerState !== 1) break;\n"
+    "      if (dev.isConnected) continue;\n"
+    "      anyMissing = true;\n"
+    "      dev.openConnectionWithPageTimeoutAuthenticationRequired($(), timeout, true);\n"
+    "    }\n"
+    "  }\n"
+    "  waitSec = pass &lt; waits.length - 1 ? waits[++pass] : (anyMissing ? 6 : 12);\n"
     "}'</string>\n"
     "</array>\n"
     "<key>RunAtLoad</key><true/>\n"
