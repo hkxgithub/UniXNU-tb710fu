@@ -94,6 +94,18 @@ unsigned tb710fu_backlight_fade_level(unsigned from, unsigned to,
     return (unsigned)next;
 }
 
+unsigned tb710fu_backlight_level_for_swap_nits(uint64_t bits)
+{
+    const unsigned exponent = (unsigned)((bits >> 52) & 0x7ffu);
+    if ((bits >> 63) || bits == 0u || exponent == 0x7ffu) return 0u;
+    if (exponent < 1007u) return 1u;
+    if (exponent >= 1032u) return TB710FU_SY7758_MAX_LEVEL;
+    const uint64_t significand = ((UINT64_C(1) << 52) - 1u) & bits;
+    const unsigned shift = 1059u - exponent;
+    const int32_t fixed = (int32_t)((significand | (UINT64_C(1) << 52)) >> shift);
+    return tb710fu_backlight_level_for_nits(fixed, TB710FU_BACKLIGHT_MAX_NITS);
+}
+
 unsigned tb710fu_backlight_level_for_percent(unsigned percent)
 {
     if (percent < 1u) percent = 1u;

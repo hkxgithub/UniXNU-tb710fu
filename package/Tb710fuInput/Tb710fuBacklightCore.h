@@ -94,6 +94,10 @@ int tb710fu_backlight_mode_12bit(uint8_t dev_ctl);
 unsigned tb710fu_backlight_fade_level(unsigned from, unsigned to,
                                       uint64_t elapsed_ns, uint64_t period_ns);
 
+/* Decode the packed binary64 luminance without executing kernel FP code.
+ * Nonpositive and nonfinite inputs are skipped; display PM owns power. */
+unsigned tb710fu_backlight_level_for_swap_nits(uint64_t bits);
+
 unsigned tb710fu_backlight_level_for_percent(unsigned percent);
 unsigned tb710fu_backlight_percent_for_level(unsigned level);
 

@@ -1177,6 +1177,16 @@ static void test_backlight_panel(void)
                  percent);
     }
 
+    /* Packed binary64 nits as seen in the macOS 27.3 swap record. */
+    CHECK_EQ(tb710fu_backlight_level_for_swap_nits(UINT64_C(0x406f400000000000)), 2040u); /* 250 */
+    CHECK_EQ(tb710fu_backlight_level_for_swap_nits(UINT64_C(0x407f400000000000)), 4080u); /* 500 */
+    CHECK_EQ(tb710fu_backlight_level_for_swap_nits(UINT64_C(0x4089000000000000)), 4080u); /* 800 */
+    CHECK_EQ(tb710fu_backlight_level_for_swap_nits(UINT64_C(0x3e70000000000000)), 1u);
+    CHECK_EQ(tb710fu_backlight_level_for_swap_nits(UINT64_C(0xbff0000000000000)), 0u);
+    CHECK_EQ(tb710fu_backlight_level_for_swap_nits(UINT64_C(0x7ff0000000000000)), 0u);
+    CHECK_EQ(tb710fu_backlight_level_for_swap_nits(UINT64_C(0x7ff8000000000000)), 0u);
+    CHECK_EQ(tb710fu_backlight_level_for_swap_nits(0u), 0u);
+
     model.fail_second_read = true;
     CHECK_EQ(tb710fu_backlight_apply_pair(&io, 2040u), TB710FU_BACKLIGHT_FAILED);
     CHECK_EQ(model.writes, 0u);

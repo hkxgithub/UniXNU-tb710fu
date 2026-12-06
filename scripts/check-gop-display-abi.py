@@ -131,6 +131,13 @@ def check_fixture(fixture):
     assert all(offset < INSTANCE_SIZE for offset in (display['width'], display['height'],
                                                     display['head'], display['current'])), 'display offsets'
 
+    # WindowServer's 27.3 luminance fields are packed and precede the swap-info payload.
+    assert request['brightness_flag'] == 0x3b4 and request['brightness_nits'] == 0x3be, 'swap luminance layout'
+    assert request['brightness_nits'] + 8 <= request['swap_info_a'], 'swap luminance exceeds record bounds'
+    swap_slot = methods['swap_submit']
+    swap_submit = '_ZN19IOMobileFramebuffer11swap_submitEP12IOMFBSwapRecP12IOUserClientPj'
+    assert swap_slot == 284 and slots[swap_slot][1] == discriminator(swap_submit), 'swap_submit call ABI'
+
     checks = fixture['checks']
     assert len(checks) == len(SURFACE_FIELDS), 'one check stub per IOSurface accessor'
     decoded = []
