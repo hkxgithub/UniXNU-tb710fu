@@ -40,7 +40,7 @@ def reported(path):
 RECORD_C = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
 RECORD_CPP = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
 C_SOURCES = [PACKAGE / 'Tb710fuBattmgr.c']
-CPP_SOURCES = [PACKAGE / 'Tb710fuBattery.cpp']
+CPP_SOURCES = [PACKAGE / 'Tb710fuBattery.cpp', PACKAGE / 'Tb710fuSmc.cpp']
 TARGET = 'arm64e-apple-ios27.0'
 
 

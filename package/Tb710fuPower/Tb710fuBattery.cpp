@@ -31,6 +31,8 @@
 extern "C" {
 #include "Tb710fuBattmgr.h"
 #include "Tb710fuPowerLink.h"
+void tb710fu_smc_publish(void);
+void tb710fu_smc_update(bool present, bool external, int32_t voltage_mv);
 }
 
 extern "C" Tb710fuPowerLink *tb710fu_power_link_acquire(const char *, uint32_t, uint32_t,
@@ -216,6 +218,7 @@ class Tb710fuBattery : public IOPMPowerSource {
         native_battery_stats[10] = (bm.valid >> BmUsbType) & 1 ? bm.value[BmUsbType] : -1;
         native_battery_stats[11] = s.full_mah; native_battery_stats[12] = s.design_mah; native_battery_stats[13] = s.cycles;
         recordRaw();
+        tb710fu_smc_update(s.present, s.external_known && s.external, s.voltage_mv);
         if (!published && !s.charge_known) return;  // no charge reading yet: 0 % would read as an empty battery
         if (!published) {
             // The properties are in place before anyone finds the service.
@@ -385,6 +388,7 @@ extern "C" void tb710fu_battery_start(void)
         return;
     }
     __atomic_store_n(&gPowerSampleLock, IOSimpleLockAlloc(), __ATOMIC_RELEASE);
+    tb710fu_smc_publish();
     survey();
     Tb710fuBattery *battery = OSTypeAlloc(Tb710fuBattery);
     if (!battery || !battery->init() || !battery->attach(IOService::getPlatform())) {
