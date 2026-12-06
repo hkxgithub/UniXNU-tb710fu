@@ -9,10 +9,10 @@
  * Sequence, playback first and capture if asked for:
  *   SPF state -> open speaker -> open playback stream -> configure speaker -> configure playback
  *   stream -> configure playback shared memory -> prepare speaker -> prepare playback stream ->
- *   start speaker -> start playback stream -> map the region
- *   (capture) open microphone -> open capture stream -> configure microphone -> configure capture
- *   stream -> prepare microphone -> prepare capture stream -> start capture -> start microphone
- * then Running. A failure stops at its step with the status in last_status, and the driver reports
+ *   start speaker -> start playback stream
+ *   (capture opt-in) open microphone -> open capture stream -> configure microphone -> configure capture
+ *   stream -> prepare microphone -> prepare capture stream -> start microphone -> start capture
+ *   (streaming) map the region, then Running. A failure stops at its step with the status in last_status, and the driver reports
  * the step number: the point of the stages is to know exactly where the board stopped. */
 #ifndef TB710FU_AUDIO_ENGINE_H
 #define TB710FU_AUDIO_ENGINE_H
@@ -39,6 +39,7 @@ typedef struct {
     Tb710fuFormat capture;      /* 48000, 16 bits, 2 channels */
     Tb710fuTdmConfig tdm;
     Tb710fuCaptureConfig mic;
+    uint32_t gpr_src_domain, gpr_dst_domain;
     int open_capture;
     int map_buffer;
     uint64_t buffer_address;
@@ -84,6 +85,9 @@ typedef struct {
     uint32_t last_error;
     uint32_t last_status;
     uint32_t answers, timeouts, retries, failures, foreign;
+    uint64_t data_address;
+    uint32_t data_bytes;
+    int data_completion;
     uint32_t write_done, write_started, read_done, read_started;
 } Tb710fuAudioGraph;
 
@@ -97,11 +101,12 @@ int tb710fu_graph_pump(Tb710fuAudioGraph *graph, uint64_t now_us);
  * that does not belong to the command in flight, -1 when it failed (see last_status). */
 int tb710fu_graph_packet(Tb710fuAudioGraph *graph, const uint8_t *data, uint32_t bytes);
 
-/* Called when now_us passes the deadline; retries once, then fails. Returns 1 when it gave up. */
+/* When a setup deadline expires, retry up to twice. Streaming deadlines fail immediately because the
+ * DSP may still own the buffer. Return 1 when the graph has failed. */
 int tb710fu_graph_timeout(Tb710fuAudioGraph *graph, uint64_t now_us);
 
-/* The streaming side: one 4 KiB chunk at buffer_offset. write returns 0 when the command went out,
- * 1 when the endpoint is still busy with the previous chunk, -1 when not running. */
+/* Queue a chunk within the mapped region. Return 0 when sent, 1 while a previous transfer
+ * owns its buffer, and -1 when the request is invalid or the graph is unavailable. */
 int tb710fu_graph_write(Tb710fuAudioGraph *graph, uint64_t buffer_offset, uint32_t bytes, uint64_t now_us);
 int tb710fu_graph_read(Tb710fuAudioGraph *graph, uint64_t buffer_offset, uint32_t bytes, uint64_t now_us);
 

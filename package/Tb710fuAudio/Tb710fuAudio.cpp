@@ -168,8 +168,9 @@ static int ampRead(void *context, uint16_t address, uint16_t *value)
 void Tb710fuAudioDevice::linkState(void *context, int up)
 {
     Tb710fuAudioDevice *self = static_cast<Tb710fuAudioDevice *>(context);
+    if (!up && __atomic_load_n(&self->linkUp, __ATOMIC_RELAXED))
+        __atomic_add_fetch(&self->linkEpoch, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&self->linkUp, up ? 1u : 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&self->linkChanged, 1u, __ATOMIC_RELEASE);
 }
 
 void Tb710fuAudioDevice::linkReceive(void *context, const uint8_t *data, uint32_t length)
@@ -309,10 +310,7 @@ bool Tb710fuAudioDevice::bringUpAmps()
         lastError = Tb710fuAudioErrorAmp;
         return false;
     }
-    if (options.ampMute) {
-        for (uint32_t i = 0; i < kAmpCount; ++i)
-            if (amp[i].present) tb710fu_amp_mute(&amp[i], 0);
-    }
+    if (options.ampMute) setMute(0);
     stage = Tb710fuAudioAmpInit;
     return true;
 }
@@ -331,7 +329,8 @@ bool Tb710fuAudioDevice::bringUpGraph()
         lastError = Tb710fuAudioErrorLink;
         return false;
     }
-    tb710fu_gpr_init(&gpr, options.gprSrc, options.gprDst, TB710FU_GPR_PORT_APM);
+    graphConfig.gpr_src_domain = options.gprSrc;
+    graphConfig.gpr_dst_domain = options.gprDst;
     graphConfig.speaker.rate = (uint16_t)options.rate;
     graphConfig.speaker.bits = (uint16_t)options.speakerBits;
     graphConfig.speaker.channels = (uint16_t)options.speakerChannels;
@@ -349,7 +348,7 @@ bool Tb710fuAudioDevice::bringUpGraph()
     graphConfig.mic.lpaif = 1;
     graphConfig.mic.codec_dma_index = 4;   // TX_CODEC_DMA_TX_3
     graphConfig.mic.channel_mask = options.captureChannels > 1 ? 0x3u : 0x1u;
-    graphConfig.open_capture = 1;
+    graphConfig.open_capture = options.enableCapture;
     graphConfig.map_buffer = options.stage >= Tb710fuAudioStreaming;
     graphConfig.buffer_address = sharedPhysical;
     graphConfig.buffer_bytes = shared ? static_cast<uint32_t>(shared->getLength()) : 0;
@@ -357,7 +356,7 @@ bool Tb710fuAudioDevice::bringUpGraph()
     tb710fu_graph_init(&graph, &port, &graphConfig);
     tb710fu_audio_note("graph armed spk=%uch@%u/%ubit tdm intf=%u sd=%u ws=%u cap=%uch gpr=%u->%u\n",
                        options.speakerChannels, options.rate, options.speakerBits, options.tdmInterface,
-                       options.tdmSd, options.tdmWs, options.captureChannels, options.gprSrc, options.gprDst);
+                       options.tdmSd, options.tdmWs, options.enableCapture ? options.captureChannels : 0, options.gprSrc, options.gprDst);
     stage = Tb710fuAudioGraphOpen;
     return true;
 }
@@ -413,9 +412,15 @@ uint64_t Tb710fuAudioDevice::nowUs()
     return nanoseconds / 1000u;
 }
 
+bool Tb710fuAudioDevice::linkReady()
+{
+    return link && __atomic_load_n(&linkUp, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&linkEpoch, __ATOMIC_ACQUIRE) == graphLinkEpoch;
+}
+
 int Tb710fuAudioDevice::pushPacket(const uint8_t *packet, uint32_t bytes)
 {
-    if (!link || !tb710fu_power_link_send) return -1;
+    if (!linkReady() || !tb710fu_power_link_send) return -1;
     return tb710fu_power_link_send(link, packet, bytes) ? -1 : 0;
 }
 
@@ -451,8 +456,19 @@ void Tb710fuAudioDevice::tickOnce()
     IOLockLock(stateLock);
     native_tb710fu_audio_stats[1] = (int32_t)options.stage;
     if (link) {
-        serviceRing();
-        if (graph.step != Tb710fuGraphFailed) {
+        const uint32_t epoch = __atomic_load_n(&linkEpoch, __ATOMIC_ACQUIRE);
+        if (!graph.gpr.sent) {
+            graphLinkEpoch = epoch;
+        } else if (epoch != graphLinkEpoch && graph.step != Tb710fuGraphFailed) {
+            // The old DSP mapping may no longer exist. Keep its host buffer reserved.
+            graph.waiting = 0;
+            graph.step = Tb710fuGraphFailed;
+            graph.last_error = Tb710fuAudioErrorLink;
+            graph.failures++;
+        }
+        // Start command deadlines only when the remote GLINK channel can answer.
+        if (graph.step != Tb710fuGraphFailed && linkReady()) {
+            serviceRing();
             (void)tb710fu_graph_timeout(&graph, now);
             (void)tb710fu_graph_pump(&graph, now);
         }
@@ -505,9 +521,10 @@ void tb710fu_audio_parse_options(Tb710fuAudioBootOptions *o)
         o->speakerBits = value;
     if (PE_parse_boot_argn("audio-speaker-channels", &value, sizeof value) && value >= 1 && value <= 8)
         o->speakerChannels = value;
+    if (PE_parse_boot_argn("audio-capture", &value, sizeof value)) o->enableCapture = value == 1;
     if (PE_parse_boot_argn("audio-capture-bits", &value, sizeof value) && (value == 16 || value == 32))
         o->captureBits = value;
-    if (PE_parse_boot_argn("audio-capture-channels", &value, sizeof value) && value >= 1 && value <= 8)
+    if (PE_parse_boot_argn("audio-capture-channels", &value, sizeof value) && (value == 1 || value == 2))
         o->captureChannels = value;
     if (PE_parse_boot_argn("audio-amp-mute", &value, sizeof value)) o->ampMute = value ? 1 : 0;
     if (PE_parse_boot_argn("audio-amp-volume", &value, sizeof value)) o->ampVolume = value ? 1 : 0;
@@ -596,7 +613,9 @@ bool Tb710fuAudioDevice::setup()
     if (magic) { setProperty(TB710FU_AUDIO_PROPERTY, magic); magic->release(); }
     OSNumber *stageNumber = OSNumber::withNumber((unsigned long long)stage, 32);
     if (stageNumber) { setProperty("tb710fu-audio-stage", stageNumber); stageNumber->release(); }
-    OSString *format = OSString::withCString("speaker: 4ch 32-bit 48 kHz TDM secondary; capture: 2ch 16-bit 48 kHz TX3");
+    OSString *format = OSString::withCString(options.enableCapture
+        ? "speaker TDM secondary; diagnostic TX3 capture graph"
+        : "speaker TDM secondary");
     if (format) { setProperty("tb710fu-audio-format", format); format->release(); }
     tb710fu_audio_note("stage %u up\n", stage);
     return true;

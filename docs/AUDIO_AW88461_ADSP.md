@@ -10,7 +10,7 @@ domain numbers) are below.
 | SM8650 GENI I2C master on `i2c_hub_4` | implemented (polled, aligned 32-bit MMIO), host framing tests pass |
 | Awinic AW88461 control: probe, ACF replay, mute/volume | implemented, host tests replay the real 3,504-byte ACF |
 | GPR codec over the existing `adsp_apps` GLINK client | implemented, host tests cover header, routing, refusals |
-| AudioReach APM graph (speaker TDM playback + codec-DMA capture) | implemented, host tests cover every builder and the 19-step sequence |
+| AudioReach APM graph (speaker TDM playback + codec-DMA capture) | implemented, host tests cover playback-only and optional capture sequences |
 | macOS service (`IOService` + `IOUserClient`) | implemented, **no IOAudioFamily link symbol** (static audit + link assertion) |
 | CoreAudio HAL plugin | **not in this repository**; the ABI it would speak is `Tb710fuAudioAbi.h` |
 | Sound on the device | stage `audio=4` on hardware, after the ADSP and the ACF file are in place |
@@ -38,7 +38,8 @@ SM8550/sheng address is carried over.
 
 Two consequences worth stating plainly:
 
-- The board DTS has **no WSA (smart-amp speaker) node and no LPASS VA-macro node**. Speaker audio leaves the SoC
+- The board DTS has no WSA (smart-amp speaker) node. The included SM8650 DTS defines an LPASS VA macro
+  and uses its clock for the TX macro. Speaker audio leaves the SoC
   on the LPASS I2S/TDM bus to the four AW88461s. The capture graph opens the DSP endpoint `TX_CODEC_DMA_TX_3`.
   The WCD9395 codec driver owns the analog inputs, bias and codec routing (reset line 107, supplies
   `vreg_l15b_1p8`/`vreg_bob1`).
@@ -161,33 +162,34 @@ word2  src port      word3  dst port
 word4  token         word5  opcode
 ```
 
-Defaults: `src = APPS (3)`, `dst = ADSP (2)`, `src port = 1`, APM port `1`, PRM port `2`. Each command's token
-increments; the engine accepts an answer only when its token matches the command in flight, and treats anything
-else as foreign traffic (a data completion with a stale token bumps `write_done`/`read_done`, nothing else).
+Defaults are APPS domain 3, ADSP domain 2, source port 1, APM port 1, and PRM port 2. The engine tracks one
+command in flight. A stale token or a data completion for a different command, address, or mapping leaves the
+active transfer in flight. A GLINK disconnect invalidates the active graph and keeps its DMA buffer reserved.
 
-The graph the driver builds, in the order the engine sends it (19 steps with the buffer mapped, 18 without):
+The engine waits for the remote GLINK channel to open. Playback takes 10 steps, plus one to map the buffer at stage 4.
+With `audio-capture=1`, steps 11–18 open the diagnostic capture graph before the optional buffer map:
 
 | # | Step | Opcode | Target |
 |---|---|---|---|
-| 1 | `SpfProbe` | `GPR_OP_APM_GET_SPF_STATE` (0x01000006) | APM |
-| 2 | `SpeakerOpen` | `AR_OP_GRAPH_OPEN` (0x01000002) | APM, subgraph 0x4005 + container + I2S sink module |
+| 1 | `SpfProbe` | `GPR_OP_APM_GET_SPF_STATE` (0x01001021) | APM |
+| 2 | `SpeakerOpen` | `AR_OP_GRAPH_OPEN` (0x01001000) | APM, subgraph 0x4005 + container + I2S sink module |
 | 3 | `PlaybackOpen` | `AR_OP_GRAPH_OPEN` | APM, subgraph 0x4001 + shmem→PCM dec→converter chain |
 | 4 | `SpeakerCfg` | `AR_OP_SET_CFG` | subgraph 0x4005: PCM output format, I2S interface 0x08001019, hw-endpoint media format, (optional TDM parameter) |
 | 5 | `PlaybackCfg` | `AR_OP_SET_CFG` | subgraph 0x4001: PCM output format |
 | 6 | `ShmemCfg` | `AR_OP_SET_CFG` | instance 0x6001 (playback shmem endpoint): media format |
-| 7-8 | `SpeakerPrepare`, `PlaybackPrepare` | `AR_OP_GRAPH_PREPARE` (0x01000005) | subgraphs 0x4005, 0x4001 |
-| 9-10 | `SpeakerStart`, `PlaybackStart` | `AR_OP_GRAPH_START` (0x01000006) | subgraphs 0x4005, 0x4001 |
+| 7-8 | `SpeakerPrepare`, `PlaybackPrepare` | `AR_OP_GRAPH_PREPARE` (0x01001001) | subgraphs 0x4005, 0x4001 |
+| 9-10 | `SpeakerStart`, `PlaybackStart` | `AR_OP_GRAPH_START` (0x01001002) | subgraphs 0x4005, 0x4001 |
 | 11 | `MicOpen` | `AR_OP_GRAPH_OPEN` | APM, subgraph 0x4007 + codec-DMA source module |
 | 12 | `CaptureOpen` | `AR_OP_GRAPH_OPEN` | APM, subgraph 0x4003 + shmem writer chain |
 | 13 | `MicCfg` | `AR_OP_SET_CFG` | subgraph 0x4007: codec-DMA interface 0x08001063, channel mask |
 | 14 | `CaptureCfg` | `AR_OP_SET_CFG` | subgraph 0x4003 |
 | 15-16 | `MicPrepare`, `CapturePrepare` | `AR_OP_GRAPH_PREPARE` | subgraphs 0x4007, 0x4003 |
 | 17-18 | `MicStart`, `CaptureStart` | `AR_OP_GRAPH_START` | subgraphs 0x4007, 0x4003 |
-| 19 | `Map` | `AR_OP_MEM_MAP` (0x01000007) | APM: shared region, one 4 KiB-aligned region |
+| 11 or 19 | `Map` | `AR_OP_MEM_MAP` (0x0100100C) | APM: shared region, one 4 KiB-aligned region |
 
-Each step has a 250 ms deadline and two retries; the third deadline fails the sequence and records
-`Tb710fuAudioErrorTimeout`. A refusal (status ≠ 0 in the basic result) fails at that step and keeps the DSP's status
-in `native_tb710fu_audio_stats[10]`, so `audio=3` bisects by step number alone.
+Graph commands have a 250 ms deadline and up to two retries per step. SPF and the buffer map require their
+dedicated replies. A streaming timeout stops the graph because the DSP may still own the buffer. Refusals
+preserve the DSP status in `native_tb710fu_audio_stats[10]`.
 
 The map command is the shape the DSP's own client builds: the GPR header, then a bare region description
 (`u16 3` shared/8-byte-aligned/4 KiB pool, `u16 1` region, `u32 0` flags, `u64 address`, `u32 bytes`) and the
@@ -215,7 +217,7 @@ The ABI (`Tb710fuAudioAbi.h`):
   and the DSP's converter are what bridge 16-bit client audio to the 32-bit slots.
 - Selectors: 0 `GetStatus` (`Tb710fuAudioStatus` out), 1 `SetVolume` (dB, 0..-96), 2 `SetMute`, 3 `Start`
   (1 playback, 2 capture, 3 both), 4 `Stop`, 5 `CommitPlayback` (chunk index: applies gain, copies into the DSP
-  buffer, sends a WRITE), 6 `FetchCapture`, 7 `GetText` (the last bring-up line, 256 bytes).
+  buffer, sends a WRITE), 6 `FetchCapture` (reserved, returns unsupported), 7 `GetText` (the last bring-up line, 256 bytes).
 
 A CoreAudio HAL plugin is not part of this repository. It would match on the provider class, open the user client,
 `IOConnectCallStructMethod` selectors 0/5/6, and map the shared region through `IOConnectMapMemory64`. The ABI is
@@ -231,8 +233,9 @@ Default `audio=0`: nothing is mapped, nothing is written, no GLINK client is tak
 | `audio-rate` | `48000` | sample rate for both endpoints (8000..192000) |
 | `audio-speaker-bits` | `32` | TDM slot width (16 or 32) |
 | `audio-speaker-channels` | `4` | slots used = amplifiers driven |
+| `audio-capture` | `0` | 1 = open the diagnostic WCD9395 capture graph |
 | `audio-capture-bits` | `16` | capture sample width |
-| `audio-capture-channels` | `2` | DSP capture channels requested (`channel_mask` 0x3 for 2) |
+| `audio-capture-channels` | `2` | 1 or 2 DSP channels, using mask `0x1` or `0x3` |
 | `audio-amp-mute` | `0` | 1 = also use the amplifier's own `0x0003` mute word (unverified) |
 | `audio-amp-volume` | `0` | 1 = also use the amplifier's own `0x0004` attenuation field (unverified) |
 | `audio-tdm-intf` / `-sd` / `-ws` | `1` / `0` / `1` | I2S interface selectors: secondary / SD0 / internal WS |
@@ -257,9 +260,10 @@ addon), validates the container, and replays each channel's 75 pairs in order wi
 **Proves**: the parts accept the vendor tuning. **Does not prove**: audible output — nothing is unmuted, no graph
 exists.
 
-`audio=3` — acquires the `adsp_apps` GLINK client and runs the 19-step sequence. **Proves**: the ADSP's APM accepts
-this board's graph description and starts both endpoints. **Does not prove**: that the DSP's TDM frame matches the
-four amplifiers' expectations, or that the codec and SoundWire host carry microphone samples.
+`audio=3` opens the playback graphs after `adsp_apps` is ready. With `audio-capture=1`, it also attempts the
+DSP capture graphs. A successful sequence establishes that APM accepted the requested graph configuration.
+Playback still requires an audible test. Microphone capture requires the native WCD9395 and SoundWire route,
+a PCM read path, and a recording test.
 
 `audio=4` — maps the contiguous region, sends it to the DSP, and accepts chunks from the user client. **Proves**:
 the path from a HAL-style client to the DSP buffer. Audible playback also needs the TDM output and unmuted
