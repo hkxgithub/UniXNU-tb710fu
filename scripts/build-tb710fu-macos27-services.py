@@ -185,8 +185,132 @@ NativeAES::MetaClass::MetaClass()
 OSDefineBasicStructors(NativeAES, IOAESAccelerator)
 OSDefineOperatorMethods(NativeAES)
 extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES); }'''
+    aes_text = orig_aes.replace(anchor_methods, hw_overrides, 1).replace(macro_aes, aes_binding, 1)
+
+    # Backport UniXNU/SoftwareAES@e060206f: per-device 0x899 wrapping key for FairPlayIOKit
+    # (/private/var/db/adi & /private/var/db/fpsd), RAII key scrubbing, and unsupported selector tracking.
+    aes_counters_old = (
+        'volatile uint32_t native_aes_unsupported_key = 0;\n'
+        'volatile uint32_t native_aes_nonce_key_uses = 0;'
+    )
+    aes_counters_new = (
+        'volatile uint32_t native_aes_unsupported_key = 0;\n'
+        'volatile uint32_t native_aes_last_unsupported_selector = 0;\n'
+        'volatile uint32_t native_aes_nonce_key_uses = 0;\n'
+        'volatile uint32_t native_aes_fairplay_key_uses = 0;'
+    )
+    aes_keyfn_old = (
+        'enum : uint32_t { kNonceEntangleSelector = 0x8a4 };\n'
+        'static bool nonceEntangleKey(IOAESKeyData *out)\n'
+        '{\n'
+        '  uint64_t chip = 0;\n'
+        '  if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {\n'
+        '    OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));\n'
+        '    if (id && id->getLength() >= sizeof(chip)) memcpy(&chip, id->getBytesNoCopy(), sizeof(chip));\n'
+        '    chosen->release();\n'
+        '  }\n'
+        '  if (!chip) return false;\n'
+        '  static const char label[] = "UniXNU software AES key 0x8a4";\n'
+        '  unsigned char digest[SHA256_DIGEST_LENGTH];\n'
+        '  SHA256_CTX context;\n'
+        '  SHA256_Init(&context);\n'
+        '  SHA256_Update(&context, label, sizeof(label));\n'
+        '  SHA256_Update(&context, &chip, sizeof(chip));\n'
+        '  SHA256_Final(digest, &context);\n'
+        '  memset(out, 0, sizeof(*out));\n'
+        '  out->bits = 128;\n'
+        '  memcpy(out->bytes, digest, 16);\n'
+        '  cc_clear(sizeof(digest), digest);\n'
+        '  return true;\n'
+        '}'
+    )
+    aes_keyfn_new = (
+        'enum : uint32_t { kFairPlayLocalKeySelector = 0x899, kNonceEntangleSelector = 0x8a4 };\n'
+        'static const char kFairPlayKeyLabel[] = "UniXNU software AES key 0x899";\n'
+        'static const char kNonceKeyLabel[] = "UniXNU software AES key 0x8a4";\n'
+        'static bool readUniqueChipId(uint64_t *chipOut)\n'
+        '{\n'
+        '  uint64_t chip = 0;\n'
+        '  if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {\n'
+        '    OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));\n'
+        '    if (id && id->getLength() >= sizeof(chip)) memcpy(&chip, id->getBytesNoCopy(), sizeof(chip));\n'
+        '    chosen->release();\n'
+        '  }\n'
+        '  if (!chip) return false;\n'
+        '  if (chipOut) *chipOut = chip;\n'
+        '  return true;\n'
+        '}\n'
+        'static bool derivedDeviceKey(const char *label, size_t labelBytes, IOAESKeyData *out)\n'
+        '{\n'
+        '  uint64_t chip = 0;\n'
+        '  if (!readUniqueChipId(&chip)) return false;\n'
+        '  unsigned char digest[SHA256_DIGEST_LENGTH];\n'
+        '  SHA256_CTX context;\n'
+        '  SHA256_Init(&context);\n'
+        '  SHA256_Update(&context, label, labelBytes);\n'
+        '  SHA256_Update(&context, &chip, sizeof(chip));\n'
+        '  SHA256_Final(digest, &context);\n'
+        '  memset(out, 0, sizeof(*out));\n'
+        '  out->bits = 128;\n'
+        '  memcpy(out->bytes, digest, 16);\n'
+        '  cc_clear(sizeof(digest), digest);\n'
+        '  cc_clear(sizeof(context), &context);\n'
+        '  cc_clear(sizeof(chip), &chip);\n'
+        '  return true;\n'
+        '}'
+    )
+    aes_sup_old = '  bool isKeySupported(unsigned selector) override { return selector == 0 || selector == kNonceEntangleSelector; }'
+    aes_sup_new = (
+        '  bool isKeySupported(unsigned selector) override {\n'
+        '    if (selector == 0) return true;\n'
+        '    if (selector == kFairPlayLocalKeySelector || selector == kNonceEntangleSelector)\n'
+        '      return readUniqueChipId(nullptr);\n'
+        '    return false;\n'
+        '  }'
+    )
+    aes_perform_old = (
+        '  IOAESKeyData derived = {};\n'
+        '  if (key->selector == kNonceEntangleSelector && key->bits == 128 && nonceEntangleKey(&derived)) {\n'
+        '    __atomic_fetch_add(&native_aes_nonce_key_uses, 1, __ATOMIC_RELAXED);\n'
+        '    key = &derived;\n'
+        '  }\n'
+        '  if (key->selector || (operation != IOAESEncrypt && operation != IOAESDecrypt)) {\n'
+        '    __atomic_fetch_add(&native_aes_unsupported_key, 1, __ATOMIC_RELAXED);\n'
+        '    return kIOReturnUnsupported;\n'
+        '  }'
+    )
+    aes_perform_new = (
+        '  IOAESKeyData derived = {};\n'
+        '  struct DerivedKeyScrubber {\n'
+        '    IOAESKeyData *data;\n'
+        '    ~DerivedKeyScrubber() { cc_clear(sizeof(*data), data); }\n'
+        '  } derivedScrubber{&derived};\n'
+        '  if (key->selector == kNonceEntangleSelector && key->bits == 128 &&\n'
+        '      derivedDeviceKey(kNonceKeyLabel, sizeof(kNonceKeyLabel), &derived)) {\n'
+        '    __atomic_fetch_add(&native_aes_nonce_key_uses, 1, __ATOMIC_RELAXED);\n'
+        '    key = &derived;\n'
+        '  } else if (key->selector == kFairPlayLocalKeySelector && key->bits == 128 &&\n'
+        '             derivedDeviceKey(kFairPlayKeyLabel, sizeof(kFairPlayKeyLabel), &derived)) {\n'
+        '    __atomic_fetch_add(&native_aes_fairplay_key_uses, 1, __ATOMIC_RELAXED);\n'
+        '    key = &derived;\n'
+        '  }\n'
+        '  if (key->selector || (operation != IOAESEncrypt && operation != IOAESDecrypt)) {\n'
+        '    if (key->selector) __atomic_store_n(&native_aes_last_unsupported_selector, key->selector, __ATOMIC_RELAXED);\n'
+        '    __atomic_fetch_add(&native_aes_unsupported_key, 1, __ATOMIC_RELAXED);\n'
+        '    return kIOReturnUnsupported;\n'
+        '  }'
+    )
+    for label, old, new in (
+        ('counters', aes_counters_old, aes_counters_new),
+        ('keyfn', aes_keyfn_old, aes_keyfn_new),
+        ('isKeySupported', aes_sup_old, aes_sup_new),
+        ('performAES', aes_perform_old, aes_perform_new),
+    ):
+        if aes_text.count(old) != 1:
+            raise SystemExit(f'NativeAES.cpp {label} anchor changed')
+        aes_text = aes_text.replace(old, new, 1)
     gen_aes = output / 'NativeAES.cpp'
-    gen_aes.write_text(orig_aes.replace(anchor_methods, hw_overrides, 1).replace(macro_aes, aes_binding, 1))
+    gen_aes.write_text(aes_text)
 
     # Generate Tb710fuEthernetSlots.h from the verified 26C5035r IONetworkingFamily ABI fixture.
     eth_fixture = device / 'scripts/net-ether-26C5035r.json'
