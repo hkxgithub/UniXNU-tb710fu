@@ -17,7 +17,7 @@ struct sheng_driver {
   uint64_t generation;
   unsigned references;
   unsigned join_frequency;
-  int closing, failed, drain_scheduled;
+  int closing, failed, drain_scheduled, initial_autoselect;
 };
 static void sheng_drain(void *context, void *unused);
 static void sheng_read(int fd, void *context, void *unused);
@@ -343,7 +343,10 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
     if (view->header.generation < driver->generation) return;
     driver->generation = view->header.generation;
     nw_control_client_generation(driver->client, driver->generation);
-    if (operation != NW_CONTROL_SCAN_REQUEST) driver->join_frequency = 0;
+    if (operation != NW_CONTROL_SCAN_REQUEST) {
+      driver->join_frequency = 0;
+      driver->initial_autoselect = 0;
+    }
     if (operation == NW_CONTROL_JOIN_REQUEST) {
       u32 frequency = sheng_value(view, NW_CONTROL_ATTR_FREQUENCY, 0);
       if (frequency >= 2412 && frequency <= 7125) driver->join_frequency = frequency;
@@ -437,11 +440,20 @@ static void sheng_drain(void *context, void *unused)
       eloop_unregister_read_sock(nw_control_client_fd(driver->client));
       eloop_terminate(); break;
     }
-    if (!result) break;
+    if (!result) {
+      /* Start only after wpa_supplicant has initialized the interface and
+       * queued power or connection events have had first chance to act. */
+      if (driver->initial_autoselect) {
+        driver->initial_autoselect = 0;
+        nw_supplicant_autoselect(driver->context);
+      }
+      break;
+    }
     sheng_event(driver, &view);
     nw_control_packet_free(packet);
   }
-  if (!driver->closing && !driver->failed && nw_control_client_has_events(driver->client)) sheng_schedule(driver);
+  if (!driver->closing && !driver->failed &&
+      (driver->initial_autoselect || nw_control_client_has_events(driver->client))) sheng_schedule(driver);
   sheng_release(driver);
 }
 static void sheng_read(int fd, void *context, void *unused)
@@ -497,6 +509,8 @@ static void *sheng_init(void *context, const char *ifname)
   driver->capability.max_scan_ssids = sheng_value(&reply, NW_CONTROL_ATTR_MAX_SCAN_SSIDS, 1);
   if (driver->capability.max_scan_ssids < 1 || driver->capability.max_scan_ssids > WPAS_MAX_SCAN_SSIDS) goto fail;
   if (eloop_register_read_sock(nw_control_client_fd(driver->client), sheng_read, driver, NULL)) goto fail;
+  driver->initial_autoselect = sheng_value(&reply, NW_CONTROL_ATTR_OPERSTATE, 0) == 1;
+  if (driver->initial_autoselect) sheng_schedule(driver);
   return driver;
 fail:
   eloop_cancel_timeout(sheng_drain, driver, NULL);

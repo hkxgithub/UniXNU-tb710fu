@@ -18,7 +18,6 @@ struct wpa_ssid *wpa_config_get_network(struct wpa_config *config, int id);
 #include <assert.h>
 #include <pthread.h>
 #include <sys/socket.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 static const u8 station[6] = {2,1,2,3,4,5}, ap[6] = {2,6,7,8,9,10};
@@ -32,7 +31,7 @@ static struct wpa_ptk ptk;
 static u8 anonce[32], gtk[16], group2[16], message3[512];
 static size_t message3_length;
 static struct wpa_supplicant *supplicant;
-static int passed, open_network, wrong_password, autoselect;
+static int passed, open_network, wrong_password, autoselect, boot_radio_on, boot_radio_off;
 
 /* The host has no airportd, no preferences plist and no keychain, so the
  * autoselect test supplies the two system answers through the seams the
@@ -196,9 +195,19 @@ static void *kernel(void *unused)
       assert(!nw_control_put(&reply, NW_CONTROL_ATTR_MAC, station, sizeof(station)));
       assert(!nw_control_put(&reply, NW_CONTROL_ATTR_CIPHERS, ciphers, sizeof(ciphers)));
       assert(!nw_control_put_u32(&reply, NW_CONTROL_ATTR_MAX_SCAN_SSIDS, 16));
+      if (boot_radio_on || boot_radio_off)
+        assert(!nw_control_put_u32(&reply, NW_CONTROL_ATTR_OPERSTATE, 1));
+      if (boot_radio_off) {
+        /* Queue an OFF newer than the INFO snapshot while the client awaits its reply. */
+        struct nw_control_builder event; u8 event_bytes[96];
+        generation++;
+        event_begin(&event, event_bytes, sizeof(event_bytes), NW_CONTROL_POWER_REQUEST);
+        assert(!nw_control_put_u32(&event, NW_CONTROL_ATTR_OPERSTATE, 0));
+        send_packet(&event);
+      }
       break;
     }
-    case NW_CONTROL_SCAN: break;
+    case NW_CONTROL_SCAN: assert(!boot_radio_off); break;
     case NW_CONTROL_GET_BSS: {
       uint32_t index; assert(!nw_control_get_u32(&request, NW_CONTROL_ATTR_BSS_INDEX, &index));
       if (index) { nw_control_reply_state(&reply, generation, NW_CONTROL_NOT_FOUND); break; }
@@ -244,11 +253,7 @@ static void *kernel(void *unused)
     struct nw_control_builder b; u8 event_bytes[1024];
     switch (operation) {
     case NW_CONTROL_INFO:
-      /* In autoselect mode nobody sends a join: the radio turning on is the only
-       * trigger, which is exactly the boot situation this change fixes.  The
-       * generation bump belongs to that join event, so it is skipped here too -
-       * otherwise every later event would be newer than the session the driver
-       * learnt from the INFO reply and the frontend would drop it as stale. */
+      /* Automatic selection has no explicit Settings join. */
       if (autoselect) break;
       generation++;
       event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_JOIN_REQUEST);
@@ -359,6 +364,15 @@ static void power_on_keeps_the_link(void)
   power_request(0);
   assert(supplicant->disconnected && supplicant->wpa_state == WPA_DISCONNECTED);
 }
+static void check_startup_off(void *unused, void *unused2)
+{
+  (void)unused; (void)unused2;
+  assert(supplicant->disconnected);
+  assert(!wpa_config_get_network(supplicant->conf, 0));
+  assert(!authorized && !ptk_installs && !gtk_installs);
+  passed = 1;
+  eloop_terminate();
+}
 static void check(void *unused, void *unused2)
 {
   (void)unused; (void)unused2;
@@ -402,7 +416,10 @@ static void timeout(void *unused, void *unused2)
 int main(int argc, char **argv)
 {
   assert(argc == 3); open_network = !strcmp(argv[2], "open"); wrong_password = !strcmp(argv[2], "wrong");
-  autoselect = !strcmp(argv[2], "autoselect");
+  boot_radio_on = !strcmp(argv[2], "boot-radio-on");
+  boot_radio_off = !strcmp(argv[2], "boot-radio-off");
+  int power_event_autoselect = !strcmp(argv[2], "autoselect");
+  autoselect = power_event_autoselect || boot_radio_on || boot_radio_off;
   if (autoselect) {
     nw_supplicant_preferred_ssid = test_preferred_ssid;
     nw_supplicant_passphrase_source = test_passphrase;
@@ -418,8 +435,9 @@ int main(int argc, char **argv)
   struct wpa_interface interface; os_memset(&interface, 0, sizeof(interface));
   interface.ifname = "en0"; interface.driver = "sheng"; interface.confname = argv[1];
   supplicant = wpa_supplicant_add_iface(global, &interface, NULL); assert(supplicant);
-  eloop_register_timeout(0, 1000, check, NULL, NULL);
-  if (autoselect) eloop_register_timeout(0, 100000, autoselect_start, NULL, NULL);
+  if (boot_radio_off) eloop_register_timeout(0, 200000, check_startup_off, NULL, NULL);
+  else eloop_register_timeout(0, 1000, check, NULL, NULL);
+  if (power_event_autoselect) eloop_register_timeout(0, 100000, autoselect_start, NULL, NULL);
   eloop_register_timeout(12, 0, timeout, NULL, NULL);
   wpa_supplicant_run(global);
   eloop_cancel_timeout(check, NULL, NULL); eloop_cancel_timeout(timeout, NULL, NULL);
@@ -428,21 +446,10 @@ int main(int argc, char **argv)
   assert(send(wake_fd, "x", 1, 0) == 1);
   pthread_join(thread, NULL); close(kernel_fd); close(wake_fd);
   assert(passed);
-  /* The runner passes only the three original modes, so the boot scenario runs
-   * here as a child of this same binary: no profile, radio on, system answers
-   * supplied through the seams. */
-  if (!autoselect && !wrong_password) {
-    pid_t child = fork(); assert(child >= 0);
-    if (!child) {
-      char *arguments[] = {argv[0], argv[1], "autoselect", NULL};
-      execv(argv[0], arguments);
-      _exit(127);
-    }
-    int status = 0; assert(waitpid(child, &status, 0) == child);
-    assert(WIFEXITED(status) && !WEXITSTATUS(status));
-  }
   if (wrong_password) puts("supplicant: actual wrong passphrase produces an invalid M2 MIC; AP rejection reaches upstream WRONG_KEY decision and native failure report; no keys installed or port authorized passed");
-  else if (autoselect) puts("supplicant: radio-on with no configured profile selects the system preferred SSID and its passphrase, then the original SME scans, associates, and completes the four-way handshake passed");
+  else if (boot_radio_off) puts("supplicant: queued radio-off takes precedence over startup INFO, with no profile or scan passed");
+  else if (boot_radio_on) puts("supplicant: startup INFO with radio on and no power event selects the preferred network and completes the four-way handshake passed");
+  else if (power_event_autoselect) puts("supplicant: radio-on event selects the system preferred network and completes the four-way handshake passed");
   else if (open_network) puts("supplicant: original open-network scan/auth/assoc and authorized port, pinned BSSID, no key/EAPOL installation passed");
   else puts("supplicant: original scan/auth/assoc, pinned BSSID, passphrase PBKDF2, four-way handshake, PTK/GTK, group rekey, MIC rejection, stale-generation rejection, M3 replay without reinstall, wrong-key notification passed");
   return 0;
