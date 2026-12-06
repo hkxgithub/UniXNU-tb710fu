@@ -56,6 +56,7 @@ extern "C" {
 volatile int32_t native_tb710fu_audio_stats[16];
 volatile int32_t native_tb710fu_audio_pins[4];   // TLMM GPIO_CFG of the four reset lines, as read
 char native_tb710fu_audio_text[TB710FU_AUDIO_TEXT_BYTES];
+uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value) __attribute__((weak_import));
 }
 
 IOLock *gTextLock = nullptr;
@@ -197,8 +198,69 @@ void Tb710fuAudioDevice::onTick(OSObject *owner, IOTimerEventSource *sender)
 
 /* ------------------------------ bring-up stages ------------------------------ */
 
+static bool enableI2cHub4Clocks()
+{
+    /* SM8650 gcc-sm8650.c: i2c_hub_4 (0x00990000) needs three voted clocks in
+     * GCC_APCS_CLOCK_BRANCH_ENA_VOTE_1 (0x00152008):
+     *   BIT(7)  gcc_qupv3_i2c_s_ahb_clk (halt 0x23000, hwcg bit 1)
+     *   BIT(8)  gcc_qupv3_i2c_core_clk  (halt 0x23004)
+     *   BIT(14) gcc_qupv3_i2c_s4_clk    (halt 0x17074)
+     */
+    constexpr uint32_t kVoteMask = (1u << 7) | (1u << 8) | (1u << 14);
+    constexpr uint32_t kClkOff = 1u << 31;
+    if (!tb710fu_qup1_vote_update) {
+        tb710fu_audio_note("i2c: missing GCC vote helper\n");
+        return false;
+    }
+    const uint32_t before = tb710fu_qup1_vote_update(kVoteMask, kVoteMask);
+    const uint32_t after = tb710fu_qup1_vote_update(0u, 0u);
+    if (before == UINT32_MAX || after == UINT32_MAX) {
+        tb710fu_audio_note("i2c: GCC 0x152008 vote failed\n");
+        return false;
+    }
+    IOMemoryDescriptor *dHub = IOMemoryDescriptor::withPhysicalAddress(0x00123000ULL, 0x1000, kIODirectionInOut);
+    IOMemoryDescriptor *dSe = IOMemoryDescriptor::withPhysicalAddress(0x00117000ULL, 0x1000, kIODirectionInOut);
+    IOMemoryMap *mHub = dHub ? dHub->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    IOMemoryMap *mSe = dSe ? dSe->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (dHub) dHub->release();
+    if (dSe) dSe->release();
+    if (!mHub || !mSe) {
+        if (mHub) mHub->release();
+        if (mSe) mSe->release();
+        tb710fu_audio_note("i2c: GCC CBCR map failed\n");
+        return false;
+    }
+    const uintptr_t hubVa = (uintptr_t)mHub->getVirtualAddress();
+    const uintptr_t seVa = (uintptr_t)mSe->getVirtualAddress();
+    uint32_t ahb = 0, core = 0, s4 = 0;
+    bool ready = false;
+    for (unsigned i = 0; i < 20u; ++i) {
+        ahb = *(volatile uint32_t *)(hubVa + 0x000u);
+        core = *(volatile uint32_t *)(hubVa + 0x004u);
+        s4 = *(volatile uint32_t *)(seVa + 0x074u);
+        const bool ahbOk = (ahb != UINT32_MAX) && (((ahb & kClkOff) == 0u) || ((ahb & 2u) != 0u));
+        const bool coreOk = (core != UINT32_MAX) && ((core & kClkOff) == 0u);
+        const bool s4Ok = (s4 != UINT32_MAX) && ((s4 & kClkOff) == 0u);
+        if (ahbOk && coreOk && s4Ok) {
+            ready = true;
+            break;
+        }
+        IODelay(1000);
+    }
+    mHub->release();
+    mSe->release();
+    printf("TB710FU audio: i2c_hub_4 clocks vote=%x->%x ahb=%x core=%x s4=%x ready=%u\n",
+           before, after, ahb, core, s4, ready ? 1u : 0u);
+    if (!ready) tb710fu_audio_note("i2c: clocks gated ahb=%x core=%x s4=%x\n", ahb, core, s4);
+    return ready;
+}
+
 bool Tb710fuAudioDevice::bringUpI2c()
 {
+    if (!enableI2cHub4Clocks()) {
+        lastError = Tb710fuAudioErrorI2c;
+        return false;
+    }
     if (!i2c.mapRegisters()) {
         tb710fu_audio_note("i2c: i2c_hub_4 at 0x%08x did not map\n", kI2cBase);
         lastError = Tb710fuAudioErrorI2c;
