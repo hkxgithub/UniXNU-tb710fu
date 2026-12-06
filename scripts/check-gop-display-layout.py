@@ -31,6 +31,17 @@ def check_generated_display():
         'native_legacy_vsync_notify(this,stamp,continuous-(now-stamp),vsyncInterval)',
         'if(latchRequest && latchTimer && mdp && tbDirectLatchReady())',
         'if(mdp[tbDirectCtlFlush[c]/4u]&tbDirectFlushMask)return false;',
+        'mdp[0x350acu/4u]==tbFlipFrame[0] || mdp[0x360acu/4u]==tbFlipFrame[1]',
+        'tbEnsureDirectCoherent(slot,planeOffset,planeBytes);',
+        'native_legacy_pages_uncached(directPages,count)',
+        'bool finfoSupportIOSharedQueue() override {return false;}',
+        '"Presentation_time","Presentation_delta","Requested_presentation"',
+        'native_legacy_relbufinfo_notify_dispatch(this,swapID,absTs,absTs)',
+        'tb710fu_period_observe(&periodEst,latchNow,lastConfirmedLatchAbs,vsyncInterval)',
+        'tb710fu_a750_arm_display_watch(fenceTarget)',
+        'if(gopDirectPipeline)tryStageNext();',
+        'if(stagedReady)flipStagedNow();',
+        't[6]=(uint8_t)(0x80u|aspect);',
         'native_legacy_surface_base_offset(surface)',
         'sourceAddress+sourceOffset',
         'sourceBytes,sourceStride,width,height',
@@ -50,7 +61,7 @@ def check_generated_display():
         '__asm__ volatile("dsb sy"',
         'if(sampleFrame)native_legacy_gop_sample_end(',
         'if(captureFrame)native_legacy_gop_frame_end(',
-        'finishTransfer(request);',
+        'finishTransfer(request,false,mach_absolute_time());',
     )
     index = 0
     for hook in ordered_hooks:

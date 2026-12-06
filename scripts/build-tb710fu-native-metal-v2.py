@@ -2,9 +2,9 @@
 """Build & audit arm64e NativeAdrenoMetalV2.bundle (zero Vulkan / zero Turnip / zero m2v) for TB710FU.
 
 Provenance:
-- Userland Metal stack: external/NativeMetal (UniXNU/NativeMetal@60f4f9f, feat/a740-bringup)
+- Userland Metal stack: external/NativeMetal (UniXNU/NativeMetal@f884d7ea, feat/a740-bringup)
 - Link & PAC contract: UniXNU/NativeMetal@e4f9257:scripts/build-native-metal-v2.py +
-  UniXNU/UniXNU@0c1bac3d:scripts/rust-pac-rewrite.py
+  scripts/rust-pac-rewrite.py (UniXNU/UniXNU@f383c9fa, arm64e jump-table PAC fix c5e49246)
 - Compiler-only Mesa 85fda3b36405 archives: UniXNU/UniXNU@0c1bac3d:scripts/build-air-nir-ios.py
   (11 static NIR/IR3 compiler archives; zero src/vulkan/** or libvulkan_freedreno.dylib).
 - Addon container: UniXNU/UniXNU@0c1bac3d:scripts/make-gpu-addon.py (NGPUADD2).
@@ -143,7 +143,7 @@ def resolve_macos_tools(framework: Path) -> dict[str, str]:
     require(bool(objcopy), "llvm-objcopy not found (brew install llvm)")
     codesign = find_tool("codesign", ("/usr/bin/codesign",))
     require(bool(codesign), "codesign not found")
-    pac_rewriter = framework / "scripts/rust-pac-rewrite.py"
+    pac_rewriter = Path(__file__).resolve().with_name("rust-pac-rewrite.py")
     require(pac_rewriter.is_file(), f"Missing {pac_rewriter}")
 
     return {

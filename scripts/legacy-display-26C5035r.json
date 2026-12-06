@@ -1953,6 +1953,7 @@
   "completeCurrentSwap": 416,
   "validateSwap": 417,
   "getRefreshAttributes": 423,
+  "finfoSupportIOSharedQueue": 461,
   "collectCompletionReports": 462,
   "applyStateRequest": 479,
   "create_default_fb_surface": 420,
@@ -1981,6 +1982,7 @@
   "completeCurrentSwap": "void completeCurrentSwap()",
   "validateSwap": "bool validateSwap(const OriginalLegacySwapRequest *)",
   "getRefreshAttributes": "bool getRefreshAttributes(uint64_t *,bool)",
+  "finfoSupportIOSharedQueue": "bool finfoSupportIOSharedQueue()",
   "collectCompletionReports": "IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0",
   "applyStateRequest": "int applyStateRequest(OriginalLegacyStateRequest *,bool)",
   "cancelSwapsAfterTimeout": "bool cancelSwapsAfterTimeout()",
@@ -2808,7 +2810,7 @@
    "opaque460_137093",
    "Ev"
   ],
-  "opaque461": [
+  "finfoSupportIOSharedQueue": [
    "opaque461_202156",
    "Ev"
   ],

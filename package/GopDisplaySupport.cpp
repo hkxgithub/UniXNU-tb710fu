@@ -23,7 +23,12 @@
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <libkern/OSKextLib.h>
+#include <vm/memory_types.h>
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
+extern "C" void clean_dcache64(addr64_t addr, unsigned count, int phys);
+extern "C" vm_offset_t phystokv(uint64_t pa);
+extern "C" boolean_t pmap_valid_address(uint64_t physical);
+extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
@@ -431,6 +436,51 @@ extern volatile uint32_t native_legacy_swapstat[16];
 extern volatile uint32_t native_legacy_formats[10];
 extern volatile uint32_t native_legacy_direct[14];
 extern volatile uint32_t native_legacy_surfaces[14];
+extern volatile uint64_t native_legacy_c2_stats[8];
+extern volatile uint32_t native_legacy_scan_return[3];
+extern volatile uint32_t native_legacy_frame_lag[8];
+extern volatile uint64_t native_legacy_pipe_stats[8];
+}
+
+extern "C" bool native_legacy_pages_uncached(const uint64_t *pages4k, unsigned count)
+{
+    if (!pages4k || !count) return false;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint64_t page = pages4k[i] & ~0xfffull;
+        if (!pmap_valid_address(page)) continue;
+        if (!(pmap_cache_attributes(static_cast<ppnum_t>(page >> 12)) & VM_MEM_NOT_CACHEABLE)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+extern "C" void native_legacy_clean_direct_descriptor(IOMemoryDescriptor *memory, uint64_t offset, uint64_t bytes)
+{
+    if (!memory || !bytes) return;
+    const uint64_t total = memory->getLength();
+    if (offset >= total) return;
+    uint64_t end = offset + bytes;
+    if (end < offset || end > total) end = total;
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (uint64_t at = offset; at < end;) {
+        IOByteCount segLen = 0;
+        const addr64_t pa = memory->getPhysicalSegment(at, &segLen, kIOMemoryMapperNone);
+        if (!pa || !segLen) break;
+        uint64_t take = segLen;
+        if (take > end - at) take = end - at;
+        if (pmap_valid_address(pa)) {
+            uint64_t done = 0;
+            while (done < take) {
+                const unsigned chunk = (take - done > 0x100000u) ? 0x100000u : static_cast<unsigned>(take - done);
+                const vm_offset_t kv = phystokv(pa + done);
+                if (kv) clean_dcache64(static_cast<addr64_t>(kv), chunk, 0);
+                done += chunk;
+            }
+        }
+        at += take;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 extern "C" __attribute__((noreturn)) void native_legacy_backend_guard(unsigned slot, void *object, void *returnAddress)
@@ -1519,6 +1569,22 @@ extern "C" void tb710fu_gop_display_report(void)
            native_legacy_direct[9], native_legacy_direct[10], native_legacy_direct[11],
            native_legacy_direct[12], native_legacy_direct[13],
            native_legacy_surfaces[0], native_legacy_surfaces[1]);
+    printf("TB710FU GopDisplay: c2 sfi=%llu mask=%llu/%llx col=%llu/%llu notify=%llu/%llu err=%llx "
+           "scanret=%u/%u/%u lag=%u,%u,%u,%u,%u,%u,%u,%u\n",
+           (unsigned long long)native_legacy_c2_stats[0], (unsigned long long)native_legacy_c2_stats[1],
+           (unsigned long long)native_legacy_c2_stats[2], (unsigned long long)native_legacy_c2_stats[3],
+           (unsigned long long)native_legacy_c2_stats[4], (unsigned long long)native_legacy_c2_stats[5],
+           (unsigned long long)native_legacy_c2_stats[7], (unsigned long long)native_legacy_c2_stats[6],
+           native_legacy_scan_return[0], native_legacy_scan_return[1], native_legacy_scan_return[2],
+           native_legacy_frame_lag[0], native_legacy_frame_lag[1], native_legacy_frame_lag[2],
+           native_legacy_frame_lag[3], native_legacy_frame_lag[4], native_legacy_frame_lag[5],
+           native_legacy_frame_lag[6], native_legacy_frame_lag[7]);
+    printf("TB710FU GopDisplay: pipe staged=%llu sflips=%llu irqwake=%llu tmrwake=%llu "
+           "dpu_uncached=%llu dpu_clean=%llu dualwait=%llu timed=%llu\n",
+           (unsigned long long)native_legacy_pipe_stats[0], (unsigned long long)native_legacy_pipe_stats[1],
+           (unsigned long long)native_legacy_pipe_stats[2], (unsigned long long)native_legacy_pipe_stats[3],
+           (unsigned long long)native_legacy_pipe_stats[4], (unsigned long long)native_legacy_pipe_stats[5],
+           (unsigned long long)native_legacy_pipe_stats[6], (unsigned long long)native_legacy_pipe_stats[7]);
     /* Whether prepare_scanout() is actually pacing the copy. counters holds the two INTF frame
      * values it last saw: if they never differ, the window it reads is not the one this display
      * advances, and the wait has switched itself off (disabled=1). */
@@ -1665,33 +1731,33 @@ extern "C" void native_legacy_swap_info_dispatch(void *display, void *blob)
     }
     dispatch(display, blob);
     gSwapInfoDelivered = gSwapInfoDelivered + 1;
+}
 
-    /* Notify WindowServer of released IOSurface (IOMobileFramebufferLegacy::relbufinfo_notify_dispatch,
-     * 26C5035r 0xfffffe000ac2e780, client list at display+0x2098) so 120 Hz swaps do not stall. */
+extern "C" IOReturn native_legacy_relbufinfo_notify_dispatch(void *display, uint32_t swapID,
+                                                             uint64_t time1, uint64_t time2)
+{
+    /* Native 26C5035r IOMobileFramebufferLegacy::relbufinfo_notify_dispatch
+     * (0xfffffe000ac2e780, client list at display+0x2098). */
     constexpr uint64_t kLegacyRelbufNotifyFixture = 0xfffffe000ac2e780ULL;
     constexpr unsigned kLegacyRelbufClientsOffset = 0x2098u;
-    typedef void (*RelbufFn)(void *, uint32_t, uint64_t, uint64_t);
+    typedef IOReturn (*RelbufFn)(void *, uint32_t, uint64_t, uint64_t);
     RelbufFn relbuf = legacyFamilyFunction<RelbufFn>(kLegacyRelbufNotifyFixture);
+    if (!display || !swapID || !relbuf) {
+        return kIOReturnNotReady;
+    }
     uintptr_t relbufClients = 0;
     memcpy(&relbufClients, (const unsigned char *)display + kLegacyRelbufClientsOffset, sizeof(relbufClients));
-    if (relbuf && relbufClients) {
-        uint32_t swapID = 0;
-        memcpy(&swapID, blob, sizeof(swapID));
-        if (swapID) {
-            const uint64_t now = mach_absolute_time();
-            relbuf(display, swapID, now, now);
-            gRelbufDelivered = gRelbufDelivered + 1;
-        }
-    } else {
+    if (!relbufClients) {
         static bool relbufDiagLogged = false;
         if (!relbufDiagLogged) {
             relbufDiagLogged = true;
-            uint32_t swapID = 0;
-            memcpy(&swapID, blob, sizeof(swapID));
-            printf("TB710FU GopDisplay: relbuf skipped fn=%d clients=%d swapID=%u\n",
-                   relbuf != nullptr, relbufClients != 0, swapID);
+            printf("TB710FU GopDisplay: relbuf waiting for client list swapID=%u\n", swapID);
         }
+        return kIOReturnNotReady;
     }
+    const IOReturn rc = relbuf(display, swapID, time1, time2);
+    gRelbufDelivered = gRelbufDelivered + 1;
+    return rc;
 }
 
 extern "C" void native_legacy_hotplug_notify(void *display, uint64_t state)
@@ -1864,5 +1930,20 @@ extern "C" void native_gpu_trace_record(uint32_t event, uint32_t pid, const uint
     (void)pid;
     (void)values;
     (void)count;
+}
+
+extern "C" void tb710fu_a750_register_display_wake(void (*cb)(void *), void *ctx)
+{
+    (void)cb;
+    (void)ctx;
+}
+
+extern "C" void tb710fu_a750_arm_display_watch(uint32_t target)
+{
+    (void)target;
+}
+
+extern "C" void tb710fu_a750_disarm_display_watch(void)
+{
 }
 #endif /* !XNU_TB710FU_A750 */
