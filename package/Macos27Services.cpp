@@ -17,6 +17,7 @@ extern "C" void tb710fu_aes_meta_init(void) __asm__("__GLOBAL__sub_I_NativeAES.c
 extern "C" void tb710fu_battery_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuBattery.cpp") __attribute__((weak_import));
 extern "C" void tb710fu_battery_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_adsp_probe(void) __attribute__((weak_import));
+extern "C" void tb710fu_iris_validate_boot_firmware(void) __attribute__((weak_import));
 extern "C" void tb710fu_audio_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuAudioService.cpp") __attribute__((weak_import));
 extern "C" void tb710fu_audio_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpufreq_start(void) __attribute__((weak_import));
@@ -212,6 +213,12 @@ extern "C" void native_tb710fu_services_start(void)
      * runs later in cdc_display_thread once COM5 is live and root has settled. */
     if (tb710fu_a750_prepare_firmware) {
         tb710fu_a750_prepare_firmware();
+    }
+
+    /* Optional VPU firmware was staged separately. Validate its MDT layout
+     * while the boot addon is still accessible. */
+    if (tb710fu_iris_validate_boot_firmware) {
+        tb710fu_iris_validate_boot_firmware();
     }
 
     /* ADSP: reads adsp=1/2 boot-arg, pre-inflates adsp.mbn/adsp_dtb.mbn from the

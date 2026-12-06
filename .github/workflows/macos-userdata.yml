@@ -39,6 +39,11 @@ on:
         type: boolean
         required: false
         default: false
+      include_iris_firmware:
+        description: Stage the verified Lenovo Iris VPU firmware in the boot-shims addon
+        type: boolean
+        required: false
+        default: false
 permissions:
   contents: read
   actions: read
@@ -52,7 +57,7 @@ defaults:
     shell: bash
 jobs:
   boot-shims:
-    if: ${{ !inputs.build_data_seed && !inputs.build_root_image && !inputs.build_gpu_addon }}
+    if: ${{ inputs.include_iris_firmware || (!inputs.build_data_seed && !inputs.build_root_image && !inputs.build_gpu_addon) }}
     runs-on: macos-26
     timeout-minutes: 15
     steps:
@@ -65,7 +70,9 @@ jobs:
           ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
           path: .work/UniXNU
           persist-credentials: false
-      - name: Build arm64e apfs_boot_util shim and NGPUADD2 addon (with ADSP firmware)
+      - name: Build arm64e apfs_boot_util shim and NGPUADD2 addon
+        env:
+          INCLUDE_IRIS_FIRMWARE: ${{ inputs.include_iris_firmware }}
         run: |
           set -euo pipefail
           out=.work/boot-shims-out
@@ -93,8 +100,17 @@ jobs:
           test "$(md5 -q "$fw/Adsp/adsp.mbn")" = "a0686c2b0ed4b6a8a0250c31aa2bc46c"
           test "$(md5 -q "$fw/Adsp/adsp_dtb.mbn")" = "4b2480da1dbff4932c6d9f4eb40222e4"
           python3 -c 'import struct, pathlib; pathlib.Path(".work/boot-shims-out/empty.bin").write_bytes(b"NGPUADD2" + struct.pack("<IIQ", 0, 0, 24))'
-          python3 .work/UniXNU/scripts/addon-add-dir.py "$out/empty.bin" "$out/boot-shims.bin" \
-            bootshim "$out/bootshim" EFI/UniXNU/firmware/Adsp "$fw/Adsp"
+          entries=(bootshim "$out/bootshim" EFI/UniXNU/firmware/Adsp "$fw/Adsp")
+          if [[ "$INCLUDE_IRIS_FIRMWARE" == true ]]; then
+            python3 scripts/stage-tb710fu-iris-firmware.py --archive "$fw/firmware.tar.gz" \
+              --output-dir "$fw/Video" --receipt "$out/iris-firmware-receipt.json"
+            entries+=(EFI/UniXNU/firmware/Video "$fw/Video")
+            xcrun --sdk macosx clang -arch arm64 -fobjc-arc -Wall -Wextra -Werror -Wno-deprecated-declarations \
+              -framework AVFoundation -framework Foundation -framework CoreFoundation -framework CoreMedia -framework VideoToolbox \
+              scripts/tests/tb710fu_vt_decode_check.m -o "$out/tb710fu-vt-decode-check"
+            codesign --force --sign - "$out/tb710fu-vt-decode-check"
+          fi
+          python3 .work/UniXNU/scripts/addon-add-dir.py "$out/empty.bin" "$out/boot-shims.bin" "${entries[@]}"
           rm -f "$out/empty.bin"
           rm -rf "$fw"
           shasum -a 256 "$out/boot-shims.bin" "$out/bootshim/apfs_boot_util"

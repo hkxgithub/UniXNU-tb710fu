@@ -41,11 +41,11 @@ RECORD_BSD = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT
 # with identical/superset APIs; reuse their headers from package/Tb710fuA750 to avoid duplicate symbols.
 C_SOURCES = [PACKAGE / name for name in (
     'QcomSmem.c', 'QcomSmp2p.c', 'QcomGlink.c', 'QcomQmp.c', 'QcomMdt.c',
-    'Tb710fuAdspFirmware.c')]
+    'Tb710fuAdspFirmware.c')] + [DEVICE / 'package/Tb710fuIris/Tb710fuIrisFirmware.c']
 CPP_SOURCES = [PACKAGE / 'Tb710fuAdsp.cpp']
 HEADERS = [PACKAGE / name for name in (
     'QcomSmem.h', 'QcomSmp2p.h', 'QcomGlink.h', 'QcomQmp.h', 'QcomMdt.h', 'QcomScm.h')] + [
-    A750 / 'QcomRpmh.h', A750 / 'Tb710fuAddon.h']
+    A750 / 'QcomRpmh.h', A750 / 'Tb710fuAddon.h', DEVICE / 'package/Tb710fuIris/Tb710fuIrisFirmware.h']
 TARGET = 'arm64e-apple-ios27.0'
 
 
