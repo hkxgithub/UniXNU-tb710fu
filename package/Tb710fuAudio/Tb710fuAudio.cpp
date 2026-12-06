@@ -255,12 +255,49 @@ static bool enableI2cHub4Clocks()
     return ready;
 }
 
+static void configureI2cHub4PinsAndResetAmps()
+{
+    /* SM8650 sm8650.dtsi + pinctrl-sm8650.c:
+     *   hub_i2c4_data_clk: gpio72 (SDA), gpio73 (SCL), func=1 (i2chub0_se4), 2mA, pull-up -> 0x7
+     *   AW88461 reset-gpio: TLMM 9, 8, 2, 60 (output LOW 2ms -> HIGH 3ms to release reset) */
+    IOMemoryDescriptor *tlmm =
+        IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)kTlmmBase, kTlmmBytes, kIODirectionInOut);
+    IOMemoryMap *map = tlmm ? tlmm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (tlmm) tlmm->release();
+    if (!map) return;
+    uint8_t *base = (uint8_t *)map->getVirtualAddress();
+
+    const uint32_t sdaBefore = *(volatile uint32_t *)(base + 72u * kTlmmPinStride);
+    const uint32_t sclBefore = *(volatile uint32_t *)(base + 73u * kTlmmPinStride);
+    *(volatile uint32_t *)(base + 72u * kTlmmPinStride) = 0x00000007u;
+    *(volatile uint32_t *)(base + 73u * kTlmmPinStride) = 0x00000007u;
+    const uint32_t sdaAfter = *(volatile uint32_t *)(base + 72u * kTlmmPinStride);
+    const uint32_t sclAfter = *(volatile uint32_t *)(base + 73u * kTlmmPinStride);
+    printf("TB710FU audio: i2c_hub_4 pins gpio72=%08x->%08x gpio73=%08x->%08x\n",
+           sdaBefore, sdaAfter, sclBefore, sclAfter);
+
+    /* Release AW88461 RSTN: drive output LOW for 2ms, then HIGH for 3ms. */
+    for (uint32_t i = 0; i < kAmpCount; ++i) {
+        const uint32_t off = kResetPin[i] * kTlmmPinStride;
+        *(volatile uint32_t *)(base + off + 4u) = 0u; /* GPIO_IN_OUT: OUT=0 */
+        *(volatile uint32_t *)(base + off) = 0x00000200u; /* GPIO_CFG: OE=1, func=0, no-pull */
+    }
+    IODelay(2000);
+    for (uint32_t i = 0; i < kAmpCount; ++i) {
+        const uint32_t off = kResetPin[i] * kTlmmPinStride;
+        *(volatile uint32_t *)(base + off + 4u) = 2u; /* GPIO_IN_OUT: OUT=1 */
+    }
+    IODelay(3000);
+    map->release();
+}
+
 bool Tb710fuAudioDevice::bringUpI2c()
 {
     if (!enableI2cHub4Clocks()) {
         lastError = Tb710fuAudioErrorI2c;
         return false;
     }
+    configureI2cHub4PinsAndResetAmps();
     if (!i2c.mapRegisters()) {
         tb710fu_audio_note("i2c: i2c_hub_4 at 0x%08x did not map\n", kI2cBase);
         lastError = Tb710fuAudioErrorI2c;
@@ -632,6 +669,18 @@ static void survey()
         map->release();
     }
     if (tlmm) tlmm->release();
+}
+
+extern "C" void tb710fu_audio_report(void)
+{
+    printf("TB710FU audio: stage=%d/%d amps=%d/%d wr=%d err=%x gpr=%d/%d/%d step=%d st=%x i2c=%d/%d text=%s\n",
+           native_tb710fu_audio_stats[0], native_tb710fu_audio_stats[1],
+           native_tb710fu_audio_stats[2], native_tb710fu_audio_stats[3],
+           native_tb710fu_audio_stats[4], (unsigned)native_tb710fu_audio_stats[5],
+           native_tb710fu_audio_stats[6], native_tb710fu_audio_stats[7], native_tb710fu_audio_stats[8],
+           native_tb710fu_audio_stats[9], (unsigned)native_tb710fu_audio_stats[10],
+           native_tb710fu_audio_stats[11], native_tb710fu_audio_stats[12],
+           native_tb710fu_audio_text);
 }
 
 bool Tb710fuAudioDevice::setup()

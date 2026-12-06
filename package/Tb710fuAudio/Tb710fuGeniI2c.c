@@ -31,9 +31,16 @@ int tb710fu_geni_prepare(Tb710fuGeni *geni, const Tb710fuGeniIo *io, uint8_t add
     geni->timing_counters = rd(geni, TB710FU_GENI_SCL_COUNTERS);
     if (geni->proto != TB710FU_GENI_PROTO_I2C) return Tb710fuGeniErrConfig;
     if (rd(geni, TB710FU_GENI_IF_DISABLE) & 1u) return Tb710fuGeniErrConfig;
-    /* A classic SE needs its clock divider and SCL counters set by whoever came before us. The
-     * master hub wrapper owns them, so there the values are only reported. */
+    /* A classic SE needs its clock divider and SCL counters set by whoever came before us.
+     * On i2c_master_hub, if ABL/UEFI left I2C_SCL_COUNTERS at 0, program standard 19.2 MHz ->
+     * 100 kHz timing (Linux i2c-qcom-geni.c: clk_div=7, t_high=10, t_low=11, t_cycle=26). */
     if (!master_hub && (!(geni->clock_config & 1u) || !geni->timing_counters)) return Tb710fuGeniErrConfig;
+    if (master_hub && !geni->timing_counters) {
+        wr(geni, TB710FU_GENI_CLK_CFG, (7u << 4) | 1u);
+        wr(geni, TB710FU_GENI_SCL_COUNTERS, (10u << 20) | (11u << 10) | 26u);
+        geni->clock_config = rd(geni, TB710FU_GENI_CLK_CFG);
+        geni->timing_counters = rd(geni, TB710FU_GENI_SCL_COUNTERS);
+    }
 
     wr(geni, TB710FU_GENI_DMA_MODE, 0);
     /* 8-bit words, 4 per FIFO word, least significant byte first on the wire. */

@@ -84,6 +84,8 @@ extern void tb710fu_battery_report(void)
     __attribute__((weak_import));
 extern void tb710fu_adsp_report(void)
     __attribute__((weak_import));
+extern void tb710fu_audio_report(void)
+    __attribute__((weak_import));
 extern unsigned armcpu_stats_row(unsigned index, char *row, unsigned size)
     __attribute__((weak_import));
 extern void tb710fu_wifi_cdc_command(const char *arg)
@@ -1039,6 +1041,7 @@ static void cdc_exec_pending_cmd(void)
         if (tb710fu_battery_report) tb710fu_battery_report();
         else cdc_log("TB710FU SHELL: power unavailable\n");
         if (tb710fu_adsp_report) tb710fu_adsp_report();
+        if (tb710fu_audio_report) tb710fu_audio_report();
         return;
     } else if (cmd == 21u) {
         if (!armcpu_stats_row) {
