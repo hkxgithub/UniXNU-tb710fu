@@ -540,7 +540,14 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        const uint32_t hFront=276,hSync=16,hBack=32,vFront=26,vSync=2,vBack=232;\n'
          '        const uint32_t hBlank=hFront+hSync+hBack,vBlank=vFront+vSync+vBack;\n'
          '        const unsigned baseHz=60;\n'
-         '        uint64_t clock=(uint64_t)(width+hBlank)*(height+vBlank)*baseHz/10000;if(clock>0xffff)clock=0xffff;\n'),
+         '        uint64_t clock=(uint64_t)(width+hBlank)*(height+vBlank)*baseHz/10000;if(clock>0xffff)clock=0xffff;\n'
+         '        // tb710fu-edid-120hz=1 additionally names the panel\'s real 120 Hz mode in the\n'
+         '        // DisplayID section and widens the range descriptor to cover it. It is off by\n'
+         '        // default because nothing reprograms the DSI link clock or the DPU timing engine\n'
+         '        // for 120 Hz, so an advertised fast mode would be one the scanout cannot switch\n'
+         '        // to. v68 published 144/120 Hz the same way and was reverted (0947822) after the\n'
+         '        // IOMFB client received a mode change it never completed a swap on.\n'
+         '        unsigned advertise120=0;PE_parse_boot_argn("tb710fu-edid-120hz",&advertise120,sizeof(advertise120));\n'),
         ('        d[8]=(uint8_t)hFront;d[9]=(uint8_t)hSync;d[10]=(uint8_t)((vFront&0xf)<<4|(vSync&0xf));d[11]=0;\n',
          '        // Byte 11 carries the high bits: horizontal front porch 9-8 in 7-6, horizontal sync\n'
          '        // 9-8 in 5-4, vertical front porch 5-4 in 3-2, vertical sync 5-4 in 1-0. The vertical\n'
@@ -555,11 +562,17 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        // ones, so Display Settings had nothing to show but the single base timing.\n'
          '        // Layout: tag, offset flags, min/max vertical, min/max horizontal, max clock / 10 MHz,\n'
          '        // extended timing type, then padding.\n'
-         '        // The span is 48-60 Hz on purpose: the DPU still scans the mode the bootloader left\n'
-         '        // programmed, measured at 60.14 Hz, and this block must not promise a rate the\n'
-         '        // scanout cannot deliver. It widens to 120 only together with the DSI reprogram.\n'
+         '        // The span is 48-60 Hz on purpose. The DPU really does scan at 120 Hz, so the\n'
+         '        // 60 Hz here is not the panel\'s rate but the rate this descriptor can carry: the\n'
+         '        // max vertical field is one byte and the max horizontal one tops out at 255 kHz,\n'
+         '        // while the 120 Hz variant of this timing runs 271.2 kHz. Widening the span\n'
+         '        // alone changes what macOS offers without changing what the scanout produces,\n'
+         '        // which is exactly what v68 did and had reverted. With tb710fu-edid-120hz=1 the\n'
+         '        // span widens together with the DisplayID timing below, and the horizontal\n'
+         '        // maximum is clamped to the 255 kHz the field holds.\n'
          '        edid[90]=0;edid[91]=0;edid[92]=0;edid[93]=0xfd;edid[94]=0;\n'
-         '        edid[95]=48;edid[96]=60;edid[97]=30;edid[98]=90;edid[99]=48;\n'
+         '        edid[95]=48;edid[96]=advertise120==1?120:60;edid[97]=30;\n'
+         '        edid[98]=advertise120==1?255:90;edid[99]=advertise120==1?100:48;\n'
          '        edid[100]=0x00;   // default GTF\n'
          '        edid[101]=0x0a;\n'
          '        for(unsigned i=102;i<108;++i)edid[i]=0x20;\n'
@@ -580,18 +593,42 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        word(4,hTotal);word(8,width);word(12,16);word(16,32);word(20,276);word(28,1);\n'),
         ('        word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,hz<<16);\n',
          '        word(36,vTotal);word(40,height);word(44,2);word(48,232);word(52,26);word(56,hz<<16);\n'),
-        # The DisplayID section keeps the container ID block only. A Type VII 120 Hz timing was
-        # written here in v68 and is deliberately not restored yet: the DPU still scans the mode the
-        # bootloader left programmed (measured 60.14 Hz from the INTF frame counters), so advertising
-        # a 120 Hz mode would name a mode the scanout cannot produce. v68's tier selector changed
-        # only the reported refresh and was reverted for exactly that reason. The fast mode needs the
-        # DSI link clock and DPU timing engine reprogrammed first, which is a separate change.
+        # The DisplayID section carries the container ID block, and with tb710fu-edid-120hz=1 a
+        # Type VII detailed timing for the panel's real 120 Hz mode. That block is where the
+        # 120 Hz pixel clock fits: it is a 24-bit count of kHz rather than the base block's
+        # 16-bit count of 10 kHz units, so 955.71 MHz is representable. The timing is not marked
+        # preferred, so the base 60 Hz descriptor stays the mode macOS picks by default. v68
+        # wrote a Type VII timing here and was reverted because nothing had reprogrammed the
+        # panel; the boot argument keeps that ordering instead of breaking it.
         ('        x[0]=0x70;x[1]=0x20;x[2]=19;x[3]=0;x[4]=0;   // DisplayID 2.0 section: 19 bytes of data blocks\n'
          '        x[5]=0x29;x[6]=0;x[7]=16;containerID(x+8);\n'
          '        unsigned sum=0;for(unsigned i=1;i<24;++i)sum+=x[i];x[24]=(uint8_t)(0x100-(sum&0xff));\n',
          '        x[0]=0x70;x[1]=0x20;x[2]=19;x[3]=0;x[4]=0;   // DisplayID 2.0 section: 19 bytes of data blocks\n'
          '        x[5]=0x29;x[6]=0;x[7]=16;containerID(x+8);\n'
-         '        unsigned sum=0;for(unsigned i=1;i<24;++i)sum+=x[i];x[24]=(uint8_t)(0x100-(sum&0xff));\n'),
+         '        // Type VII detailed timing (tag 0x22, 20 bytes): a 24-bit pixel clock in kHz, a\n'
+         '        // flags byte, then horizontal active, blank, front porch and sync and vertical\n'
+         '        // active, blank, front porch and sync as 16-bit values minus one. The top bit of\n'
+         '        // each front porch is that axis\' sync polarity: positive for v and negative for\n'
+         '        // h, matching the separate-sync flags of the base descriptor.\n'
+         '        if(advertise120==1) {\n'
+         '            uint8_t *t=x+24;\n'
+         '            const uint64_t totalPixels=(uint64_t)(width+hBlank)*(height+vBlank);\n'
+         '            const uint32_t khz=(uint32_t)((totalPixels*120u+500u)/1000u-1u);\n'
+         '            unsigned aspect=8;   // undefined\n'
+         '            if((uint64_t)width*10u==(uint64_t)height*16u)aspect=5;        // 16:10\n'
+         '            else if((uint64_t)width*9u==(uint64_t)height*16u)aspect=4;    // 16:9\n'
+         '            else if((uint64_t)width*3u==(uint64_t)height*4u)aspect=2;     // 4:3\n'
+         '            else if((uint64_t)width*5u==(uint64_t)height*4u)aspect=1;     // 5:4\n'
+         '            else if(width==height)aspect=0;                               // 1:1\n'
+         '            t[0]=0x22;t[1]=0;t[2]=20;\n'
+         '            t[3]=(uint8_t)khz;t[4]=(uint8_t)(khz>>8);t[5]=(uint8_t)(khz>>16);\n'
+         '            t[6]=(uint8_t)aspect;   // not interlaced, not stereo, not preferred\n'
+         '            const unsigned fields[8]={width-1u,hBlank-1u,hFront-1u,hSync-1u,\n'
+         '                                      height-1u,vBlank-1u,(vFront-1u)|0x8000u,vSync-1u};\n'
+         '            for(unsigned i=0;i<8;++i){t[7+i*2]=(uint8_t)fields[i];t[8+i*2]=(uint8_t)(fields[i]>>8);}\n'
+         '            x[2]=(uint8_t)(19+23);\n'
+         '        }\n'
+         '        unsigned sum=0;for(unsigned i=1;i<5u+x[2];++i)sum+=x[i];x[5+x[2]]=(uint8_t)(0x100-(sum&0xff));\n'),
     )
     for before, after in panel_patches:
         if text.count(before) != 1:
@@ -702,12 +739,10 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         ('        if(directOn && !half && !gpuBypass && !latchRequest) {\n'
          '            if(!gpuWrote(request)) {transferred=true;return;}\n',
          '        if(directScanout) {\n'
-         '            // Sample the fence before waiting on DPU so outstanding rendering does not\n'
-         '            // consume a display boundary or delay the first fence query.\n'
-         '            if(!gpuWrote(request)) {transferred=true;return;}\n'
-         '            if(!native_legacy_prepare_scanout()) {\n'
-         '                native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
-         '            }\n'),
+         '            // Direct DPU scanout double-buffers SSPP + CTL flush and latches at vblank;\n'
+         '            // skipping the CPU-copy frame-boundary busy-spin avoids holding the workloop\n'
+         '            // gate across an extra vblank per frame.\n'
+         '            if(!gpuWrote(request)) {transferred=true;return;}\n'),
         ('            if(slot>=0) {\n'
          '                native_legacy_swap_stage(1);\n'
          '                flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;\n',

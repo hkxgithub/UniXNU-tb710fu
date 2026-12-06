@@ -42,6 +42,7 @@ struct Tb710fuBtVscShim {
     bool hasRandomAddress;
     uint32_t leSanitizeLogs;
     uint32_t leSanitizedCount;
+    uint32_t scanEnableLogs;
     uint8_t lastScanEnable;
 
     // Reconnect forensics. A boot that never reconnects is indistinguishable from a boot that never
@@ -74,6 +75,7 @@ struct Tb710fuBtVscShim {
         rxFramer = {};
         hasRandomAddress = false;
         leSanitizedCount = 0;
+        scanEnableLogs = 0;
         lastScanEnable = 0xff;
         leScanEnableLogs = 0;
         leScanOn = 0xffu;
@@ -135,10 +137,14 @@ struct Tb710fuBtVscShim {
             }
         } else if (opcode == 0x0c1au && plen == 1u) {
             lastScanEnable = params[0];
-            if (leSanitizeLogs < 16u) {
-                ++leSanitizeLogs;
-                printf("TB710FU BT shim: 0x0c1a Write_Scan_Enable=0x%02x\n", params[0]);
+            if (scanEnableLogs < 32u) {
+                ++scanEnableLogs;
+                printf("TB710FU BT shim: 0x0c1a Write_Scan_Enable=0x%02x (#%u)\n",
+                       params[0], scanEnableLogs);
             }
+        } else if ((opcode == 0x0405u || opcode == 0x0409u || opcode == 0x040bu || opcode == 0x040cu) && plen >= 6u) {
+            printf("TB710FU BT shim: tx classic cmd 0x%04x peer=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                   opcode, params[5], params[4], params[3], params[2], params[1], params[0]);
         }
     }
 
@@ -185,10 +191,23 @@ struct Tb710fuBtVscShim {
                            ev[4], ev[5], ev[6], ev[12], ev[11], ev[10], ev[9], ev[8], ev[7], rssi,
                            leAdvReports);
                 }
-            } else if (sub == 0x0au && len >= 12u) {
-                printf("TB710FU BT: le conn update status=0x%02x handle=0x%02x%02x\n",
-                       ev[4], ev[6], ev[5]);
+            } else if ((sub == 0x0au || sub == 0x29u) && len >= 22u) {
+                /* LE Enhanced Connection Complete v1 (0x0a) / v2 (0x29):
+                 * status, handle(2), role, peer_addr_type, peer(6), ... */
+                ++leConnects;
+                peerAddrKind = 1u;
+                for (unsigned i = 0; i < 6u; ++i) peerAddr[i] = ev[9u + i];
+                printf("TB710FU BT: le enh conn complete sub=0x%02x status=0x%02x role=%u oat=%u "
+                       "peer=%02x:%02x:%02x:%02x:%02x:%02x count=%u\n", sub, ev[4], ev[7], ev[8],
+                       peerAddr[5], peerAddr[4], peerAddr[3], peerAddr[2], peerAddr[1], peerAddr[0],
+                       leConnects);
             }
+        } else if (event == 0x17u && len >= 9u) {
+            printf("TB710FU BT: link key request peer=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                   ev[8], ev[7], ev[6], ev[5], ev[4], ev[3]);
+        } else if (event == 0x18u && len >= 26u) {
+            printf("TB710FU BT: link key notify peer=%02x:%02x:%02x:%02x:%02x:%02x type=%u\n",
+                   ev[8], ev[7], ev[6], ev[5], ev[4], ev[3], ev[25]);
         } else if (event == 0x04u && len >= 13u) {
             /* Connection Request: the *inbound* half of a reconnect, and the one event the old shim
              * never printed. Without it "the host never asked" and "the device asked and we never
@@ -213,9 +232,9 @@ struct Tb710fuBtVscShim {
     // enabled, and what came back. Printed when the bridge goes idle, so a boot log always ends with
     // the state the reconnect window left behind.
     void printSummary() const {
-        printf("TB710FU BT: reconnect summary scan=0x%02x adv=%u classic_conn=%u conn_req=%u "
-               "le_conn=%u vsc=%u sanitized=%u\n", (unsigned)leScanOn, leAdvReports, classicConnects,
-               connRequests, leConnects, vscCount, leSanitizedCount);
+        printf("TB710FU BT: reconnect summary scan=0x%02x page_scan=0x%02x adv=%u classic_conn=%u conn_req=%u "
+               "le_conn=%u vsc=%u sanitized=%u\n", (unsigned)leScanOn, (unsigned)lastScanEnable,
+               leAdvReports, classicConnects, connRequests, leConnects, vscCount, leSanitizedCount);
     }
 
     uint8_t filterRxByte(RxFramer &f, uint8_t b, bool logPatch) {

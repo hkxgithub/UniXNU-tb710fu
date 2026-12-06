@@ -1625,6 +1625,15 @@ extern "C" void native_legacy_swap_info_dispatch(void *display, void *blob)
             relbuf(display, swapID, now, now);
             gRelbufDelivered = gRelbufDelivered + 1;
         }
+    } else {
+        static bool relbufDiagLogged = false;
+        if (!relbufDiagLogged) {
+            relbufDiagLogged = true;
+            uint32_t swapID = 0;
+            memcpy(&swapID, blob, sizeof(swapID));
+            printf("TB710FU GopDisplay: relbuf skipped fn=%d clients=%d swapID=%u\n",
+                   relbuf != nullptr, relbufClients != 0, swapID);
+        }
     }
 }
 

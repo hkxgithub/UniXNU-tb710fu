@@ -105,9 +105,16 @@ static OSData *tb710fu_display_edid(void)
      * Advertising 120 Hz therefore needs a mechanism this descriptor cannot provide - a second
      * detailed timing, or a CTA-861 extension block - and that must land together with the
      * DSI/DPU reprogram, not before. v68 widened this range to 48-144 Hz while nothing had been
-     * reprogrammed and was reverted for that reason, which remains correct. The old
+     * reprogrammed and was reverted for that reason (0947822), which remains correct. The old
      * 50-61 Hz / 30-90 kHz / 400 MHz block was a third defect: it described a 60 Hz panel and
-     * left Display Settings nothing to offer above 60. */
+     * left Display Settings nothing to offer above 60.
+     * This 128-byte image is not the one macOS reads. publishDisplayContainer() in
+     * NativeLegacyDisplay.cpp publishes a 256-byte container EDID over this property, and the
+     * extension block it carries is where a 120 Hz timing can actually be described: DisplayID
+     * 2.0 Type VII stores the pixel clock as 24 bits of kHz, which holds the 955.71 MHz this
+     * mode needs at 120 Hz. That block is generated behind tb710fu-edid-120hz=1 and is off by
+     * default, so with the stock boot arguments this EDID and the one that reaches IODisplay
+     * both still report 48-60 Hz. See scratch/reports/display-refresh.md. */
     e[90] = 0x00; e[91] = 0x00; e[92] = 0x00; e[93] = 0xFD; e[94] = 0x00;
     e[95] = 48; e[96] = 60; e[97] = 30; e[98] = 90; e[99] = 48;
     e[100] = 0x00; e[101] = 0x0A;

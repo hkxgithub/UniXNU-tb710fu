@@ -61,15 +61,18 @@ def check_generated_display():
         '!directScanout && !native_legacy_prepare_scanout()',
         'if(directScanout) {',
         'if(!gpuWrote(request)) {transferred=true;return;}',
-        'if(!native_legacy_prepare_scanout()',
         'flip(planeIova,uint32_t(sourceStride))',
     )
     index = 0
     for marker in direct_order:
         position = transformed.find(marker, index)
         if position < 0:
-            raise SystemExit('direct scanout must check the fence before waiting on the boundary and flipping')
+            raise SystemExit('direct scanout must check the fence before flipping')
         index = position + len(marker)
+    direct_start = transformed.find('if(directScanout) {')
+    flip_pos = transformed.find('flip(planeIova,uint32_t(sourceStride))', direct_start)
+    if 'native_legacy_prepare_scanout()' in transformed[direct_start:flip_pos]:
+        raise SystemExit('direct scanout must not busy-spin in native_legacy_prepare_scanout before flip')
     return len(required) + 2
 
 
