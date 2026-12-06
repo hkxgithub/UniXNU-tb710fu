@@ -959,7 +959,7 @@ extern "C" bool native_legacy_prepare_scanout(void)
  * 20 ms window returned either two or three at 120 Hz, depending on the phase of the first read.
  * This path runs when publishing the mode and on a diagnostic request, so yield between reads.
  */
-extern "C" unsigned native_legacy_scanout_hz(void)
+static unsigned measureScanoutHz()
 {
     volatile uint32_t *ctl = scanoutCtl();
     if (!ctl) return 0;
@@ -1007,6 +1007,15 @@ extern "C" unsigned native_legacy_scanout_hz(void)
         previousFrame = frame;
         previousTime = now;
     }
+}
+
+static uint32_t gScanoutNominalHz;
+
+extern "C" unsigned native_legacy_scanout_hz(void)
+{
+    const unsigned hz = measureScanoutHz();
+    __atomic_store_n(&gScanoutNominalHz, hz == 60 || hz == 120 ? hz : 0u, __ATOMIC_RELAXED);
+    return hz;
 }
 
 /* The DSI hosts sit just above the MDP window, so they need their own mapping. Both hosts and the
@@ -1099,9 +1108,9 @@ void vblankIrq(void *)
     }
     gVblankForeign = 0;
     const uint64_t now = mach_absolute_time();
-    const uint64_t previous = gVblankLast;
+    const uint64_t previous = __atomic_load_n(&gVblankLast, __ATOMIC_RELAXED);
     if (previous) gVblankInterval = now - previous;
-    gVblankLast = now;
+    __atomic_store_n(&gVblankLast, now, __ATOMIC_RELAXED);
     gVblankCount = gVblankCount + 1u;
     regs[kVblankClear / 4u] = kVblankBit;
     __asm__ volatile("dsb sy" ::: "memory");
@@ -1116,6 +1125,7 @@ void vblankSetLocked(bool on)
     regs[kVblankClear / 4u] = kVblankBit;
     __asm__ volatile("dsb sy" ::: "memory");
     if (on) {
+        __atomic_store_n(&gVblankLast, 0ull, __ATOMIC_RELAXED);
         regs[kVblankEnable / 4u] = mask | kVblankBit;
         __asm__ volatile("dsb sy" ::: "memory");
     }
@@ -1175,15 +1185,16 @@ extern "C" bool native_legacy_vblank_active(void)
     return gVblankActive;
 }
 
-/* The panel's own vblank period, in nanoseconds, or 0 when the interrupt has not fired twice yet.
- * The tick prefers this over the boot argument because it is the rate the panel really runs at. */
-extern "C" uint64_t native_legacy_vblank_period_ns(void)
+/* The INTF measurement spans eight frames. A single late or missed interrupt
+ * changes the observed phase but must never change the advertised rate. */
+extern "C" unsigned native_legacy_vblank_hz(void)
 {
-    const uint64_t interval = gVblankInterval;
-    if (!interval) return 0;
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(interval, &ns);
-    return ns;
+    return __atomic_load_n(&gScanoutNominalHz, __ATOMIC_RELAXED);
+}
+
+extern "C" uint64_t native_legacy_vblank_edge(void)
+{
+    return __atomic_load_n(&gVblankLast, __ATOMIC_RELAXED);
 }
 
 extern "C" void native_legacy_report_vblank(void)
@@ -1201,7 +1212,7 @@ extern "C" void native_legacy_report_vblank(void)
 
 extern "C" void native_legacy_report_panel_timing(void)
 {
-    const unsigned measured = native_legacy_scanout_hz();
+    const unsigned measured = measureScanoutHz();
     /* The boot argument is what the driver *asked* for; measured_hz is what the panel does. */
     unsigned requested = 0;
     PE_parse_boot_argn("vsync", &requested, sizeof(requested));

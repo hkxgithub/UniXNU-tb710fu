@@ -308,7 +308,7 @@ def transform_display(source):
     if text.count(request_include) != 1:
         raise SystemExit('NativeLegacyDisplay.cpp request include changed')
     text = text.replace(request_include,
-                        request_include + '#include "GopDisplayLayout.h"\n', 1)
+                        request_include + '#include "GopDisplayLayout.h"\n#include "GopDisplayTiming.h"\n', 1)
     macro = 'OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)'
     if text.count(macro) != 1:
         raise SystemExit('NativeLegacyDisplay.cpp metaclass macro changed')
@@ -644,7 +644,8 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          'extern "C" unsigned native_legacy_scanout_hz(void);\n'
          'extern "C" bool native_legacy_vblank_start(void);\n'
          'extern "C" void native_legacy_vblank_stop(void);\n'
-         'extern "C" uint64_t native_legacy_vblank_period_ns(void);\n'
+         'extern "C" unsigned native_legacy_vblank_hz(void);\n'
+         'extern "C" uint64_t native_legacy_vblank_edge(void);\n'
          'extern "C" bool native_legacy_vblank_active(void);\n'),
         # The tick must run while the panel is raising vblanks, whether or not a client has
         # registered. The original platform subclass called the family's vsync sender directly from
@@ -684,36 +685,41 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vsyncTimer);\n'
          '        OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;\n'
          '    }\n'),
-        # The tick's cadence is the panel's, not the boot argument's, and the panel's is measured by
-        # the hardware vblank rather than assumed. vsync= only seeds the first interval, before the
-        # interrupt has fired twice; afterwards the measured period takes over. A panel that runs
-        # faster than the boot argument says therefore gets a tick at its real rate instead of the
-        # requested one, which is the whole point of subscribing to the interrupt.
-        ('        nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);\n'
-         '        vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);\n',
-         '        nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);\n'
+        # Retain the boot rate until the multi-frame INTF measurement is available.
+        ('    uint64_t vsyncInterval=0,vsyncNext=0;\n',
+         '    uint64_t vsyncInterval=0,vsyncNext=0,lastVsync=0;\n'),
+        ('        vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);\n',
          '        vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);\n'
-         '        // Subscribe to the DPU vblank. The GOP scanout has no interrupt of its own, so this\n'
-         '        // is the only source of the panel\'s real cadence; the timer above merely paces the\n'
-         '        // tick between two interrupts and falls back to vsync= if the interrupt never fires.\n'
-         '        native_legacy_vblank_start();\n'),
-        # Re-seed the interval from the hardware once it has measured two vblanks, so a panel running
-        # at a rate other than the boot argument still ticks at its own rate.
-        ('        const uint64_t now=mach_absolute_time();\n'
-         '        native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);\n',
-         '        const uint64_t now=mach_absolute_time();\n'
-         '        // Adopt the panel\'s measured period once the interrupt has seen two vblanks, so a\n'
-         '        // panel running at a rate other than vsync= still ticks at its own rate.\n'
-         '        {\n'
-         '            const uint64_t periodNs=native_legacy_vblank_period_ns();\n'
-         '            if(periodNs && periodNs<1000000000ull) {\n'
-         '                uint64_t period=0;nanoseconds_to_absolutetime(periodNs,&period);\n'
-         '                if(period && period!=vsyncInterval)vsyncInterval=period;\n'
-         '                const unsigned measured=(unsigned)(1000000000ull/periodNs);\n'
-         '                if(measured && measured<=240)vsyncHz=measured;\n'
-         '            }\n'
-         '        }\n'
-         '        native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);\n'),
+         '        lastVsync=0;native_legacy_vblank_start();\n'),
+        ("""        const uint64_t now=mach_absolute_time();
+        native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
+        native_legacy_vsync_observed(1,vsyncHz);
+        vsyncNext+=vsyncInterval;
+        if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}
+        vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
+""",
+         """        const unsigned measured=native_legacy_vblank_hz();
+        if(measured && measured!=vsyncHz) {
+            nanoseconds_to_absolutetime(1000000000ull/measured,&vsyncInterval);
+            vsyncHz=measured;
+        }
+        const uint64_t edge=live?native_legacy_vblank_edge():0;
+        const uint64_t now=mach_absolute_time(),continuous=mach_continuous_time();
+        if(now>=vsyncNext && now-vsyncNext>=vsyncInterval)native_legacy_vsync_observed(3,vsyncHz);
+        const uint64_t stamp=tb710fu_vsync_tick(now,edge,vsyncInterval,lastVsync,&vsyncNext);
+        vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
+        if(stamp) {
+            lastVsync=stamp;
+            native_legacy_vsync_notify(this,stamp,continuous-(now-stamp),vsyncInterval);
+            native_legacy_vsync_observed(1,vsyncHz);
+            // Retire an already latched flip on this work-loop pass. Do it
+            // after notifying: completion may start another swap synchronously.
+            if(latchRequest && latchTimer && mdp && tbDirectLatchReady()) {
+                latchTimer->cancelTimeout();
+                latchTick();
+            }
+        }
+"""),
         ('        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
          '        uint64_t allocation=native_legacy_surface_allocation(surface);\n',
          '        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
@@ -1060,6 +1066,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        mdp[kCtlFlush/4]=0x3;\n'
          '        __asm__ volatile("dsb sy" ::: "memory");\n'
          '    }\n',
+         '    bool tbDirectLatchReady() const {\n'
+         '        for(unsigned c=0;c<tbDirectCtlCount;++c)\n'
+         '            if(mdp[tbDirectCtlFlush[c]/4u]&tbDirectFlushMask)return false;\n'
+         '        return tbDirectCtlCount!=0;\n'
+         '    }\n'
          '    void flip(uint32_t iova,uint32_t stride) {\n'
          '        shownStride=stride;\n'
          '        for(unsigned i=0;i<tbDirectPipeCount;++i) {\n'
@@ -1072,7 +1083,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        __asm__ volatile("dsb sy" ::: "memory");\n'
          '    }\n'),
         ('        if((mdp[kCtlFlush/4]&0x3) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}\n',
-         '        if((mdp[tbDirectCtlFlush[0]/4u]&tbDirectFlushMask) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}\n'),
+         '        if(!tbDirectLatchReady() && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}\n'),
         ('        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;\n',
          '        tb710fu_gop_blank_now();\n'
          '        flip(tbDirectBootIova,tbDirectBootStride);directBoot=true;shownSlot=-1;\n'
@@ -1384,6 +1395,7 @@ def main():
         'archive': str(archive),
         'archive_sha256': digest,
         'layout_header_sha256': sha(device / 'package/GopDisplayLayout.h'),
+        'timing_header_sha256': sha(device / 'package/GopDisplayTiming.h'),
         'gop_revision': expected_gop,
         'fixture_sha256': report.get('fixture_sha256', sha(fixture_path)),
         'instance_size': report.get('instance_size', abi['instance_size']),

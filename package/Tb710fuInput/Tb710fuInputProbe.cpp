@@ -1107,12 +1107,6 @@ void touch_loop(void)
             IOSleep(100);
             continue;
         }
-        if (waitForLift) {
-            if (count == 0) waitForLift = false;
-            IOSleep(8);
-            continue;
-        }
-
         if (count > 0) {
             __atomic_add_fetch(&gTouchContacts, 1u, __ATOMIC_RELAXED);
             __atomic_store_n(&gTouchLastX, (uint32_t)rawPoints[0].x, __ATOMIC_RELAXED);
@@ -1134,8 +1128,11 @@ void touch_loop(void)
         }
         touch_submit(points, clampedCount);
 
-        /* Absolute mouse pointer for macOS desktop tap/click/drag. */
-        if (pointerId != 0u) {
+        /* Keep mouse button sequencing independent of native multitouch.
+         * Lifting one finger must not suppress the others or the final up. */
+        if (waitForLift) {
+            waitForLift = clampedCount != 0;
+        } else if (pointerId != 0u) {
             int slot = -1;
             for (i = 0; i < clampedCount; ++i) {
                 if (rawPoints[i].id == pointerId) {
@@ -1158,7 +1155,7 @@ void touch_loop(void)
                     pointer_submit(1, pointerX, pointerY);
                 }
             }
-        } else if (clampedCount > 0) {
+        } else if (clampedCount > 0 && gPointerDevice && gPointerVtableReady && gPointerReport) {
             const uint16_t px = (uint16_t)(((uint32_t)rawPoints[0].x * TB710FU_HID_POINTER_MAX) /
                                            TB710FU_HID_TOUCH_LOGICAL_X);
             const uint16_t py = (uint16_t)(((uint32_t)rawPoints[0].y * TB710FU_HID_POINTER_MAX) /

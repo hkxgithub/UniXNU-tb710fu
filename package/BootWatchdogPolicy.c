@@ -1063,6 +1063,12 @@ seed_preferred_order(proc_t p, user_addr_t scratch)
     printf("TB710FU boot-policy: preferred Wi-Fi network \"%s\" added to the airport order\n", ssid);
 }
 
+// LoginWindow only powers the controller. In the user's session give bluetoothd
+// time to restore its paired list, then page Classic keyboards and pointers.
+// A successful or already connected device is retired for this login so a
+// subsequent user disconnect is respected. Never initiate pairing from here.
+// Recheck isConnected after errors because a concurrent connection can
+// return Connection Exists instead of success.
 static const char bt_power_agent_plist[] =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -1072,8 +1078,31 @@ static const char bt_power_agent_plist[] =
     "<key>ProgramArguments</key><array>\n"
     "<string>/bin/sh</string><string>-c</string>\n"
     "<string>i=0; while [ ! -c /dev/cu.BLTH ] &amp;&amp; [ $i -lt 40 ]; do /bin/sleep 1; i=$((i+1)); done; "
-    "[ -c /dev/cu.BLTH ] &amp;&amp; /usr/bin/osascript -l JavaScript -e "
-    "'ObjC.import(\"IOBluetooth\"); ObjC.bindFunction(\"IOBluetoothPreferenceSetControllerPowerState\",[\"void\",[\"int\"]]); $.IOBluetoothPreferenceSetControllerPowerState(1);'</string>\n"
+    "[ -c /dev/cu.BLTH ] || exit 0\n"
+    "/usr/bin/osascript -l JavaScript -e "
+    "'ObjC.import(\"IOBluetooth\"); ObjC.bindFunction(\"IOBluetoothPreferenceSetControllerPowerState\",[\"void\",[\"int\"]]); $.IOBluetoothPreferenceSetControllerPowerState(1);'\n"
+    "[ \"$(/usr/bin/id -u)\" != 0 ] || exit 0\n"
+    "exec /usr/bin/osascript -l JavaScript -e '\n"
+    "ObjC.import(\"IOBluetooth\");\n"
+    "var done = Object.create(null), waits = [2, 5, 10], ready = false;\n"
+    "for (var pass = 0; pass &lt; waits.length; ++pass) {\n"
+    "  delay(waits[pass]);\n"
+    "  var host = $.IOBluetoothHostController.defaultController;\n"
+    "  if (!host || host.powerState !== 1) { if (ready) break; continue; }\n"
+    "  ready = true;\n"
+    "  var paired = $.IOBluetoothDevice.pairedDevices;\n"
+    "  if (!paired) continue;\n"
+    "  for (var i = 0; i &lt; paired.count; ++i) {\n"
+    "    var dev = paired.objectAtIndex(i), cod = dev.classOfDevice;\n"
+    "    if ((cod &amp; 0x1f00) !== 0x0500 || !(cod &amp; 0xc0)) continue;\n"
+    "    var addr = ObjC.unwrap(dev.addressString);\n"
+    "    if (!addr || done[addr] || !dev.isPaired) continue;\n"
+    "    if (host.powerState !== 1) break;\n"
+    "    if (dev.isConnected) { done[addr] = true; continue; }\n"
+    "    var rc = dev.openConnectionWithPageTimeoutAuthenticationRequired($(), 0x2000, true);\n"
+    "    if (rc === 0 || dev.isConnected) done[addr] = true;\n"
+    "  }\n"
+    "}'</string>\n"
     "</array>\n"
     "<key>RunAtLoad</key><true/>\n"
     "</dict></plist>\n";
@@ -1092,41 +1121,11 @@ install_bt_power_agent(proc_t p, user_addr_t scratch)
         struct mkdir_args md = { .path = scratch, .mode = 0755 };
         (void)mkdir(p, &md, &result);
     }
-    if (copyout(path, scratch, strlen(path) + 1) != 0) {
+    const size_t total = sizeof(bt_power_agent_plist) - 1;
+    if (boot_policy_write(p, scratch, path, bt_power_agent_plist, total) != 0) {
+        printf("TB710FU boot-policy: bt-power agent write failed\n");
         return;
     }
-    struct open_args op = {
-        .path = scratch,
-        .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
-        .mode = 0644,
-    };
-    int err = open(p, &op, &result);
-    if (err != 0 || result < 0) {
-        printf("TB710FU boot-policy: bt-power agent open failed (%d)\n", err);
-        return;
-    }
-    int fd = result;
-    size_t total = strlen(bt_power_agent_plist);
-    for (size_t sent = 0; sent < total;) {
-        size_t piece = total - sent < 0x1f0 ? total - sent : 0x1f0;
-        if (copyout(bt_power_agent_plist + sent, scratch + 0x200, piece) != 0) {
-            break;
-        }
-        struct write_args wr = { .fd = fd, .cbuf = scratch + 0x200, .nbyte = piece };
-        user_ssize_t written = 0;
-        if (write(p, &wr, &written) != 0 || written != (user_ssize_t)piece) {
-            break;
-        }
-        sent += piece;
-    }
-    struct fchown_args owner = { .fd = fd, .uid = 0, .gid = 0 };
-    (void)fchown(p, &owner, &result);
-    struct fchmod_args mode = { .fd = fd, .mode = 0644 };
-    (void)fchmod(p, &mode, &result);
-    struct fsync_args sync = { .fd = fd };
-    (void)fsync(p, &sync, &result);
-    struct close_args cl = { .fd = fd };
-    (void)sys_close(p, &cl, &result);
     printf("TB710FU boot-policy: installed bt-power LaunchAgent (%zu bytes)\n", total);
 }
 

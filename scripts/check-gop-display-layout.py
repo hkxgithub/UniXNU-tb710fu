@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host checks for plane-base bounds and generated scanout use."""
+"""Host checks for plane bounds, vblank timing and generated scanout use."""
 import importlib.util
 from pathlib import Path
 import shutil
@@ -26,6 +26,11 @@ def check_generated_display():
     transformed = load_generator().transform_display(UPSTREAM)
     required = (
         '#include "GopDisplayLayout.h"',
+        '#include "GopDisplayTiming.h"',
+        'tb710fu_vsync_tick(now,edge,vsyncInterval,lastVsync,&vsyncNext)',
+        'native_legacy_vsync_notify(this,stamp,continuous-(now-stamp),vsyncInterval)',
+        'if(latchRequest && latchTimer && mdp && tbDirectLatchReady())',
+        'if(mdp[tbDirectCtlFlush[c]/4u]&tbDirectFlushMask)return false;',
         'native_legacy_surface_base_offset(surface)',
         'sourceAddress+sourceOffset',
         'sourceBytes,sourceStride,width,height',
@@ -34,7 +39,7 @@ def check_generated_display():
     )
     missing = [marker for marker in required if marker not in transformed]
     if missing:
-        raise SystemExit('generated scanout omits plane-base handling: ' + ', '.join(missing))
+        raise SystemExit('generated scanout omits: ' + ', '.join(missing))
     ordered_hooks = (
         'const void *sourcePixels=(const void *)(sourceAddress+sourceOffset);',
         'flush_dcache64((addr64_t)sourcePixels,(unsigned)sourceBytes,false);',
