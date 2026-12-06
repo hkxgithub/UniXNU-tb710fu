@@ -93,3 +93,44 @@ unsigned tb710fu_backlight_fade_level(unsigned from, unsigned to,
     }
     return (unsigned)next;
 }
+
+unsigned tb710fu_backlight_level_for_percent(unsigned percent)
+{
+    if (percent < 1u) percent = 1u;
+    if (percent > 100u) percent = 100u;
+    return (percent * TB710FU_SY7758_MAX_LEVEL + 50u) / 100u;
+}
+
+unsigned tb710fu_backlight_percent_for_level(unsigned level)
+{
+    const unsigned percent = (tb710fu_backlight_clamp(level) * 100u +
+                              TB710FU_SY7758_MAX_LEVEL / 2u) / TB710FU_SY7758_MAX_LEVEL;
+    return percent > 0u ? percent : 1u;
+}
+
+enum tb710fu_backlight_pair_result tb710fu_backlight_apply_pair(
+    const struct tb710fu_backlight_pair_io *io, unsigned level)
+{
+    unsigned before[2];
+    for (unsigned i = 0; i < 2u; ++i) {
+        if (!io->read(io->context, i, &before[i]) || before[i] > TB710FU_SY7758_MAX_LEVEL)
+            return TB710FU_BACKLIGHT_FAILED;
+    }
+
+    for (unsigned i = 0; i < 2u; ++i) {
+        unsigned actual;
+        if (io->write(io->context, i, level) &&
+            io->read(io->context, i, &actual) && actual == level)
+            continue;
+
+        bool restored = true;
+        for (unsigned j = i + 1u; j > 0u; --j) {
+            const unsigned endpoint = j - 1u;
+            (void)io->write(io->context, endpoint, before[endpoint]);
+            if (!io->read(io->context, endpoint, &actual) || actual != before[endpoint])
+                restored = false;
+        }
+        return restored ? TB710FU_BACKLIGHT_FAILED : TB710FU_BACKLIGHT_ROLLBACK_FAILED;
+    }
+    return TB710FU_BACKLIGHT_APPLIED;
+}

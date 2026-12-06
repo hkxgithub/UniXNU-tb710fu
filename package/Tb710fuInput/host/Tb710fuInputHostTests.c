@@ -12,6 +12,7 @@
  * the page-select/write/read opcodes so the transport is exercised end to end.
  */
 
+#include "Tb710fuBacklightCore.h"
 #include "Tb710fuGeni.h"
 #include "Tb710fuHid.h"
 #include "Tb710fuInputConfig.h"
@@ -1132,10 +1133,78 @@ static void test_nvt_download(void)
     CHECK_EQ(info.pid, 0x5F91u);
 }
 
+struct backlight_model {
+    unsigned level[2];
+    unsigned writes;
+    bool fail_second_read;
+    bool fail_second_write;
+    bool mismatch_second_write;
+    bool fail_restore;
+};
+
+static bool backlight_read(void *ctx, unsigned endpoint, unsigned *level)
+{
+    struct backlight_model *model = ctx;
+    if (model->fail_second_read && endpoint == 1) return false;
+    *level = model->level[endpoint];
+    return true;
+}
+
+static bool backlight_write(void *ctx, unsigned endpoint, unsigned level)
+{
+    struct backlight_model *model = ctx;
+    ++model->writes;
+    if (model->fail_restore && endpoint == 0 && level == 1023u) return false;
+    if (endpoint == 1 && level == 2040u &&
+        (model->fail_second_write || model->mismatch_second_write)) {
+        model->level[1] = (model->level[1] & 0xf00u) | (level & 0xffu);
+        return !model->fail_second_write;
+    }
+    model->level[endpoint] = level;
+    return true;
+}
+
+static void test_backlight_panel(void)
+{
+    struct backlight_model model = {.level = {1023u, 1023u}};
+    const struct tb710fu_backlight_pair_io io = {&model, backlight_read, backlight_write};
+    CHECK_EQ(tb710fu_backlight_level_for_percent(1), 41u);
+    CHECK_EQ(tb710fu_backlight_level_for_percent(50), 2040u);
+    CHECK_EQ(tb710fu_backlight_level_for_percent(100), 4080u);
+    CHECK_EQ(tb710fu_backlight_percent_for_level(1023u), 25u);
+    for (unsigned percent = 1; percent <= 100; ++percent) {
+        CHECK_EQ(tb710fu_backlight_percent_for_level(tb710fu_backlight_level_for_percent(percent)),
+                 percent);
+    }
+
+    model.fail_second_read = true;
+    CHECK_EQ(tb710fu_backlight_apply_pair(&io, 2040u), TB710FU_BACKLIGHT_FAILED);
+    CHECK_EQ(model.writes, 0u);
+
+    model.fail_second_read = false;
+    model.fail_second_write = true;
+    CHECK_EQ(tb710fu_backlight_apply_pair(&io, 2040u), TB710FU_BACKLIGHT_FAILED);
+    CHECK_EQ(model.writes, 4u);
+    CHECK_EQ(model.level[0], 1023u);
+    CHECK_EQ(model.level[1], 1023u);
+
+    model.fail_second_write = false;
+    model.mismatch_second_write = true;
+    model.fail_restore = true;
+    CHECK_EQ(tb710fu_backlight_apply_pair(&io, 2040u), TB710FU_BACKLIGHT_ROLLBACK_FAILED);
+    CHECK_EQ(model.level[1], 1023u);
+
+    model.mismatch_second_write = false;
+    CHECK_EQ(tb710fu_backlight_apply_pair(&io, 2040u), TB710FU_BACKLIGHT_APPLIED);
+    CHECK_EQ(model.level[0], 2040u);
+    CHECK_EQ(model.level[1], 2040u);
+}
+
 /* =================================== main ================================== */
 
 int main(void)
 {
+    test_backlight_panel();
     test_geni();
     test_nvt();
     test_tracker();

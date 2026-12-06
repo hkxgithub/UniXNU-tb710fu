@@ -28,12 +28,36 @@ a map of the directory.
 - `Tb710fuKeys.{h,c}` — key sampling, two-sample debounce, HID bit mapping.
 - `Tb710fuInputHidSlots.h` — generated IOHIDDevice vtable table; regenerate with
   `scripts/build-tb710fu-input.py --emit-hid-slots`.
-- `Tb710fuInputProbe.cpp` — the only IOKit translation unit: windows, threads,
-  vtable adoption, HID creation.
+- `Tb710fuInputProbe.cpp` — windows, threads, vtable adoption and HID creation.
+- `Tb710fuBacklightPm.cpp` — dual SY7758 power and brightness control.
 - `Tb710fuInput.h` — `tb710fu_input_start()`, `tb710fu_input_stop()`,
   `tb710fu_input_firmware_check()`.
 - `host/Tb710fuInputHostTests.c` — the host test body, driven by
   `scripts/check-tb710fu-input-host.py`.
+
+## macOS brightness panel
+
+Build the AppKit panel on a Mac with the command-line developer tools from this
+branch. The matching TB710FU boot image needs the updated input archive, with
+both SY7758 controllers available in 12-bit mode.
+
+```sh
+sh scripts/build-tb710fu-brightness-panel.sh
+```
+
+Copy the resulting `TB710FU Brightness.app` from `build/tb710fu-brightness/` to
+the tablet and open it from the Mac desktop. The panel displays the configured
+brightness and applies the selected 1–100% when the slider is released.
+The kernel exposes `kern.tb710fu_brightness` with a console-user or root check for
+writes. Slider changes while the display sleeps become the level for the next
+wake. The panel uses the board interface directly. macOS System Settings and
+Control Center integration remain unverified.
+
+For a hardware smoke test, move the slider to 25%, 50%, and 100%. The two SY7758
+levels reported by the CDC `bl` command should agree and the panel should visibly dim
+or brighten at each step. Then set 25%, wait for display sleep, and verify both
+controllers return to the 25% level on wake. A host check covers conversion and
+both readback/rollback failure paths through the same C code used by the kernel.
 
 ## Rules that are easy to break
 
