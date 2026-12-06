@@ -736,12 +736,12 @@ extern "C" void native_legacy_blank_power(bool off)
         unsigned mode = 1;
         PE_parse_boot_argn("tb710fu-backlight", &mode, sizeof(mode));
         gBlankPowerMode = (int)mode;
-        if (gBlankPowerMode >= 2 && !gBlankBacklightCall) {
+        if (gBlankPowerMode >= 1 && !gBlankBacklightCall) {
             gBlankBacklightCall = thread_call_allocate_with_options(
                 applyBlankBacklight, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
         }
     }
-    if (gBlankPowerMode < 2 || !gBlankBacklightCall) return;
+    if (gBlankPowerMode < 1 || !gBlankBacklightCall) return;
     if (off) {
         if (tb710fu_backlight_is_off()) return;
         __atomic_store_n(&gBlankDesired, 0, __ATOMIC_RELEASE);
