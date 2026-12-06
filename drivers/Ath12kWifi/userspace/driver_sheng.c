@@ -509,7 +509,12 @@ static void *sheng_init(void *context, const char *ifname)
   driver->capability.max_scan_ssids = sheng_value(&reply, NW_CONTROL_ATTR_MAX_SCAN_SSIDS, 1);
   if (driver->capability.max_scan_ssids < 1 || driver->capability.max_scan_ssids > WPAS_MAX_SCAN_SSIDS) goto fail;
   if (eloop_register_read_sock(nw_control_client_fd(driver->client), sheng_read, driver, NULL)) goto fail;
-  driver->initial_autoselect = sheng_value(&reply, NW_CONTROL_ATTR_OPERSTATE, 0) == 1;
+  {
+    u32 operstate = sheng_value(&reply, NW_CONTROL_ATTR_OPERSTATE, 0);
+    driver->initial_autoselect = operstate == 1;
+    wpa_printf(MSG_WARNING, "sheng-wifi: init operstate=%u initial_autoselect=%d",
+               operstate, driver->initial_autoselect);
+  }
   if (driver->initial_autoselect) sheng_schedule(driver);
   return driver;
 fail:

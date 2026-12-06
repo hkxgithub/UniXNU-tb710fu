@@ -181,18 +181,27 @@ static int store_preferred_ssid(char *out, size_t size)
  * "AirPort" and whose account is the SSID.  Reading it here means the driver
  * holds the credential only long enough to hand it to the supplicant, exactly
  * as a Settings-initiated join does. */
-static int store_passphrase(const char *ssid, char *out, size_t size)
+static int store_passphrase(const char *ssid, char *out, size_t size, int *status_out)
 {
   struct store s;
   int result = -1;
+  if (status_out) *status_out = -1;
   if (store_open(&s)) return -1;
-  if (s.security) {
+  if (!s.security) {
+    if (status_out) *status_out = -2;
+    store_close(&s);
+    return -1;
+  }
+  {
     void *(*dictionary_create)(const void *, long, const void *, const void *) = NULL;
     void (*dictionary_set)(void *, const void *, const void *) = NULL;
+    const void *key_callbacks = dlsym(s.core, "kCFTypeDictionaryKeyCallBacks");
+    const void *value_callbacks = dlsym(s.core, "kCFTypeDictionaryValueCallBacks");
     if (!sym_function(s.core, "CFDictionaryCreateMutable", &dictionary_create,
                       sizeof(dictionary_create)) &&
-        !sym_function(s.core, "CFDictionarySetValue", &dictionary_set, sizeof(dictionary_set))) {
-      void *dict = dictionary_create(NULL, 0, NULL, NULL);
+        !sym_function(s.core, "CFDictionarySetValue", &dictionary_set, sizeof(dictionary_set)) &&
+        key_callbacks && value_callbacks) {
+      void *dict = dictionary_create(NULL, 0, key_callbacks, value_callbacks);
       void *service = cf_string(&s, "AirPort");
       void *account = cf_string(&s, ssid);
       if (dict && service && account) {
@@ -203,7 +212,9 @@ static int store_passphrase(const char *ssid, char *out, size_t size)
         dictionary_set(dict, s.ksec_match_limit, s.ksec_match_limit_one);
         {
           const void *secret = NULL;
-          if (!s.item_copy_matching(dict, &secret) && secret) {
+          int sec_status = s.item_copy_matching(dict, &secret);
+          if (status_out) *status_out = sec_status;
+          if (!sec_status && secret) {
             long length = s.data_get_length(secret);
             const void *bytes = s.data_get_bytes(secret);
             if (bytes && length > 0 && (size_t)length < size) {
@@ -214,10 +225,14 @@ static int store_passphrase(const char *ssid, char *out, size_t size)
             s.release(secret);
           }
         }
+      } else if (status_out) {
+        *status_out = -4;
       }
       if (service) s.release(service);
       if (account) s.release(account);
       if (dict) s.release(dict);
+    } else if (status_out) {
+      *status_out = -3;
     }
   }
   store_close(&s);
@@ -341,35 +356,57 @@ int nw_supplicant_autoselect(void *context)
   struct wpa_supplicant *supplicant = context;
   char ssid[STORE_SSID_MAX], passphrase[STORE_PASSPHRASE_MAX];
   const char *text;
-  size_t ssid_length, passphrase_length = 0;
-  int result;
+  size_t ssid_length = 0, passphrase_length = 0;
+  int pref_rc = 0, sec_status = 0, result = -1;
   if (!supplicant || !supplicant->conf) return -1;
   /* Only the idle boot state qualifies.  A live or in-progress connection is
    * never touched. */
-  if (supplicant->wpa_state != WPA_INACTIVE && supplicant->wpa_state != WPA_DISCONNECTED)
+  if (supplicant->wpa_state != WPA_INACTIVE && supplicant->wpa_state != WPA_DISCONNECTED) {
+    wpa_printf(MSG_WARNING, "sheng-wifi: autoselect skip state=%d", supplicant->wpa_state);
     return 0;
-  if (has_enabled_network(supplicant)) return 0;
+  }
+  if (has_enabled_network(supplicant)) {
+    wpa_printf(MSG_WARNING, "sheng-wifi: autoselect skip enabled=1 state=%d", supplicant->wpa_state);
+    return 0;
+  }
   if (nw_supplicant_preferred_ssid) {
     text = nw_supplicant_preferred_ssid();
-    if (!text || os_strlcpy(ssid, text, sizeof(ssid)) >= sizeof(ssid)) return -1;
+    if (!text || os_strlcpy(ssid, text, sizeof(ssid)) >= sizeof(ssid)) {
+      pref_rc = -1;
+      wpa_printf(MSG_WARNING, "sheng-wifi: autoselect pref=%d", pref_rc);
+      return -1;
+    }
   } else if (store_preferred_ssid(ssid, sizeof(ssid))) {
-    wpa_printf(MSG_DEBUG, "autoselect: no system preferred network");
+    pref_rc = -1;
+    wpa_printf(MSG_WARNING, "sheng-wifi: autoselect pref=%d", pref_rc);
     return -1;
   }
   ssid_length = os_strlen(ssid);
-  if (!ssid_length || ssid_length > 32) return -1;
+  if (!ssid_length || ssid_length > 32) {
+    wpa_printf(MSG_WARNING, "sheng-wifi: autoselect invalid ssid_len=%zu", ssid_length);
+    return -1;
+  }
   if (nw_supplicant_passphrase_source) {
     text = nw_supplicant_passphrase_source(ssid);
     if (text && os_strlcpy(passphrase, text, sizeof(passphrase)) < sizeof(passphrase))
       passphrase_length = os_strlen(passphrase);
-  } else if (!store_passphrase(ssid, passphrase, sizeof(passphrase))) {
+  } else if (!store_passphrase(ssid, passphrase, sizeof(passphrase), &sec_status)) {
     passphrase_length = os_strlen(passphrase);
   }
   if (passphrase_length && passphrase_length < 8) passphrase_length = 0;
-  wpa_printf(MSG_INFO, "autoselect: selecting \"%s\" from the system preferred order (%s)",
-             ssid, passphrase_length ? "keychain passphrase" : "open or unavailable key");
+  /* Only errSecItemNotFound (-25300) can indicate an open network; other
+   * keychain failures must not install a bogus open profile. */
+  if (!passphrase_length && !nw_supplicant_passphrase_source && sec_status != -25300) {
+    wpa_printf(MSG_WARNING, "sheng-wifi: autoselect state=%d pref=%d ssid_len=%zu sec=%d pass_len=0 skip=1",
+               supplicant->wpa_state, pref_rc, ssid_length, sec_status);
+    forced_memzero(passphrase, sizeof(passphrase));
+    forced_memzero(ssid, sizeof(ssid));
+    return -1;
+  }
   result = install_profile(supplicant, (const u8 *)ssid, ssid_length, NULL,
                            passphrase_length ? passphrase : NULL, passphrase_length);
+  wpa_printf(MSG_WARNING, "sheng-wifi: autoselect state=%d pref=%d ssid_len=%zu sec=%d pass_len=%zu install=%d",
+             supplicant->wpa_state, pref_rc, ssid_length, sec_status, passphrase_length, result);
   forced_memzero(passphrase, sizeof(passphrase));
   forced_memzero(ssid, sizeof(ssid));
   return result;
@@ -397,6 +434,8 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
   case NW_CONTROL_POWER_REQUEST: {
     uint32_t state;
     if (nw_control_get_u32(event, NW_CONTROL_ATTR_OPERSTATE, &state)) break;
+    wpa_printf(MSG_WARNING, "sheng-wifi: power=%u state=%d has_ssid=%d",
+               state, supplicant->wpa_state, supplicant->current_ssid != NULL);
     if (!state) {
       /* Off really means off: drop the association and stop the SME. */
       result = fixed_command(supplicant, "DISCONNECT");
