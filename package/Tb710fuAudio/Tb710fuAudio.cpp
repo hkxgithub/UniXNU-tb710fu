@@ -103,7 +103,11 @@ int Tb710fuAudioGeniChannel::finishTransfer()
     // ~2 ms at 10 us per poll; the engine's own cancel/abort sequence is what ends a stuck command.
     for (uint32_t waited = 0; waited < kI2cTimeoutUs / 10; ++waited) {
         const int status = tb710fu_geni_poll(&geni);
-        if (status == Tb710fuGeniDone) { ok++; return 0; }
+        if (status == Tb710fuGeniDone) {
+            ok++;
+            native_tb710fu_audio_stats[11] = (int32_t)ok;
+            return 0;
+        }
         if (status == Tb710fuGeniFailed) {
             fail++;
             native_tb710fu_audio_stats[12] = (int32_t)fail;

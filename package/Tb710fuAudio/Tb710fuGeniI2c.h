@@ -70,7 +70,9 @@ extern "C" {
 #define TB710FU_GENI_M_CMD_FAILURE (1u << 3)
 #define TB710FU_GENI_M_CMD_CANCEL (1u << 4)
 #define TB710FU_GENI_M_CMD_ABORT (1u << 5)
-#define TB710FU_GENI_M_GP_IRQ (0x3fu << 9)    /* I2C: NACK, bus error, arbitration lost */
+/* Linux i2c-qcom-geni.c: only GP_IRQ_1 (NACK), GP_IRQ_3 (BUS_PROTO), and GP_IRQ_4 (ARB_LOST)
+ * are I2C errors; GP_IRQ_0/2/5 are normal completion/status bits on SM8650 i2c_master_hub. */
+#define TB710FU_GENI_M_GP_IRQ ((1u << 10) | (1u << 12) | (1u << 13))
 #define TB710FU_GENI_M_RX_WATERMARK (1u << 26)
 #define TB710FU_GENI_M_RX_LAST (1u << 27)
 #define TB710FU_GENI_M_TX_WATERMARK (1u << 30)
