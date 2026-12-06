@@ -1,9 +1,9 @@
 # TB710FU Iris video decoding
 
 The firmware staging step is host-verified. The TB710FU boot path also
-checks the optional addon's MDT layout before releasing the addon. Iris
-power and reset, SMMU setup, HFI sessions and VideoToolbox delivery are
-still open on this board.
+checks the optional addon's MDT layout before releasing the addon. An
+opt-in boot path can request Iris regulator votes. VideoCC clocks and
+reset, SMMU setup, HFI sessions and VideoToolbox delivery are still open.
 
 ## Hardware and source pins
 
@@ -27,11 +27,19 @@ and VideoToolbox hardware decoding remain unverified in that record.
 The OnePlus and Lenovo firmware files share a name, size and ELF layout
 but have different SHA-256 hashes. TB710FU uses the Lenovo-signed member.
 
-The next native stages are to port Caihong's VPU 3.3 clock sequence and
-bring up the TB710FU's two nonsecure SMMU streams. The existing GPU, audio
-and CPU code already use the same RPMh controller. VPU clock votes need
-serialized TCS ownership before enabling the decoder. Open the
-VideoToolbox transport only after the firmware acknowledges HFI init.
+The three active RPMh TCS slots are already in use. CPU DDR, USB, Wi-Fi,
+Bluetooth and Iris now serialize transactions on slot 2. The documented
+MXC/MMCX rail vote uses the lowest Iris OPP's LOW_SVS_D1 corner. Iris
+checks the DONE interrupt and both command responses, then restores the
+affected IRQ bit and wait mask.
+
+For the rail test, use an experimental boot image with the Iris addon and
+`vpu=1`, keeping the final boot argument payload within the board limit.
+`TB710FU Iris: rail bring-up result=0` indicates a completed rail vote.
+The test holds its two RPMh votes for the boot. The default boot profile
+leaves this path disabled. After rail verification, the next stages are
+Caihong's VPU 3.3 clock sequence and TB710FU's two nonsecure SMMU streams.
+Open the VideoToolbox transport after the firmware acknowledges HFI init.
 
 ## Packaging and verification
 

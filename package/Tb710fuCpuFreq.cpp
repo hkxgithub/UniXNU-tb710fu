@@ -31,6 +31,9 @@ extern bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 extern uint64_t tb710fu_touch_last_mach(void);
 }
 
+extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void);
+extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t, uint32_t, uint32_t);
+
 namespace {
 constexpr unsigned kDomains = 4;
 constexpr unsigned kCpus = 6;
@@ -290,22 +293,30 @@ bool initCpuDdrVoter() {
 
 bool sendCpuDdrVote(unsigned level) {
     if (!gDdr.ready || !gDdr.rscVa || !gDdr.count || level >= kDdrLevels) return false;
+    IOLock *lock = tb710fu_rpmh_tcs2_lock();
+    if (!lock) { ++gDdr.votesFail; return false; }
+    IOLockLock(lock);
+
     const QcomRscLayout layout = qcom_rsc_layout(rd32(gDdr.rscVa, 0u));
     const uint32_t bit = 1u << kOwnedTcs;
     const uint32_t own = kRscTcs + kOwnedTcs * layout.tcs_stride;
-
-    const uint32_t irqEn = rd32(gDdr.rscVa, kRscTcs);
-    if (irqEn == UINT32_MAX || (rd32(gDdr.rscVa, kRscTcs + layout.irq_status) & bit) ||
+    QcomRpmhWrite ops[32];
+    unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, gDdr.addrs, gDdr.words[level], gDdr.count, ops, 32u);
+    const uint32_t waitMask = rd32(gDdr.rscVa, own + layout.wait_for_cmpl);
+    if (!n || waitMask == UINT32_MAX || (rd32(gDdr.rscVa, kRscTcs + layout.irq_status) & bit) ||
         rd32(gDdr.rscVa, own + layout.status) != 1u) {
         ++gDdr.votesFail;
+        IOLockUnlock(lock);
         return false;
     }
 
-    QcomRpmhWrite ops[32];
-    unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, gDdr.addrs, gDdr.words[level], gDdr.count, ops, 32u);
-    if (!n) { ++gDdr.votesFail; return false; }
-
-    wr32(gDdr.rscVa, kRscTcs, irqEn | bit);
+    const uintptr_t irqReg = gDdr.rscVa + kRscTcs;
+    const uint32_t irqEn = tb710fu_rpmh_irq_update(irqReg, bit, bit);
+    if (irqEn == UINT32_MAX) {
+        ++gDdr.votesFail;
+        IOLockUnlock(lock);
+        return false;
+    }
     for (unsigned i = 0; i < n; ++i) wr32(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
     bool done = false;
     for (unsigned i = 0; i < 3000u; ++i) {
@@ -319,8 +330,9 @@ bool sendCpuDdrVote(unsigned level) {
     wr32(gDdr.rscVa, own + layout.control, 1u << 16);
     n = qcom_rpmh_finish(&layout, kOwnedTcs, ops, 32u);
     for (unsigned i = 0; i < n; ++i) wr32(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
-    wr32(gDdr.rscVa, own + layout.wait_for_cmpl, 0u);
-    wr32(gDdr.rscVa, kRscTcs, (rd32(gDdr.rscVa, kRscTcs) & ~bit) | (irqEn & bit));
+    wr32(gDdr.rscVa, own + layout.wait_for_cmpl, waitMask);
+    (void)tb710fu_rpmh_irq_update(irqReg, bit, irqEn);
+    IOLockUnlock(lock);
 
     if (done) {
         gDdr.curLevel = level;

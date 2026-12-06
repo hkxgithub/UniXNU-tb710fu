@@ -48,6 +48,7 @@ int tb710fu_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void tb710fu_fw_close(void *handle);
 }
 
+extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t, uint32_t, uint32_t) __attribute__((weak_import));
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 // [0] stage (see Stage; negative: the step that failed), [1] last error, [2] IPCC interrupts, [3] the DSP's slave-kernel bits (-1 no
 // item), [4] items (bit 0 SMP2P in 443, 1 out 429, 2 GLINK 478, 3 479, 4 480, 8 our partition, 9 global partition), [5] QMP state | AOSS
@@ -246,9 +247,16 @@ int gTcs = -1;
 // 0 to 2 (tcs-config lists the active type first); a request whose done interrupt is not seen still counts (bit 15 of [15]).
 int vote(uint32_t lcx, uint32_t lmx) {
     if (gTcs < 0) {
+        constexpr uint32_t bit = 1u << 1;
+        if (tb710fu_rpmh_irq_update) {
+            if (tb710fu_rpmh_irq_update(reinterpret_cast<uintptr_t>(gRsc.va) + kRscTcs,
+                                       bit, bit) == UINT32_MAX)
+                return -EIO;
+        } else {
+            wr(gRsc, kRscTcs, rd(gRsc, kRscTcs) | bit);
+        }
         gTcs = 1;
-        gRscIrqBits = 1u << gTcs;
-        wr(gRsc, kRscTcs + 0, rd(gRsc, kRscTcs + 0) | gRscIrqBits);  // IRQ_ENABLE for our TCS
+        gRscIrqBits = bit;
     }
     const uint32_t addresses[2] = {gLcx.address, gLmx.address}, values[2] = {lcx, lmx};
     QcomRpmhWrite writes[16];

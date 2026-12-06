@@ -133,6 +133,9 @@ vm_offset_t tb710fu_cdc_smmu_va(void)
 }
 static unsigned gAttempted;
 static unsigned gSleepChannel;
+/* Standalone CDC builds can run without Macos27Services. */
+extern IOLock *tb710fu_rpmh_tcs2_lock(void) __attribute__((weak_import));
+extern uint32_t tb710fu_rpmh_irq_update(uintptr_t, uint32_t, uint32_t) __attribute__((weak_import));
 static IOLock *gCdcTcsLock;
 static char gRxLine[192];
 static char gRxArg[160];
@@ -250,17 +253,17 @@ static int cdc_rpmh_issue(struct tb710fu_cdc_xnu *x,
     return 1;
 }
 
-static int cdc_tcs_lock(void)
+static IOLock *cdc_tcs_lock(void)
 {
-    if (!gCdcTcsLock) gCdcTcsLock = IOLockAlloc();
-    if (!gCdcTcsLock) return 0;
-    IOLockLock(gCdcTcsLock);
-    return 1;
-}
-
-static void cdc_tcs_unlock(void)
-{
-    if (gCdcTcsLock) IOLockUnlock(gCdcTcsLock);
+    IOLock *lock;
+    if (tb710fu_rpmh_tcs2_lock) {
+        lock = tb710fu_rpmh_tcs2_lock();
+    } else {
+        if (!gCdcTcsLock) gCdcTcsLock = IOLockAlloc();
+        lock = gCdcTcsLock;
+    }
+    if (lock) IOLockLock(lock);
+    return lock;
 }
 
 static uint64_t cdc_bcm_div(uint64_t numerator, uint64_t denominator)
@@ -354,17 +357,17 @@ static int cdc_power_rails(struct tb710fu_cdc_xnu *x)
     const struct tb710fu_cdc_rsc_layout layout =
         tb710fu_cdc_rsc_layout(cdc_read(x->rsc, 0));
     int ok = layout.tcs_stride != 0;
-    int tcs_locked = 0;
-    if (ok) {
-        tcs_locked = cdc_tcs_lock();
-        if (!tcs_locked) ok = 0;
-    }
+    IOLock *tcs_lock = ok ? cdc_tcs_lock() : NULL;
+    if (!tcs_lock) ok = 0;
     if (ok) {
         // TCS 2 is shared with the board's other RPMh clients. The active
         // completion IRQ must be enabled before the first request.
         cdc_step("rpmh-irq", "rpmh-irq");
         const unsigned irq_offset = 0xd00u + layout.irq_enable;
-        cdc_write(x->rsc, irq_offset, cdc_read(x->rsc, irq_offset) | (1u << 2));
+        if (tb710fu_rpmh_irq_update)
+            ok = tb710fu_rpmh_irq_update(x->rsc + irq_offset, 1u << 2, 1u << 2) != UINT32_MAX;
+        else
+            cdc_write(x->rsc, irq_offset, cdc_read(x->rsc, irq_offset) | (1u << 2));
     }
 
     for (unsigned i = 0; i < TB710FU_CDC_PHY_RAIL_COUNT && ok; ++i) {
@@ -411,7 +414,7 @@ static int cdc_power_rails(struct tb710fu_cdc_xnu *x)
                             4u, 4u, 1, 4u)) ok = 0;
     if (ok && !cdc_bcm_vote(x, &layout, db, "MC0", 240000u, 700000u,
                             4u, 4u, 0, 8u)) ok = 0;
-    if (tcs_locked) cdc_tcs_unlock();
+    if (tcs_lock) IOLockUnlock(tcs_lock);
     IOFreeData(db, TB710FU_USB_CMD_DB_BYTES);
     if (!ok) {
         cdc_refuse("rpmh-vote");
