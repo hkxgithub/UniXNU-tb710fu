@@ -620,6 +620,8 @@ bool stageFirmware()
         for (unsigned i = 0; i < 6; ++i) addrLe[i] = addrBe[5u - i];
         const uint32_t tlvLen = (uint32_t)nvm[1] | ((uint32_t)nvm[2] << 8) | ((uint32_t)nvm[3] << 16);
         const uint32_t end = (4u + tlvLen <= nvmSize) ? (4u + tlvLen) : nvmSize;
+        unsigned allowDeepSleep = 0;
+        PE_parse_boot_argn("tb710fu-bt-sleep", &allowDeepSleep, sizeof(allowDeepSleep));
         uint32_t off = 4u;
         while (off + 12u <= end) {
             const uint16_t tid = (uint16_t)nvm[off] | ((uint16_t)nvm[off + 1u] << 8);
@@ -629,7 +631,12 @@ bool stageFirmware()
                 memcpy(nvm + off + 12u, addrLe, 6u);
                 btprintf("nvm tag2 bdaddr patched %02x:%02x:%02x:%02x:%02x:%02x\n",
                          addrBe[0], addrBe[1], addrBe[2], addrBe[3], addrBe[4], addrBe[5]);
-                break;
+            } else if (!allowDeepSleep && tid == TB_BT_QCA_TAG_HCI && tlen >= 1u) {
+                nvm[off + 12u] = (uint8_t)(nvm[off + 12u] & ~0x80u);
+                btprintf("nvm tag17 ibs disabled (tb710fu-bt-sleep=0)\n");
+            } else if (!allowDeepSleep && tid == TB_BT_QCA_TAG_DEEP_SLEEP && tlen >= 1u) {
+                nvm[off + 12u] = (uint8_t)(nvm[off + 12u] & ~0x01u);
+                btprintf("nvm tag27 deep-sleep disabled (tb710fu-bt-sleep=0)\n");
             }
             off += 12u + tlen;
         }
@@ -1308,7 +1315,7 @@ void btWorker(void *, wait_result_t)
                         if (Tb710fuBtVscShim::isConnectionCommand(op))
                             btprintf("hci connect opcode=0x%04x uart_result=%d\n", op, wrc);
                     }
-                    if (txLogCount < 16u) {
+                    if (txLogCount < 48u) {
                         ++txLogCount;
                         const uint16_t op = gVscShim.txHave >= 3 ? (uint16_t)(gVscShim.txBuf[1] | ((uint16_t)gVscShim.txBuf[2] << 8)) : 0u;
                         btprintf("h4 tx #%u type=0x%02x op=0x%04x len=%u wrc=%d\n",

@@ -1641,14 +1641,28 @@ done:
 // ---- GPU IRQ & hang restart callbacks ----
 void gpuInterruptHandler(void *cookie)
 {
-    uint32_t st = 0;
-    if (cpRead32(cookie, TB_CP_RBBM_INT_0_STATUS, &st) || st == UINT32_MAX) {
+    static uint32_t sForeignIrq = 0;
+    uint32_t raw = 0;
+    if (cpRead32(cookie, TB_CP_RBBM_INT_0_STATUS, &raw) || raw == UINT32_MAX) {
         (void)armcpu_spi_mask(kGpuIrqSpi, true);
         return;
     }
-    st &= TB_CP_A750_GPU_IRQ_MASK;
-    if (!st) return;
     const auto &io = *static_cast<const ShengGmuIo *>(cookie);
+    const uint32_t st = raw & TB_CP_A750_GPU_IRQ_MASK;
+    if (!st) {
+        if (raw) {
+            (void)cpWrite32(cookie, TB_CP_RBBM_INT_CLEAR_CMD, raw);
+            (void)io.barrier(io.cookie);
+        }
+        if (++sForeignIrq == 1u || sForeignIrq == 64u) {
+            printf("TB710FU A750: unexpected GPU IRQ #%u raw=%08x\n", sForeignIrq, raw);
+        }
+        if (sForeignIrq >= 64u) {
+            (void)armcpu_spi_mask(kGpuIrqSpi, true);
+        }
+        return;
+    }
+    sForeignIrq = 0;
     if (cpWrite32(cookie, TB_CP_RBBM_INT_CLEAR_CMD, st) || io.barrier(io.cookie)) {
         (void)armcpu_spi_mask(kGpuIrqSpi, true);
         return;
