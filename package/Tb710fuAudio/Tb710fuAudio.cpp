@@ -111,6 +111,23 @@ int Tb710fuAudioGeniChannel::finishTransfer()
         if (status == Tb710fuGeniFailed) {
             fail++;
             native_tb710fu_audio_stats[12] = (int32_t)fail;
+            if (fail <= 6u) {
+                printf("TB710FU audio: i2c fail #%u addr=0x%02x err=%u irq=0x%08x geni_st=0x%08x\n",
+                       fail, geni.address, geni.error, geni.error_status, readRegister(this, 0x40u));
+            }
+            /* Linux i2c-qcom-geni.c: on NACK/bus error the GENI SE may keep M_GENI_CMD_ACTIVE
+             * (0x40 bit 0) set until M_CMD_CANCEL/ABORT completes. Drain it so the next transfer
+             * does not hit M_CMD_OVERRUN. */
+            if (readRegister(this, 0x40u) & 1u) {
+                writeRegister(this, TB710FU_GENI_TX_WATERMARK, 0u);
+                writeRegister(this, TB710FU_GENI_M_CMD_CTRL, TB710FU_GENI_CMD_CTRL_CANCEL);
+                for (uint32_t c = 0; c < 100u && (readRegister(this, 0x40u) & 1u); ++c) IODelay(20);
+                if (readRegister(this, 0x40u) & 1u) {
+                    writeRegister(this, TB710FU_GENI_M_CMD_CTRL, TB710FU_GENI_CMD_CTRL_ABORT);
+                    for (uint32_t c = 0; c < 100u && (readRegister(this, 0x40u) & 1u); ++c) IODelay(20);
+                }
+            }
+            writeRegister(this, TB710FU_GENI_M_IRQ_CLEAR, 0xffffffffu);
             return -1;
         }
         IODelay(10);
