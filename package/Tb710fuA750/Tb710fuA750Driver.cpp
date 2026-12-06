@@ -1759,8 +1759,9 @@ void dcvsWorker(void *, wait_result_t)
     __atomic_store_n(&gDcvsState, 3u, __ATOMIC_RELAXED);
     __atomic_store_n(&gDcvsPeakMHz, kTbGpuMHz[level], __ATOMIC_RELAXED);
 
+    uint64_t idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
     for (;;) {
-        IOSleep(stockDvfs == 1u ? 16 : 32);
+        IOSleep(static_cast<uint32_t>(idleSleepMs));
         uint32_t ticks = 0;
         if (!hfiHealthy() || hfiCoreRead32(kBusyLo, ticks)) break;
         const uint64_t now = mach_absolute_time();
@@ -1798,9 +1799,12 @@ void dcvsWorker(void *, wait_result_t)
 
         /* Proportional DCVS scaling across the 12 OPP levels (231..903 MHz):
          * avoid slamming to 903 MHz on light desktop/UI activity (>=3% busy) while
-         * still ramping smoothly for window drags (366-578 MHz) and heavy 3D (903 MHz). */
+         * still ramping smoothly for window drags (422-578 MHz) and heavy 3D (903 MHz). */
         const bool extended = (stockDvfs == 1u && ceiling == kTop);
-        const unsigned uiFloor = (extended && ok && fenceAgeNs <= 200000000ull) ? 3u : 1u;
+        const unsigned uiFloor = (extended && ok && fenceAgeNs <= 200000000ull) ? 4u : 1u;
+        idleSleepMs = (level == 1u && !cooling && pct < 3u && fenceAgeNs >= 500000000ull)
+                          ? 100u
+                          : ((stockDvfs == 1u) ? 16u : 32u);
         unsigned target = level;
         if (cooling) {
             target = 1u;

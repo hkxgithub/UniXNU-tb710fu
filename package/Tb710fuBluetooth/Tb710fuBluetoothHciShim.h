@@ -142,11 +142,36 @@ struct Tb710fuBtVscShim {
                 printf("TB710FU BT shim: 0x0c1a Write_Scan_Enable=0x%02x (#%u)\n",
                        params[0], scanEnableLogs);
             }
+        } else if (opcode == 0x0c01u && plen == 8u) {
+            printf("TB710FU BT shim: 0x0c01 Set_Event_Mask=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                   params[7], params[6], params[5], params[4], params[3], params[2], params[1], params[0]);
+        } else if (opcode == 0x0c05u && plen >= 1u) {
+            printf("TB710FU BT shim: 0x0c05 Set_Event_Filter plen=%u type=0x%02x cond=0x%02x\n",
+                   plen, params[0], plen >= 2u ? params[1] : 0u);
+        } else if (opcode == 0x0c18u && plen == 2u) {
+            const uint16_t to = uint16_t(params[0]) | (uint16_t(params[1]) << 8);
+            printf("TB710FU BT shim: 0x0c18 Write_Page_Timeout=0x%04x\n", to);
         } else if (opcode == 0x0c1cu && plen == 4u) {
-            const uint16_t interval = uint16_t(params[0]) | (uint16_t(params[1]) << 8);
-            const uint16_t window = uint16_t(params[2]) | (uint16_t(params[3]) << 8);
-            printf("TB710FU BT shim: 0x0c1c Write_Page_Scan_Activity interval=0x%04x window=0x%04x\n",
-                   interval, window);
+            const uint16_t origInt = uint16_t(params[0]) | (uint16_t(params[1]) << 8);
+            const uint16_t origWin = uint16_t(params[2]) | (uint16_t(params[3]) << 8);
+            /* macOS bluetoothd sets low-duty 0x0800/0x0012 (0.88%) and relies on Apple Broadcom
+             * VSCs for fast Classic HID reconnect. On WCN7850 those VSCs are intercepted while LE
+             * scan competes on 2.4 GHz, so widen Page Scan to 160 ms / 22.5 ms (14% duty). */
+            uint16_t newInt = origInt;
+            uint16_t newWin = origWin;
+            if (newInt > 0x0100u) newInt = 0x0100u;
+            if (newWin < 0x0024u) newWin = 0x0024u;
+            if (newWin > newInt) newWin = newInt;
+            params[0] = uint8_t(newInt & 0xffu);
+            params[1] = uint8_t((newInt >> 8) & 0xffu);
+            params[2] = uint8_t(newWin & 0xffu);
+            params[3] = uint8_t((newWin >> 8) & 0xffu);
+            printf("TB710FU BT shim: 0x0c1c Write_Page_Scan_Activity interval=0x%04x->0x%04x window=0x%04x->0x%04x\n",
+                   origInt, newInt, origWin, newWin);
+        } else if (opcode == 0x0c47u && plen == 1u) {
+            const uint8_t origType = params[0];
+            if (origType == 0x00u) params[0] = 0x01u; /* Interlaced Page Scan */
+            printf("TB710FU BT shim: 0x0c47 Write_Page_Scan_Type %u->%u\n", origType, params[0]);
         } else if ((opcode == 0x0405u || opcode == 0x0409u || opcode == 0x040bu || opcode == 0x040cu) && plen >= 6u) {
             printf("TB710FU BT shim: tx classic cmd 0x%04x peer=%02x:%02x:%02x:%02x:%02x:%02x\n",
                    opcode, params[5], params[4], params[3], params[2], params[1], params[0]);
