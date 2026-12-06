@@ -34,6 +34,7 @@ PACKAGE = DEVICE / 'package/Tb710fuInput'
 OUT = ROOT / 'build/tb710fu-input'
 
 RECORD_C = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
+RECORD_BSD = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/crc32.o.json'
 RECORD_CPP = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
 TARGET = 'arm64e-apple-ios27.0'
 
@@ -42,7 +43,6 @@ C_SOURCES = [PACKAGE / name for name in (
     'Tb710fuGeni.c',
     'GeniI2c.c',
     'Tb710fuBacklightCore.c',
-    'Tb710fuBacklightControl.c',
     'Tb710fuNvt.c',
     'Tb710fuNvtFirmware.c',
     'Tb710fuTracker.c',
@@ -50,6 +50,7 @@ C_SOURCES = [PACKAGE / name for name in (
     'Tb710fuSpmi.c',
     'Tb710fuKeys.c',
 )]
+BSD_SOURCES = [PACKAGE / 'Tb710fuBacklightControl.c']
 CPP_SOURCES = [PACKAGE / name for name in (
     'Tb710fuInputProbe.cpp',
     'Tb710fuBacklightPm.cpp',
@@ -361,10 +362,11 @@ def main():
     if revision != lock['unixnu']['commit']:
         raise SystemExit('Framework revision differs from upstream.lock.json')
 
-    for record in (RECORD_C, RECORD_CPP):
+    for record in (RECORD_C, RECORD_BSD, RECORD_CPP):
         if not record.is_file():
             raise SystemExit(f'{record} missing; build the minimal XNU kernel first')
     c_record = json.loads(RECORD_C.read_text().strip().rstrip(','))
+    bsd_record = json.loads(RECORD_BSD.read_text().strip().rstrip(','))
     cpp_record = json.loads(RECORD_CPP.read_text().strip().rstrip(','))
 
     adapter = helper('tb710fu_ufs_adapter', device / 'scripts/build-tb710fu-ufs-adapter.py')
@@ -377,11 +379,13 @@ def main():
     xnu = tree / '.cache/xnu-work'
     includes = [PACKAGE, xnu / 'osfmk', xnu / 'libkern', xnu / 'bsd']
 
-    for source in C_SOURCES:
+    for source in C_SOURCES + BSD_SOURCES:
         output = OUT / (source.stem + '.o')
-        command = compile_command(c_record, source, output, includes, ['-mgeneral-regs-only'])
+        rec = bsd_record if source in BSD_SOURCES else c_record
+        src_includes = [PACKAGE] if source in BSD_SOURCES else includes
+        command = compile_command(rec, source, output, src_includes, ['-mgeneral-regs-only'])
         commands[source.name] = command
-        result = subprocess.run(command, cwd=c_record['directory'], text=True,
+        result = subprocess.run(command, cwd=rec['directory'], text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         (OUT / (source.stem + '.log')).write_text(result.stdout)
         if result.returncode:
@@ -415,7 +419,7 @@ def main():
         'archive_sha256': digest,
         'framework_revision': revision,
         'objects': {obj.name: sha(obj) for obj in objects},
-        'sources': {reported(path): sha(path) for path in C_SOURCES + CPP_SOURCES + HEADERS},
+        'sources': {reported(path): sha(path) for path in C_SOURCES + BSD_SOURCES + CPP_SOURCES + HEADERS},
         'compile_commands_sha256': {name: hashlib.sha256(json.dumps(cmd).encode()).hexdigest()
                                     for name, cmd in commands.items()},
         'host_checks': 'scripts/check-tb710fu-input-host.py',
