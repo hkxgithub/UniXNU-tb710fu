@@ -1072,6 +1072,18 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        return tbDirectCtlCount!=0;\n'
          '    }\n'
          '    void flip(uint32_t iova,uint32_t stride) {\n'
+         '        // Avoid writing dual-DSI left/right SSPP + CTL_FLUSH in the last ~700 us before\n'
+         '        // vblank so DSI0 (left) and DSI1 (right) always latch atomically on the same frame.\n'
+         '        if(vsyncInterval) {\n'
+         '            const uint64_t edge=native_legacy_vblank_edge();\n'
+         '            const uint64_t guard=vsyncInterval/12u;\n'
+         '            if(edge && guard) {\n'
+         '                const uint64_t now=mach_absolute_time();\n'
+         '                if(now>=edge && now-edge<vsyncInterval && (vsyncInterval-(now-edge))<guard) {\n'
+         '                    for(unsigned w=0;w<16u && native_legacy_vblank_edge()==edge;++w) IODelay(50);\n'
+         '                }\n'
+         '            }\n'
+         '        }\n'
          '        shownStride=stride;\n'
          '        for(unsigned i=0;i<tbDirectPipeCount;++i) {\n'
          '            const TbDirectPipe &p=tbDirectPipes[i];\n'
@@ -1088,6 +1100,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        tb710fu_gop_blank_now();\n'
          '        flip(tbDirectBootIova,tbDirectBootStride);directBoot=true;shownSlot=-1;\n'
          '        native_legacy_blank_power(true);\n'),
+        # Upstream UniXNU/GopFramebuffer@d0848aa9: advertise SupportRelbufInfoCb so WindowServer
+        # registers its buffer-release callback at display+0x2098 (eliminating relbuf=0 stalls).
+        ('                if(valid)native_legacy_hotplug_notify(this,1);\n',
+         '                if(valid)setProperty("SupportRelbufInfoCb",1ULL,32);\n'
+         '                if(valid)native_legacy_hotplug_notify(this,1);\n'),
     )
     for before, after in direct_patches:
         if text.count(before) != 1:
