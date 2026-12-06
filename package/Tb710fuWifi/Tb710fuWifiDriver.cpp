@@ -1148,14 +1148,33 @@ bool setupSmmuArena32(uint32_t *bankOut)
     constexpr unsigned kLeaves = (unsigned)(kWifiArenaBytes >> 21);
     constexpr size_t kTableBytes = (2u + kLeaves) * 4096u;
     const IOOptionBits baseOpts = (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryMapperNone;
-    IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions(
-        kernel_task, baseOpts, kTableBytes, 16384u);
-    IOBufferMemoryDescriptor *arena = IOBufferMemoryDescriptor::inTaskWithOptions(
-        kernel_task, baseOpts | (IOOptionBits)kIOMapWriteCombineCache, kWifiArenaBytes, 16384u);
-    if (!tables || !arena || tables->prepare() != kIOReturnSuccess || arena->prepare() != kIOReturnSuccess) {
-        printf("TB710FU Wifi: smmu tables/arena alloc failed\n");
-        if (tables) tables->release();
-        if (arena) arena->release();
+    IOBufferMemoryDescriptor *tables = nullptr;
+    IOBufferMemoryDescriptor *arena = nullptr;
+    for (unsigned attempt = 0; attempt < 4u; ++attempt) {
+        if (!tables) {
+            tables = IOBufferMemoryDescriptor::inTaskWithOptions(
+                kernel_task, baseOpts, kTableBytes, 4096u);
+            if (tables && tables->prepare() != kIOReturnSuccess) {
+                tables->release();
+                tables = nullptr;
+            }
+        }
+        if (tables && !arena) {
+            arena = IOBufferMemoryDescriptor::inTaskWithOptions(
+                kernel_task, baseOpts | (IOOptionBits)kIOMapWriteCombineCache, kWifiArenaBytes, 4096u);
+            if (arena && arena->prepare() != kIOReturnSuccess) {
+                arena->release();
+                arena = nullptr;
+            }
+        }
+        if (tables && arena) break;
+        if (attempt + 1u < 4u) IOSleep(250u);
+    }
+    if (!tables || !arena) {
+        printf("TB710FU Wifi: smmu tables/arena alloc failed (tables=%d arena=%d)\n",
+               tables != nullptr, arena != nullptr);
+        if (tables) { tables->complete(); tables->release(); }
+        if (arena) { arena->complete(); arena->release(); }
         return false;
     }
     auto *words = static_cast<uint64_t *>(tables->getBytesNoCopy());

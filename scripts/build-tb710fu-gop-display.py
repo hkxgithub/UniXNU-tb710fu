@@ -242,6 +242,7 @@ static constexpr unsigned kLegacyDefaultSurface={display['default_surface']};
 #define NATIVE_LEGACY_DEFAULT_SURFACE 0
 #define NATIVE_LEGACY_LEAVES(LEAF) {' '.join(f'LEAF({slot})' for slot in leaf_slots)}
 extern "C" void native_tb710fu_gop_adopt(void *);
+extern "C" void tb710fu_gop_blank_now(void);
 extern "C" void native_legacy_parent_free(void *);
 extern "C" bool native_legacy_parent_start(void *,IOService *);
 extern "C" void native_legacy_parent_stop(void *,IOService *);
@@ -1071,6 +1072,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         ('        if((mdp[kCtlFlush/4]&0x3) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}\n',
          '        if((mdp[tbDirectCtlFlush[0]/4u]&tbDirectFlushMask) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}\n'),
         ('        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;\n',
+         '        tb710fu_gop_blank_now();\n'
          '        flip(tbDirectBootIova,tbDirectBootStride);directBoot=true;shownSlot=-1;\n'),
     )
     for before, after in direct_patches:
