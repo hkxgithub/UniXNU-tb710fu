@@ -327,6 +327,13 @@ extern "C" void native_legacy_parent_display_dimensions(void *display, uint32_t 
     legacyEntry<Fn>(365)(display, width, height);
 }
 
+extern "C" IOReturn native_legacy_parent_swap_submit(void *display, struct IOMFBSwapRec *record,
+                                                       IOUserClient *client, uint32_t *result)
+{
+    using Fn = IOReturn (*)(void *, IOMFBSwapRec *, IOUserClient *, uint32_t *);
+    return legacyEntry<Fn>(TB710FU_GOP_SLOT_SWAP_SUBMIT)(display, record, client, result);
+}
+
 extern "C" int native_legacy_parent_apply_state_request(void *display, OriginalLegacyStateRequest *request, bool powered)
 {
     typedef int (*Fn)(void *, OriginalLegacyStateRequest *, bool);

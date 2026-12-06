@@ -42,6 +42,7 @@ C_SOURCES = [PACKAGE / name for name in (
     'Tb710fuGeni.c',
     'GeniI2c.c',
     'Tb710fuBacklightCore.c',
+    'Tb710fuBacklightControl.c',
     'Tb710fuNvt.c',
     'Tb710fuNvtFirmware.c',
     'Tb710fuTracker.c',
@@ -56,7 +57,7 @@ CPP_SOURCES = [PACKAGE / name for name in (
 HEADERS = [PACKAGE / name for name in (
     'Tb710fuInputHardware.h', 'Tb710fuInputConfig.h', 'Tb710fuInputHidSlots.h',
     'Tb710fuInput.h', 'Tb710fuMem.h', 'Tb710fuGeni.h', 'GeniI2c.h',
-    'Tb710fuBacklightCore.h', 'Tb710fuNvt.h', 'Tb710fuNvtFirmware.h',
+    'Tb710fuBacklightCore.h', 'Tb710fuBacklightControl.h', 'Tb710fuNvt.h', 'Tb710fuNvtFirmware.h',
     'Tb710fuTracker.h', 'Tb710fuHid.h', 'Tb710fuSpmi.h', 'Tb710fuKeys.h',
 )]
 
@@ -373,7 +374,8 @@ def main():
     archive = OUT / 'libTb710fuInput.a'
     archive.unlink(missing_ok=True)
     objects, commands = [], {}
-    includes = [PACKAGE, tree / '.cache/xnu-work/osfmk', tree / '.cache/xnu-work/libkern']
+    xnu = tree / '.cache/xnu-work'
+    includes = [PACKAGE, xnu / 'osfmk', xnu / 'libkern', xnu / 'bsd']
 
     for source in C_SOURCES:
         output = OUT / (source.stem + '.o')

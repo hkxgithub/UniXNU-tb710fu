@@ -87,6 +87,8 @@ void tb710fu_graph_init(Tb710fuAudioGraph *graph, const Tb710fuAudioPort *port, 
     memset(graph, 0, sizeof *graph);
     if (port) graph->port = *port;
     if (config) graph->config = *config;
+    tb710fu_gpr_init(&graph->gpr, config ? config->gpr_src_domain : TB710FU_GPR_DOMAIN_APPS,
+                     config ? config->gpr_dst_domain : TB710FU_GPR_DOMAIN_ADSP, TB710FU_GPR_PORT_APM);
     graph->step = Tb710fuGraphSpfProbe;
     graph->state = Tb710fuAudioGraphOpen;
     graph->buffer_address = graph->config.buffer_address;
@@ -197,9 +199,19 @@ int tb710fu_graph_packet(Tb710fuAudioGraph *graph, const uint8_t *data, uint32_t
     }
     graph->gpr.received++;
     if (answer.token != graph->token || !graph->waiting) {
-        /* A data completion from an older chunk, or another client's traffic. */
-        if (kind == Tb710fuArWriteDone) { graph->write_done++; return 0; }
-        if (kind == Tb710fuArReadDone) { graph->read_done++; return 0; }
+        graph->foreign++;
+        return 0;
+    }
+    if (graph->step == Tb710fuGraphRunning) {
+        if (kind != graph->data_completion || answer.address != graph->data_address ||
+            answer.handle != graph->handle ||
+            (kind == Tb710fuArReadDone && !answer.status &&
+             (answer.offset > graph->data_bytes || answer.data_bytes > graph->data_bytes - answer.offset))) {
+            graph->foreign++;
+            return 0;
+        }
+        graph->data_completion = 0;
+    } else if (kind == Tb710fuArWriteDone || kind == Tb710fuArReadDone) {
         graph->foreign++;
         return 0;
     }
@@ -208,25 +220,41 @@ int tb710fu_graph_packet(Tb710fuAudioGraph *graph, const uint8_t *data, uint32_t
     int ok = 0;
     switch (kind) {
     case Tb710fuArBasicResult:
+        if (answer.result_opcode != step_opcode(graph->step, NULL)) {
+            graph->foreign++;
+            return 0;
+        }
         status = answer.status;
         ok = status == 0;
+        // A successful acknowledgement does not supply readiness or a map handle.
+        if (ok && (graph->step == Tb710fuGraphSpfProbe || graph->step == Tb710fuGraphMap)) return 0;
         break;
     case Tb710fuArFrameworkState:
+        if (graph->step != Tb710fuGraphSpfProbe) {
+            graph->foreign++;
+            return 0;
+        }
         /* The APM answers 1 when AudioReach is up and 0 while it is still loading. */
         status = answer.status;
         ok = status == 1;
         break;
     case Tb710fuArMapped:
+        if (graph->step != Tb710fuGraphMap) {
+            graph->foreign++;
+            return 0;
+        }
         graph->handle = answer.handle;
         ok = answer.handle != 0;
         break;
     case Tb710fuArWriteDone:
         graph->write_done++;
-        ok = answer.status == 0;
+        status = answer.status;
+        ok = status == 0;
         break;
     case Tb710fuArReadDone:
         graph->read_done++;
-        ok = answer.status == 0;
+        status = answer.status;
+        ok = status == 0;
         break;
     default:
         graph->foreign++;
@@ -245,6 +273,7 @@ int tb710fu_graph_packet(Tb710fuAudioGraph *graph, const uint8_t *data, uint32_t
     /* Once the sequence is done, only data completions come back: they free the endpoint, they
      * do not advance the sequence. */
     if (graph->step == Tb710fuGraphRunning) return 1;
+    graph->retries = 0;
     const uint32_t from = step_of(graph);
     graph->step = next_step(graph, from);
     if (graph->step == Tb710fuGraphRunning)
@@ -255,7 +284,8 @@ int tb710fu_graph_packet(Tb710fuAudioGraph *graph, const uint8_t *data, uint32_t
 int tb710fu_graph_timeout(Tb710fuAudioGraph *graph, uint64_t now_us)
 {
     if (!graph || !graph->waiting || now_us < graph->deadline_us) return 0;
-    if (graph->retries < 2) {
+    // A timed-out stream command may still own the buffer on the DSP.
+    if (graph->step != Tb710fuGraphRunning && graph->retries < 2) {
         graph->retries++;
         graph->timeouts++;
         graph->waiting = 0;
@@ -271,53 +301,51 @@ int tb710fu_graph_timeout(Tb710fuAudioGraph *graph, uint64_t now_us)
     return 1;
 }
 
-int tb710fu_graph_write(Tb710fuAudioGraph *graph, uint64_t buffer_offset, uint32_t bytes, uint64_t now_us)
+static int submit_data(Tb710fuAudioGraph *graph, uint64_t offset, uint32_t bytes, uint64_t now_us,
+                       int capture)
 {
-    if (!graph || graph->step != Tb710fuGraphRunning) return -1;
-    if (!graph->handle) return -1;
+    if (!graph || graph->step != Tb710fuGraphRunning || !graph->handle ||
+        (capture && !graph->config.open_capture) || !bytes ||
+        offset > graph->buffer_bytes || bytes > graph->buffer_bytes - offset ||
+        graph->buffer_address > UINT64_MAX - offset ||
+        graph->buffer_address + offset > UINT64_MAX - (bytes - 1u)) return -1;
+    if (graph->waiting) return 1;
+
     uint8_t packet[TB710FU_GPR_MAX_PACKET];
-    uint32_t token = 0;
-    const uint32_t size = tb710fu_ar_write(packet, TB710FU_GPR_MAX_PACKET, &graph->gpr, 0,
-                                           graph->buffer_address + buffer_offset, graph->handle, bytes);
-    if (!size) return -1;
-    token = graph->gpr.next_token + 1u;
+    const uint64_t address = graph->buffer_address + offset;
+    const uint32_t token = graph->gpr.next_token + 1u;
+    const uint32_t size = capture
+        ? tb710fu_ar_read(packet, sizeof packet, &graph->gpr, token, address, graph->handle, bytes)
+        : tb710fu_ar_write(packet, sizeof packet, &graph->gpr, token, address, graph->handle, bytes);
+    if (!size || !graph->port.send) return -1;
+
     graph->gpr.next_token = token;
+    graph->gpr.sent++;
     graph->token = token;
-    packet[16] = (uint8_t)token;
-    packet[17] = (uint8_t)(token >> 8);
-    packet[18] = (uint8_t)(token >> 16);
-    packet[19] = (uint8_t)(token >> 24);
-    graph->write_started++;
-    graph->waiting = 1;
+    graph->data_address = address;
+    graph->data_bytes = bytes;
+    graph->data_completion = capture ? Tb710fuArReadDone : Tb710fuArWriteDone;
     graph->deadline_us = now_us + (uint64_t)TB710FU_GRAPH_STEP_MS * 1000u;
-    if (!graph->port.send || graph->port.send(graph->port.context, packet, size)) {
+    graph->waiting = 1;
+    uint32_t *started = capture ? &graph->read_started : &graph->write_started;
+    ++*started;
+    if (graph->port.send(graph->port.context, packet, size)) {
+        // A synchronous completion may already have consumed the request.
+        if (!graph->waiting) return graph->step == Tb710fuGraphFailed ? -1 : 0;
         graph->waiting = 0;
+        graph->data_completion = 0;
+        --*started;
         return -1;
     }
     return 0;
 }
 
+int tb710fu_graph_write(Tb710fuAudioGraph *graph, uint64_t buffer_offset, uint32_t bytes, uint64_t now_us)
+{
+    return submit_data(graph, buffer_offset, bytes, now_us, 0);
+}
+
 int tb710fu_graph_read(Tb710fuAudioGraph *graph, uint64_t buffer_offset, uint32_t bytes, uint64_t now_us)
 {
-    if (!graph || graph->step != Tb710fuGraphRunning) return -1;
-    if (!graph->handle) return -1;
-    uint8_t packet[TB710FU_GPR_MAX_PACKET];
-    const uint32_t size = tb710fu_ar_read(packet, TB710FU_GPR_MAX_PACKET, &graph->gpr, 0,
-                                          graph->buffer_address + buffer_offset, graph->handle, bytes);
-    if (!size) return -1;
-    const uint32_t token = graph->gpr.next_token + 1u;
-    graph->gpr.next_token = token;
-    graph->token = token;
-    packet[16] = (uint8_t)token;
-    packet[17] = (uint8_t)(token >> 8);
-    packet[18] = (uint8_t)(token >> 16);
-    packet[19] = (uint8_t)(token >> 24);
-    graph->read_started++;
-    graph->waiting = 1;
-    graph->deadline_us = now_us + (uint64_t)TB710FU_GRAPH_STEP_MS * 1000u;
-    if (!graph->port.send || graph->port.send(graph->port.context, packet, size)) {
-        graph->waiting = 0;
-        return -1;
-    }
-    return 0;
+    return submit_data(graph, buffer_offset, bytes, now_us, 1);
 }

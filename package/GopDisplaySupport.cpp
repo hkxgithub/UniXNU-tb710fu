@@ -32,11 +32,16 @@ extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSet.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 #include <ptrauth.h>
 #include "GopDisplayTraits.h"
+#include "Tb710fuInput/Tb710fuInput.h"
+extern "C" {
+#include "Tb710fuInput/Tb710fuBacklightCore.h"
+}
 
 namespace {
 /* IOMobileFramebufferLegacy instance +0x2380 (26C5035r): the word
@@ -594,8 +599,41 @@ extern "C" uint32_t native_legacy_surface_planes(OSObject *surface)
     return (uint32_t)surfaceField(surface, TB710FU_GOP_SURFACE_PLANES, TB710FU_GOP_SURFACE_PLANES_WIDTH);
 }
 
-extern "C" bool tb710fu_backlight_power(bool on);
-extern "C" bool tb710fu_backlight_is_off(void);
+static bool add_brightness_range(OSDictionary *parameters, const char *name,
+                                 uint32_t min, uint32_t max, uint32_t value)
+{
+    OSDictionary *range = OSDictionary::withCapacity(3);
+    if (!range) return false;
+    OSNumber *minimum = OSNumber::withNumber(min, 32);
+    OSNumber *maximum = OSNumber::withNumber(max, 32);
+    OSNumber *initial = OSNumber::withNumber(value, 32);
+    const bool ok = minimum && maximum && initial &&
+                    range->setObject("min", minimum) && range->setObject("max", maximum) &&
+                    range->setObject("value", initial) && parameters->setObject(name, range);
+    OSSafeReleaseNULL(minimum);
+    OSSafeReleaseNULL(maximum);
+    OSSafeReleaseNULL(initial);
+    range->release();
+    return ok;
+}
+
+extern "C" bool native_legacy_publish_brightness(IOService *display)
+{
+    int percent = 0;
+    if (!tb710fu_backlight_start_native(&percent)) return false;
+    OSDictionary *parameters = OSDictionary::withCapacity(2);
+    if (!parameters) return false;
+    const unsigned level = tb710fu_backlight_level_for_percent(static_cast<unsigned>(percent));
+    const unsigned ceiling = TB710FU_BACKLIGHT_MAX_NITS * 1000u;
+    const unsigned initial = tb710fu_backlight_milli_nits_for_level(level, TB710FU_BACKLIGHT_MAX_NITS);
+    const bool ok = add_brightness_range(parameters, "brightness", 1u, TB710FU_SY7758_MAX_LEVEL, level) &&
+                    add_brightness_range(parameters, "BrightnessMilliNits", 1u, ceiling, initial) &&
+                    display->setProperty("IODisplayParameters", parameters) &&
+                    display->setProperty("external", false) &&
+                    display->setProperty("backlight-control", true);
+    parameters->release();
+    return ok;
+}
 
 static uint64_t gApiPowerOff;
 static uint64_t gApiPowerOn;

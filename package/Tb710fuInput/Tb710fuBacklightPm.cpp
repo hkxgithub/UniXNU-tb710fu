@@ -13,8 +13,13 @@
 //     and restores the original TLMM pin configs after every transfer.
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOKitKeysPrivate.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOUserClient.h>
+#include <kern/task.h>
+#include <kern/thread_call.h>
+#include <sys/errno.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
@@ -374,6 +379,12 @@ volatile uint32_t gBlPanelOff = 0u;
 uint32_t gBlSleeps = 0u;
 uint32_t gBlWakes = 0u;
 uint32_t gBlSets = 0u;
+bool gBlPanelLevelUncertain = false;
+thread_call_t gBlNativeCall = nullptr;
+// Low word is the requested level. The high word distinguishes submissions
+// that return to the same level while a previous attempt is still running.
+uint64_t gBlNativeRequest = 0u;
+uint32_t gBlNativeSets = 0u;
 int gBlLastResult = 0;
 uint32_t gBlVoteBefore = 0u;
 uint32_t gBlVoteHeld = 0u;
@@ -429,7 +440,96 @@ bool write_sy7758_level(I2cBus &bus, bool is12Bit, uint32_t level)
     return bus_xfer(bus, TB710FU_SY7758_REG_BRT_8BIT, b8, true);
 }
 
-enum BlOp { kOpProbe, kOpPowerOff, kOpPowerOn, kOpSetLevel };
+bool prepare_backlight_bus(EngineState &e, I2cBus &bus, bool tryGeni)
+{
+    bool busReady = false;
+    if (tryGeni && map_bl_region(e.phys, TB710FU_I2C_SE_BYTES, bus.reg)) {
+        e.fw = rd32(bus.reg, GENI_FW_REVISION);
+        e.ifDis = rd32(bus.reg, GENI_IF_DISABLE);
+        e.clk = rd32(bus.reg, GENI_CLK_CFG);
+        e.scl = rd32(bus.reg, GENI_SCL_COUNTERS);
+        e.status = rd32(bus.reg, 0x40u);
+        e.dma = rd32(bus.reg, GENI_DMA_MODE);
+        e.tx = rd32(bus.reg, GENI_TX_FIFO_STATUS);
+        e.rx = rd32(bus.reg, GENI_RX_FIFO_STATUS);
+        e.gsi = rd32(bus.reg, 0xE18u);
+
+        const bool geniUsable = (((e.fw >> 8) & 0xFFu) == GENI_PROTO_I2C) &&
+                                ((e.ifDis & 1u) == 0u) && ((e.clk & 1u) != 0u) &&
+                                (e.scl != 0u) && ((e.status & 0x1001u) == 0u) &&
+                                (e.dma == 0u) && (e.gsi == 0u) &&
+                                (GENI_TX_FIFO_WORDS(e.tx) == 0u) &&
+                                (GENI_RX_FIFO_WORDS(e.rx) == 0u);
+        if (geniUsable && bus_prepare_geni(bus)) {
+            busReady = true;
+            e.usedGpio = false;
+        }
+    }
+
+    if (!busReady) {
+        /* TB710FU i2c6/i2c2 have FIFO_IF_DISABLE=1: fall back cleanly to open-drain
+         * TLMM GPIO bit-bang I2C on GPIO 56/57 (i2c6) and GPIO 40/41 (i2c2). */
+        unmap_bl_region(bus.reg);
+        if (bb_prepare(bus, e.pinBase, e.pins)) {
+            busReady = true;
+            e.usedGpio = true;
+        }
+    }
+
+    return busReady;
+}
+
+bool read_pair_level(void *ctx, unsigned endpoint, unsigned *level)
+{
+    return read_sy7758_level(static_cast<I2cBus *>(ctx)[endpoint], true, *level);
+}
+
+bool write_pair_level(void *ctx, unsigned endpoint, unsigned level)
+{
+    return write_sy7758_level(static_cast<I2cBus *>(ctx)[endpoint], true, level);
+}
+
+int apply_panel_level(bool wrapOk, const bool seReady[2], uint32_t level)
+{
+    I2cBus buses[2]{};
+    bool ready[2]{};
+    for (unsigned i = 0; i < 2u; ++i) {
+        ready[i] = prepare_backlight_bus(gEngines[i], buses[i], wrapOk && seReady[i]);
+    }
+    auto result = TB710FU_BACKLIGHT_FAILED;
+    if (ready[0] && ready[1]) {
+        const tb710fu_backlight_pair_io io{buses, read_pair_level, write_pair_level};
+        result = tb710fu_backlight_apply_pair(&io, level);
+        if (result == TB710FU_BACKLIGHT_APPLIED) {
+            for (auto &engine : gEngines) {
+                engine.curLevel = level;
+                engine.savedLevel = level;
+            }
+            gBlPanelLevelUncertain = false;
+        } else if (result == TB710FU_BACKLIGHT_ROLLBACK_FAILED) {
+            gBlPanelLevelUncertain = true;
+            BL_LOG("panel brightness rollback failed\n");
+        }
+    }
+    for (unsigned i = 0; i < 2u; ++i) {
+        if (ready[i]) {
+            gEngines[i].failure = buses[i].failure;
+            gEngines[i].irq = buses[i].irq;
+            bus_release(buses[i]);
+        }
+        unmap_bl_region(buses[i].reg);
+    }
+    return result == TB710FU_BACKLIGHT_APPLIED ? 0 : -EIO;
+}
+
+bool panel_level_supported()
+{
+    return gBlEnabled && gEngines[0].present && gEngines[1].present &&
+           gEngines[0].is12Bit && gEngines[1].is12Bit &&
+           gEngines[0].savedLevel > 0u && gEngines[1].savedLevel > 0u;
+}
+
+enum BlOp { kOpProbe, kOpPowerOff, kOpPowerOn, kOpSetLevel, kOpPanelLevel };
 
 int run_backlight_op(BlOp op, uint32_t reqLevel)
 {
@@ -469,50 +569,16 @@ int run_backlight_op(BlOp op, uint32_t reqLevel)
         }
     }
 
-    int result = 0;
+    int result = op == kOpPanelLevel ? apply_panel_level(wrapOk, seReady, reqLevel) : 0;
     unsigned found = 0u;
     unsigned acted = 0u;
 
-    for (unsigned i = 0; i < 2u; ++i) {
+    for (unsigned i = 0; op != kOpPanelLevel && i < 2u; ++i) {
         auto &e = gEngines[i];
         if (op != kOpProbe && !e.present) continue;
 
         I2cBus bus{};
-        bool busReady = false;
-        bool tryGeni = (wrapOk && seReady[i]);
-
-        if (tryGeni && map_bl_region(e.phys, TB710FU_I2C_SE_BYTES, bus.reg)) {
-            e.fw = rd32(bus.reg, GENI_FW_REVISION);
-            e.ifDis = rd32(bus.reg, GENI_IF_DISABLE);
-            e.clk = rd32(bus.reg, GENI_CLK_CFG);
-            e.scl = rd32(bus.reg, GENI_SCL_COUNTERS);
-            e.status = rd32(bus.reg, 0x40u);
-            e.dma = rd32(bus.reg, GENI_DMA_MODE);
-            e.tx = rd32(bus.reg, GENI_TX_FIFO_STATUS);
-            e.rx = rd32(bus.reg, GENI_RX_FIFO_STATUS);
-            e.gsi = rd32(bus.reg, 0xE18u);
-
-            const bool geniUsable = (((e.fw >> 8) & 0xFFu) == GENI_PROTO_I2C) &&
-                                    ((e.ifDis & 1u) == 0u) && ((e.clk & 1u) != 0u) &&
-                                    (e.scl != 0u) && ((e.status & 0x1001u) == 0u) &&
-                                    (e.dma == 0u) && (e.gsi == 0u) &&
-                                    (GENI_TX_FIFO_WORDS(e.tx) == 0u) &&
-                                    (GENI_RX_FIFO_WORDS(e.rx) == 0u);
-            if (geniUsable && bus_prepare_geni(bus)) {
-                busReady = true;
-                e.usedGpio = false;
-            }
-        }
-
-        if (!busReady) {
-            /* TB710FU i2c6/i2c2 have FIFO_IF_DISABLE=1: fall back cleanly to open-drain
-             * TLMM GPIO bit-bang I2C on GPIO 56/57 (i2c6) and GPIO 40/41 (i2c2). */
-            unmap_bl_region(bus.reg);
-            if (bb_prepare(bus, e.pinBase, e.pins)) {
-                busReady = true;
-                e.usedGpio = true;
-            }
-        }
+        const bool busReady = prepare_backlight_bus(e, bus, wrapOk && seReady[i]);
 
         if (busReady) {
             if (op == kOpProbe) {
@@ -550,7 +616,8 @@ int run_backlight_op(BlOp op, uint32_t reqLevel)
                 }
             } else if (op == kOpPowerOff) {
                 uint32_t cur = 0;
-                if (e.savedLevel > 0u && read_sy7758_level(bus, e.is12Bit, cur) && cur > 0u) {
+                if (!gBlPanelLevelUncertain && e.savedLevel > 0u &&
+                    read_sy7758_level(bus, e.is12Bit, cur) && cur > 0u) {
                     e.savedLevel = cur;
                 }
                 bool ok = true;
@@ -606,8 +673,9 @@ int run_backlight_op(BlOp op, uint32_t reqLevel)
         unmap_bl_region(bus.reg);
     }
 
+    if (op == kOpPowerOn && acted == 2u) gBlPanelLevelUncertain = false;
     if (op == kOpProbe && found == 0u) result = -19;
-    if (op != kOpProbe && acted == 0u) result = -5;
+    if (op != kOpProbe && op != kOpPanelLevel && acted == 0u) result = -5;
 
     if (added) {
         (void)tb710fu_qup1_vote_update(added, 0u);
@@ -616,6 +684,41 @@ int run_backlight_op(BlOp op, uint32_t reqLevel)
     unmap_bl_region(wrapper);
     unmap_bl_region(branches);
     return result;
+}
+
+int set_panel_level_locked(uint32_t level)
+{
+    if (!level || level > TB710FU_SY7758_MAX_LEVEL) return EINVAL;
+    if (!panel_level_supported()) return ENXIO;
+    if (tb710fu_backlight_is_off()) {
+        for (auto &engine : gEngines) engine.savedLevel = level;
+    } else {
+        gBlLastResult = run_backlight_op(kOpPanelLevel, level);
+        if (gBlLastResult) return -gBlLastResult;
+    }
+    ++gBlSets;
+    return 0;
+}
+
+void apply_native_brightness(thread_call_param_t, thread_call_param_t)
+{
+    IOLock *lock = ensure_bl_lock();
+    if (!lock) return;
+    IOLockLock(lock);
+    uint64_t request = __atomic_load_n(&gBlNativeRequest, __ATOMIC_ACQUIRE);
+    const uint32_t level = static_cast<uint32_t>(request);
+    if (level) {
+        if (set_panel_level_locked(level) == 0) {
+            __atomic_add_fetch(&gBlNativeSets, 1u, __ATOMIC_RELAXED);
+        } else {
+            // A failed attempt only clears its own target so a repeated
+            // request can try again without discarding a newer submission.
+            const uint64_t cleared = request & ~uint64_t(UINT32_MAX);
+            __atomic_compare_exchange_n(&gBlNativeRequest, &request, cleared, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        }
+    }
+    IOLockUnlock(lock);
 }
 
 } /* namespace */
@@ -720,11 +823,80 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
     return rc;
 }
 
+extern "C" int tb710fu_backlight_panel_get(int *percent)
+{
+    IOLock *lock = ensure_bl_lock();
+    if (!lock) return ENOMEM;
+    IOLockLock(lock);
+    int error = 0;
+    if (!panel_level_supported()) {
+        error = ENXIO;
+    } else if ((!tb710fu_backlight_is_off() && gBlPanelLevelUncertain) ||
+               gEngines[0].savedLevel != gEngines[1].savedLevel) {
+        error = EIO;
+    } else {
+        *percent = (int)tb710fu_backlight_percent_for_level(gEngines[0].savedLevel);
+    }
+    IOLockUnlock(lock);
+    return error;
+}
+
+extern "C" int tb710fu_backlight_panel_set(int percent)
+{
+    if (percent < 1 || percent > 100) return EINVAL;
+    if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeConsoleUser) != kIOReturnSuccess &&
+        IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+        return EPERM;
+
+    IOLock *lock = ensure_bl_lock();
+    if (!lock) return ENOMEM;
+    IOLockLock(lock);
+    const int error = set_panel_level_locked(tb710fu_backlight_level_for_percent((unsigned)percent));
+    IOLockUnlock(lock);
+    return error;
+}
+
+extern "C" bool tb710fu_backlight_start_native(int *percent)
+{
+    int mode = 1;
+    PE_parse_boot_argn("tb710fu-backlight", &mode, sizeof(mode));
+    if (mode < 2 || tb710fu_backlight_panel_get(percent) != 0) return false;
+    IOLockLock(gBlLock);
+    if (!__atomic_load_n(&gBlNativeCall, __ATOMIC_ACQUIRE)) {
+        const auto call = thread_call_allocate_with_options(apply_native_brightness, nullptr,
+            THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+        __atomic_store_n(&gBlNativeCall, call, __ATOMIC_RELEASE);
+    }
+    const bool ready = gBlNativeCall != nullptr;
+    IOLockUnlock(gBlLock);
+    return ready;
+}
+
+extern "C" void tb710fu_backlight_submit_native(uint64_t bits)
+{
+    const auto call = __atomic_load_n(&gBlNativeCall, __ATOMIC_ACQUIRE);
+    if (!call) return;
+    const uint32_t level = tb710fu_backlight_level_for_swap_nits(bits);
+    if (!level) return;
+    uint64_t previous = __atomic_load_n(&gBlNativeRequest, __ATOMIC_RELAXED);
+    do {
+        if (static_cast<uint32_t>(previous) == level) return;
+        const uint32_t sequence = static_cast<uint32_t>(previous >> 32) + 1u;
+        const uint64_t next = (uint64_t(sequence) << 32) | level;
+        if (__atomic_compare_exchange_n(&gBlNativeRequest, &previous, next, true,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            thread_call_enter(call);
+            return;
+        }
+    } while (true);
+}
+
 extern "C" void tb710fu_backlight_report(void)
 {
-    printf("TB710FU Backlight: enabled=%u off=%u rc=%d sleeps=%u wakes=%u sets=%u votes=%x/%x/%x\n",
+    printf("TB710FU Backlight: enabled=%u off=%u rc=%d sleeps=%u wakes=%u sets=%u native=%u votes=%x/%x/%x\n",
            gBlEnabled ? 1u : 0u, (unsigned)__atomic_load_n(&gBlPanelOff, __ATOMIC_ACQUIRE),
-           gBlLastResult, gBlSleeps, gBlWakes, gBlSets, gBlVoteBefore, gBlVoteHeld, gBlVoteAfter);
+           gBlLastResult, gBlSleeps, gBlWakes, gBlSets,
+           __atomic_load_n(&gBlNativeSets, __ATOMIC_RELAXED), gBlVoteBefore, gBlVoteHeld, gBlVoteAfter);
     for (unsigned i = 0; i < 2u; ++i) {
         const auto &e = gEngines[i];
         printf("TB710FU Backlight:   se=%u mode=%s present=%u id=0x%02x ctl=0x%02x 12bit=%u "

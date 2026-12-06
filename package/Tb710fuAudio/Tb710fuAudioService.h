@@ -66,7 +66,7 @@ struct Tb710fuAudioBootOptions {
     uint32_t stage;
     uint32_t rate;
     uint32_t speakerBits, speakerChannels;
-    uint32_t captureBits, captureChannels;
+    uint32_t captureBits, captureChannels, enableCapture;
     uint32_t ampMute, ampVolume;
     uint32_t tdmInterface, tdmSd, tdmWs, tdmParam;
     uint32_t gprDst, gprSrc;
@@ -117,14 +117,14 @@ public:
     uint8_t *acfBytes = nullptr;
     uint32_t acfLength = 0;
     Tb710fuAmpBus ampBus = {};
-    Tb710fuGpr gpr = {};
     Tb710fuAudioGraph graph = {};
     Tb710fuGraphConfig graphConfig = {};
     Tb710fuPowerLink *link = nullptr;
     IOSimpleLock *ringLock = nullptr;
     struct { uint32_t length; uint8_t data[kMessage]; } ring[kRing] = {};
     uint32_t ringHead = 0, ringCount = 0;
-    volatile uint32_t linkUp = 0, linkChanged = 0;
+    volatile uint32_t linkUp = 0, linkEpoch = 0;
+    uint32_t graphLinkEpoch = 0;
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *tick = nullptr;
     IOLock *stateLock = nullptr;
@@ -146,6 +146,7 @@ public:
     bool bringUpGraph();
     bool mapBuffer();
     void tickOnce();
+    bool linkReady();
     uint64_t nowUs();
     int pushPacket(const uint8_t *packet, uint32_t bytes);
     void serviceRing();

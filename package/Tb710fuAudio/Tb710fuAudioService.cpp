@@ -101,8 +101,8 @@ IOReturn Tb710fuAudioUserClient::externalMethod(uint32_t selector, IOExternalMet
     case kTb710fuAudioCommitPlayback:
         return device->commitPlayback(first) ? kIOReturnNotReady : kIOReturnSuccess;
     case kTb710fuAudioFetchCapture:
-        // The service fills captured chunks itself; fetching only moves the client's index.
-        return kIOReturnSuccess;
+        // Starting the diagnostic DSP graph does not publish microphone PCM.
+        return kIOReturnUnsupported;
     case kTb710fuAudioGetText: {
         if (!arguments->structureOutput || arguments->structureOutputSize < TB710FU_AUDIO_TEXT_BYTES)
             return kIOReturnBadArgument;
@@ -148,10 +148,11 @@ int Tb710fuAudioDevice::status(Tb710fuAudioStatus *out)
     uint32_t flags = 0;
     if (stage >= Tb710fuAudioI2cProbe) flags |= Tb710fuAudioFlagI2c;
     if (stage >= Tb710fuAudioAmpInit) flags |= Tb710fuAudioFlagAmpControl;
-    if (graph.step >= Tb710fuGraphPlaybackStart) flags |= Tb710fuAudioFlagSpeakerGraph;
-    if (graph.step >= Tb710fuGraphCaptureStart) flags |= Tb710fuAudioFlagCaptureGraph;
-    if (graph.handle) flags |= Tb710fuAudioFlagMapped;
-    if (graph.step == Tb710fuGraphRunning) flags |= Tb710fuAudioFlagRunning;
+    if (graph.step == Tb710fuGraphRunning && linkReady()) {
+        flags |= Tb710fuAudioFlagSpeakerGraph | Tb710fuAudioFlagRunning;
+        if (graph.config.open_capture) flags |= Tb710fuAudioFlagCaptureGraph;
+        if (graph.handle) flags |= Tb710fuAudioFlagMapped;
+    }
     if (muted) flags |= Tb710fuAudioFlagMuted;
     if (options.ampVolume) flags |= Tb710fuAudioFlagAmpVolume;
     if (ioAudioFamily) flags |= Tb710fuAudioFlagIOAudioFamily;
@@ -235,7 +236,7 @@ int Tb710fuAudioDevice::startStop(uint32_t mask, uint32_t on)
 {
     IOLockLock(stateLock);
     streamMask = on ? (streamMask | mask) : (streamMask & ~mask);
-    const int running = graph.step == Tb710fuGraphRunning ? 0 : -1;
+    const int running = graph.step == Tb710fuGraphRunning && linkReady() ? 0 : -1;
     IOLockUnlock(stateLock);
     return running;
 }
@@ -244,7 +245,7 @@ int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
 {
     if (chunk >= TB710FU_AUDIO_CHUNKS || !sharedHeader || !shared) return -1;
     IOLockLock(stateLock);
-    if (graph.step != Tb710fuGraphRunning || !graph.handle) {
+    if (graph.step != Tb710fuGraphRunning || !graph.handle || graph.waiting || !linkReady()) {
         IOLockUnlock(stateLock);
         return -1;
     }

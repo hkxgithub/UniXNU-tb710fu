@@ -179,6 +179,7 @@ def generate_traits(path, abi, owned_slots, ioservice_slots):
         lines.append(f'#define TB710FU_GOP_{name}_WIDTH {width}u')
     for name, slot in sorted(ioservice_slots.items()):
         lines.append(f'#define TB710FU_GOP_SLOT_{name.upper()} {slot}u')
+    lines.append(f'#define TB710FU_GOP_SLOT_SWAP_SUBMIT {abi["methods"]["swap_submit"]}u')
     lines += [
         f'#define TB710FU_GOP_OWNED_COUNT {len(owned_slots)}u',
         'extern "C" const unsigned tb710fu_gop_owned_slots[TB710FU_GOP_OWNED_COUNT];',
@@ -228,10 +229,12 @@ def generate_abi_header(path, abi):
 #include <IOKit/IOService.h>
 #include <libkern/libkern.h>
 struct OriginalLegacySwapRequest;
+struct IOMFBSwapRec;
 struct OriginalLegacyStateRequest {{uint32_t skipRequested,requested,skipPowered,powered;uint8_t changed;uint8_t pad[11];}};
 static constexpr unsigned kLegacyVsyncClients={display['vsync_clients']};
 static constexpr unsigned kRequestRect0={request['rect0']},kRequestRect1={request['rect1']},kRequestMasks={request['masks']},kRequestOptions={request['options']},kRequestDims={request['dims']},kRequestSurfaces={request['surfaces']},kRequestNext={request['next']};
 static constexpr unsigned kLegacyCurrentSwap={display['current']};
+static constexpr unsigned kSwapBrightnessFlag={request['brightness_flag']},kSwapBrightnessNits={request['brightness_nits']};
 static constexpr unsigned kRequestDropReasons={request.get('drop_reasons', 0)},kRequestSwapInfoA={request.get('swap_info_a', 0)},kRequestSwapInfoB={request.get('swap_info_b', 0)};
 static constexpr unsigned kLegacySwapInfoTime={display.get('swap_info_time', 0)},kLegacySwapInfoHeld={display.get('swap_info_held', 0)};
 static constexpr unsigned kNotifyAsyncReference={notify.get('async_reference', 0)},kNotifyMask={notify.get('mask', 0)},kNotifyLastTime={notify.get('last_time', 0)};
@@ -244,6 +247,9 @@ static constexpr unsigned kLegacyDefaultSurface={display['default_surface']};
 extern "C" void native_tb710fu_gop_adopt(void *);
 extern "C" void tb710fu_gop_blank_now(void);
 extern "C" void native_legacy_blank_power(bool off);
+extern "C" IOReturn native_legacy_parent_swap_submit(void *,IOMFBSwapRec *,IOUserClient *,uint32_t *);
+extern "C" bool native_legacy_publish_brightness(IOService *);
+extern "C" void tb710fu_backlight_submit_native(uint64_t);
 extern "C" void native_legacy_parent_free(void *);
 extern "C" bool native_legacy_parent_start(void *,IOService *);
 extern "C" void native_legacy_parent_stop(void *,IOService *);
@@ -381,6 +387,27 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
                   '    }\n'
                   '    void create_default_fb_surface() override {native_legacy_parent_create_default_surface(this);}\n')
     text = text.replace(anchor, forwarders + anchor, 1)
+
+    # macOS 27.3 WindowServer puts optional luminance in the swap record.
+    # UniXNU-xiaomipad8pro@223b22cc documents the two packed fields.
+    # Decode only the snapshot here. The backlight worker owns I2C.
+    register = '        IOService::registerService(options);native_legacy_registration_observed(this);'
+    if text.count(register) != 1:
+        raise SystemExit('NativeLegacyDisplay brightness registration anchor changed')
+    text = text.replace(register,
+        '        if(primary)nativeBrightness=native_legacy_publish_brightness(this);\n' + register)
+    text = text.replace(anchor, """    bool nativeBrightness=false;
+    IOReturn swap_submit(IOMFBSwapRec *record,IOUserClient *client,uint32_t *result) override {
+        uint64_t nits=0;
+        if(nativeBrightness && record) {
+            auto bytes=reinterpret_cast<const uint8_t *>(record);
+            if(bytes[kSwapBrightnessFlag]&1)memcpy(&nits,bytes+kSwapBrightnessNits,sizeof(nits));
+        }
+        IOReturn status=native_legacy_parent_swap_submit(this,record,client,result);
+        if(status==kIOReturnSuccess && nits)tb710fu_backlight_submit_native(nits);
+        return status;
+    }
+""" + anchor, 1)
 
     # pl43: IOMobileFramebufferLegacy::start() only runs IOService::start(); the
     # platform subclass that normally supplies the panel is the sole caller of

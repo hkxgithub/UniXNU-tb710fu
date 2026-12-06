@@ -600,31 +600,47 @@ typedef struct {
     int failAtStep;        /* -1: answer everything */
     uint32_t failStatus;
     int mapHandle;
+    uint32_t appsDomain, dspDomain;
 } FakeApm;
 
 static int apmAnswer(FakeApm *apm, const uint8_t *packet, uint32_t bytes)
 {
     Tb710fuGprPacket request;
     if (tb710fu_gpr_decode(packet, bytes, &request) != Tb710fuGprOk) return -1;
+    CHECK_EQ(request.src_domain, apm->appsDomain, "command source is the configured APPS domain");
+    CHECK_EQ(request.dst_domain, apm->dspDomain, "command destination is the configured DSP domain");
+    CHECK_EQ(request.src_port, TB710FU_GPR_PORT_APM, "command uses the host APM port");
     Tb710fuGpr gpr;
-    tb710fu_gpr_init(&gpr, TB710FU_GPR_DOMAIN_APPS, TB710FU_GPR_DOMAIN_ADSP, 1);
+    tb710fu_gpr_init(&gpr, request.dst_domain, request.src_domain, request.dst_port);
     gpr.next_token = request.token - 1;   /* answer with the same token */
-    uint8_t reply[64];
+    uint8_t reply[96];
     uint32_t replyBytes = 0;
     uint32_t token = 0;
 
-    /* The step decides the answer shape, but the opcode is what the simulated DSP sees. */
-    if (request.opcode == TB710FU_GPR_OP_APM_GET_SPF_STATE) {
+    /* SPF readiness and mapping have dedicated responses even if APM sends an ACK first. */
+    if (apm->graph.step == Tb710fuGraphSpfProbe || apm->graph.step == Tb710fuGraphMap) {
+        const uint32_t status[2] = {request.opcode, 0};
+        const uint32_t size = tb710fu_gpr_encode(&gpr, reply, sizeof reply, 1,
+                                                 TB710FU_GPR_OP_BASIC_RESULT, status, sizeof status, &token);
+        CHECK_EQ(tb710fu_graph_packet(&apm->graph, reply, size), 0, "a basic ACK cannot complete SPF or map");
+        CHECK_EQ(apm->graph.waiting, 1, "the dedicated response must still arrive");
+        gpr.next_token = request.token - 1;
+    }
+    if (apm->graph.step == Tb710fuGraphSpfProbe) {
+        CHECK_EQ(request.opcode, TB710FU_GPR_OP_APM_GET_SPF_STATE, "SPF state request opcode");
         const uint32_t state[1] = {apm->failAtStep == Tb710fuGraphSpfProbe ? 0u : 1u};
         replyBytes = tb710fu_gpr_encode(&gpr, reply, sizeof reply, 1, TB710FU_GPR_OP_APM_SPF_STATE, state, 4, &token);
     } else if (request.opcode == TB710FU_AR_OP_MEM_MAP) {
         const uint32_t handle[1] = {(uint32_t)apm->mapHandle};
         replyBytes = tb710fu_gpr_encode(&gpr, reply, sizeof reply, 1, TB710FU_AR_OP_MEM_MAP_DONE, handle, 4, &token);
-    } else if (request.opcode == TB710FU_AR_OP_WRITE || request.opcode == TB710FU_AR_OP_READ) {
-        const uint32_t done[4] = {0u, 0u, (uint32_t)apm->mapHandle, 0u};
-        replyBytes = tb710fu_gpr_encode(&gpr, reply, sizeof reply, 1,
-                                        request.opcode == TB710FU_AR_OP_WRITE ? TB710FU_AR_OP_WRITE_DONE
-                                                                              : TB710FU_AR_OP_READ_DONE,
+    } else if (request.opcode == TB710FU_AR_OP_WRITE) {
+        const uint32_t done[4] = {0x80001000u, 0u, (uint32_t)apm->mapHandle, 0u};
+        replyBytes = tb710fu_gpr_encode(&gpr, reply, sizeof reply, 1, TB710FU_AR_OP_WRITE_DONE,
+                                        done, sizeof done, &token);
+    } else if (request.opcode == TB710FU_AR_OP_READ) {
+        const uint32_t done[15] = {0u, 0x80002000u, 0u, (uint32_t)apm->mapHandle,
+                                  TB710FU_AUDIO_CHUNK_BYTES, 0u};
+        replyBytes = tb710fu_gpr_encode(&gpr, reply, sizeof reply, 1, TB710FU_AR_OP_READ_DONE,
                                         done, sizeof done, &token);
     } else {
         /* Only the step the test names refuses; every other command succeeds. */
@@ -658,11 +674,15 @@ static int sentNowhere(void *context, const uint8_t *packet, uint32_t bytes)
 
 static void testEngine(void)
 {
-    for (int map = 0; map <= 1; ++map) {
+    for (int mode = 0; mode < 4; ++mode) {
+        const int map = mode & 1;
+        const int capture = mode >> 1;
         FakeApm apm;
         memset(&apm, 0, sizeof apm);
         apm.failAtStep = -1;
         apm.mapHandle = 0x5150;
+        apm.appsDomain = capture ? 7u : TB710FU_GPR_DOMAIN_APPS;
+        apm.dspDomain = capture ? 8u : TB710FU_GPR_DOMAIN_ADSP;
         Tb710fuAudioPort port = {apmSend, &apm};
         Tb710fuGraphConfig config;
         memset(&config, 0, sizeof config);
@@ -682,7 +702,9 @@ static void testEngine(void)
         config.mic.lpaif = 1;
         config.mic.codec_dma_index = 4;
         config.mic.channel_mask = 0x3;
-        config.open_capture = 1;
+        config.gpr_src_domain = apm.appsDomain;
+        config.gpr_dst_domain = apm.dspDomain;
+        config.open_capture = capture;
         config.map_buffer = map;
         config.buffer_address = 0x80000000ull;
         config.buffer_bytes = 0x4000;
@@ -695,7 +717,7 @@ static void testEngine(void)
         }
         CHECK_EQ(result, 1, "%s: the sequence reached running", map ? "with the buffer mapped" : "without a buffer");
         CHECK_EQ(apm.graph.step, Tb710fuGraphRunning, "step is running");
-        CHECK_EQ(apm.graph.answers, map ? 19u : 18u, "one answer per step");
+        CHECK_EQ(apm.graph.answers, 10u + (capture ? 8u : 0u) + (map ? 1u : 0u), "one answer per requested step");
         CHECK_EQ(apm.graph.failures, 0, "no failures");
         if (map) {
             CHECK_EQ(apm.graph.handle, 0x5150u, "the map handle is kept");
@@ -703,7 +725,7 @@ static void testEngine(void)
         } else {
             CHECK_EQ(apm.graph.state, Tb710fuAudioGraphOpen, "state is graph open");
         }
-        /* Data completions after running are counted but must not move the sequence. */
+        /* A completion with no outstanding transfer does not acknowledge a chunk. */
         Tb710fuGpr gpr;
         tb710fu_gpr_init(&gpr, TB710FU_GPR_DOMAIN_APPS, TB710FU_GPR_DOMAIN_ADSP, 1);
         gpr.next_token = apm.graph.gpr.next_token - 1;
@@ -717,15 +739,59 @@ static void testEngine(void)
         CHECK_EQ(tb710fu_graph_packet(&apm.graph, reply, replyBytes), 0,
                  "a completion outside a command in flight is absorbed");
         CHECK_EQ(apm.graph.step, Tb710fuGraphRunning, "and does not advance the sequence");
-        CHECK_EQ(apm.graph.write_done, 1, "counted");
+        CHECK_EQ(apm.graph.write_done, 0, "a stale completion is not counted");
 
         if (map) {
             CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x1000, 0x1000, 5000), 0, "a chunk goes out");
             CHECK_EQ(apm.graph.write_started, 1, "write started");
-            CHECK_EQ(tb710fu_graph_read(&apm.graph, 0x2000, 0x1000, 5000), 0, "a capture chunk is asked for");
-            CHECK_EQ(apm.graph.read_started, 1, "read started");
+            CHECK_EQ(tb710fu_graph_read(&apm.graph, 0x2000, 0x1000, 5000), capture ? 0 : -1,
+                     "capture I/O is available only with a capture graph");
+            CHECK_EQ(apm.graph.read_started, capture, "read starts only with capture enabled");
+            CHECK_EQ(apm.graph.read_done, capture, "DSP read completion is parsed and accepted");
+            CHECK_EQ(apm.graph.waiting, 0, "no command remains in flight");
+            int accepted = 0;
+            apm.graph.port = (Tb710fuAudioPort){sentNowhere, &accepted};
+            CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x3800, 0x1000, 6000), -1,
+                     "a chunk must fit in the mapped region");
+            CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x1000, 0x1000, 6000), 0, "one write is queued");
+            const uint32_t in_flight = apm.graph.token;
+            CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x2000, 0x1000, 6001), 1, "second write waits");
+            if (capture)
+                CHECK_EQ(tb710fu_graph_read(&apm.graph, 0x2000, 0x1000, 6001), 1, "read waits for the write");
+            CHECK_EQ(accepted, 1, "no other transfer reached the DSP");
+            CHECK_EQ(apm.graph.token, in_flight, "busy submissions preserve the token");
+
+            gpr.next_token = in_flight - 1;
+            uint32_t completion[4] = {0x80002000u, 0u, 0x5150u, 0u};
+            uint32_t length = tb710fu_gpr_encode(&gpr, reply, sizeof reply, 1, TB710FU_AR_OP_WRITE_DONE,
+                                                completion, sizeof completion, NULL);
+            CHECK_EQ(tb710fu_graph_packet(&apm.graph, reply, length), 0, "wrong address does not complete");
+            CHECK_EQ(apm.graph.waiting, 1, "the DSP still owns the chunk");
+            completion[0] = 0x80001000u;
+            gpr.next_token = in_flight - 1;
+            length = tb710fu_gpr_encode(&gpr, reply, sizeof reply, 1, TB710FU_AR_OP_WRITE_DONE,
+                                        completion, sizeof completion, NULL);
+            CHECK_EQ(tb710fu_graph_packet(&apm.graph, reply, length), 1, "matching write completes");
+            CHECK_EQ(apm.graph.waiting, 0, "matching completion releases the chunk");
+            CHECK_EQ(apm.graph.write_done, 2, "only matching completions are counted");
+            const Tb710fuAudioGraph running = apm.graph;
+            CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x1000, 0x1000, 7000), 0, "queue a write that will time out");
+            CHECK_EQ(tb710fu_graph_timeout(&apm.graph, 300000), 1, "timed-out DMA cannot be reused");
+            CHECK_EQ(tb710fu_graph_pump(&apm.graph, 300000), -1, "timeout stops the stream");
+            CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x1000, 0x1000, 300000), -1, "write cannot reuse the chunk");
+            CHECK_EQ(accepted, 2, "a timed-out write is not retried");
+
+            apm.graph = running;
+            CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x1000, 0x1000, 500000), 0, "test a refused write");
+            completion[3] = 0x42u;
+            gpr.next_token = apm.graph.token - 1;
+            length = tb710fu_gpr_encode(&gpr, reply, sizeof reply, 1, TB710FU_AR_OP_WRITE_DONE,
+                                        completion, sizeof completion, NULL);
+            CHECK_EQ(tb710fu_graph_packet(&apm.graph, reply, length), -1, "DSP refused the write");
+            CHECK_EQ(apm.graph.last_status, 0x42u, "keep the DSP error code");
         }
-        printf("ok   engine: %s sequence, data completions, chunk commands\n", map ? "mapped" : "unmapped");
+        printf("ok   engine: %s, %s, GPR routes and data completions\n",
+               map ? "mapped" : "unmapped", capture ? "playback and capture" : "playback only");
     }
 
     /* A refusal at a step stops there. */
@@ -733,11 +799,15 @@ static void testEngine(void)
     memset(&apm, 0, sizeof apm);
     apm.failAtStep = Tb710fuGraphSpeakerCfg;
     apm.failStatus = 0x4;
+    apm.appsDomain = TB710FU_GPR_DOMAIN_APPS;
+    apm.dspDomain = TB710FU_GPR_DOMAIN_ADSP;
     Tb710fuAudioPort port = {apmSend, &apm};
     Tb710fuGraphConfig config;
     memset(&config, 0, sizeof config);
     config.speaker = (Tb710fuFormat){48000, 32, 4};
     config.capture = (Tb710fuFormat){48000, 16, 2};
+    config.gpr_src_domain = apm.appsDomain;
+    config.gpr_dst_domain = apm.dspDomain;
     tb710fu_graph_init(&apm.graph, &port, &config);
     uint32_t steps = 0;
     int result = 0;
