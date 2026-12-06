@@ -82,6 +82,8 @@ extern void tb710fu_backlight_report(void)
     __attribute__((weak_import));
 extern void tb710fu_battery_report(void)
     __attribute__((weak_import));
+extern void tb710fu_adsp_report(void)
+    __attribute__((weak_import));
 extern unsigned armcpu_stats_row(unsigned index, char *row, unsigned size)
     __attribute__((weak_import));
 extern void tb710fu_wifi_cdc_command(const char *arg)
@@ -411,7 +413,13 @@ static int cdc_power_rails(struct tb710fu_cdc_xnu *x)
                             4u, 4u, 1, 4u)) ok = 0;
     if (ok && !cdc_bcm_vote(x, &layout, db, "MC0", 240000u, 700000u,
                             4u, 4u, 0, 8u)) ok = 0;
-    if (tcs_locked) cdc_tcs_unlock();
+    if (tcs_locked) {
+        // Clear TCS 2 IRQ enable after one-time USB rail bring-up so the shared
+        // APPS RSC SPI 5 line is not left armed for subsequent polling voters.
+        const unsigned irq_offset = 0xd00u + layout.irq_enable;
+        cdc_write(x->rsc, irq_offset, cdc_read(x->rsc, irq_offset) & ~(1u << 2));
+        cdc_tcs_unlock();
+    }
     IOFreeData(db, TB710FU_USB_CMD_DB_BYTES);
     if (!ok) {
         cdc_refuse("rpmh-vote");
@@ -1030,6 +1038,7 @@ static void cdc_exec_pending_cmd(void)
     } else if (cmd == 20u) {
         if (tb710fu_battery_report) tb710fu_battery_report();
         else cdc_log("TB710FU SHELL: power unavailable\n");
+        if (tb710fu_adsp_report) tb710fu_adsp_report();
         return;
     } else if (cmd == 21u) {
         if (!armcpu_stats_row) {

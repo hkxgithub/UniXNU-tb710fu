@@ -90,10 +90,9 @@ constexpr uint32_t kSustainedAvgPm = 500u;
 constexpr uint32_t kHotBusyPm = 800u;
 constexpr unsigned kHotSustainTicks = 6u;
 // Ceiling for DDR when the window is not "really loaded": one background core
-// cannot consume the full LPDDR5X tier, and level 7 still leaves >12 GB/s.
-// Raising this to kDdrLevels - 2u (level 8) or kDdrLevels - 1u (level 9) is the
-// single-constant rollback for the DDR part of this change.
-constexpr unsigned kTopCeilDdr = kDdrLevels - 3u;
+// cannot consume the full LPDDR5X tier, and level 5 (8.2 GB/s) keeps ACV
+// perfmode off (< 10.69 GB/s) on an idle desktop. Framing bypasses this cap.
+constexpr unsigned kTopCeilDdr = kDdrLevels - 5u;
 // Deep-idle polling: below this rate for kDeepIdleTicks windows the governor
 // may sleep kDeepIdleSleepMs instead of 16 ms. Kept at 24 ms so a touch-induced
 // load spike is still seen within roughly one frame.
@@ -320,7 +319,9 @@ bool sendCpuDdrVote(unsigned level) {
     n = qcom_rpmh_finish(&layout, kOwnedTcs, ops, 32u);
     for (unsigned i = 0; i < n; ++i) wr32(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
     wr32(gDdr.rscVa, own + layout.wait_for_cmpl, 0u);
-    wr32(gDdr.rscVa, kRscTcs, (rd32(gDdr.rscVa, kRscTcs) & ~bit) | (irqEn & bit));
+    // Always clear our TCS IRQ enable bit after polling finishes so we never
+    // leave TCS 2 armed on the shared APPS RSC GIC SPI 5 line.
+    wr32(gDdr.rscVa, kRscTcs, rd32(gDdr.rscVa, kRscTcs) & ~bit);
 
     if (done) {
         gDdr.curLevel = level;
@@ -572,7 +573,7 @@ void governorThread(void *, wait_result_t) {
         uint64_t sumBusy = 0;
         for (unsigned d = 0; d < kDomains; ++d) sumBusy += busy[d];
         const uint32_t avgBusy = static_cast<uint32_t>(sumBusy / kDomains);
-        if (maxPBusy >= kHotBusyPm) {
+        if ((framing || touchBoost) && maxPBusy >= kHotBusyPm) {
             if (hotTicks < kHotSustainTicks) ++hotTicks;
         } else {
             hotTicks = 0;
