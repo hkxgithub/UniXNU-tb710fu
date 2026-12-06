@@ -1057,11 +1057,17 @@ void btWorker(void *, wait_result_t)
         uint64_t h = 0xcbf29ce484222325ull;
         for (unsigned i = 0; i < 8; ++i) h = (h ^ ((seed >> (8 * i)) & 0xffu)) * 0x100000001b3ull;
         for (unsigned i = 0; i < 6; ++i) btAddr[i] = (uint8_t)(h >> (8 * i));
+        /* btAddr is big-endian (Apple local-mac-address order): byte 0 is OUI MSB (unicast + LAA).
+         * tb_bt_qca_write_bdaddr() expects HCI little-endian order (matching Read_BD_ADDR) and swaps
+         * to big-endian on the wire for QCA 0xFC14, so pass reversed bytes here so the controller's
+         * over-the-air BD_ADDR matches local-mac-address and never sets the multicast bit. */
         btAddr[0] = (uint8_t)((btAddr[0] & 0xfeu) | 0x02u);
-        if (tb_bt_qca_write_bdaddr(&kQcaIo, btAddr) == 0 &&
+        uint8_t btAddrLe[6];
+        for (unsigned i = 0; i < 6; ++i) btAddrLe[i] = btAddr[5u - i];
+        if (tb_bt_qca_write_bdaddr(&kQcaIo, btAddrLe) == 0 &&
             tb_bt_qca_read_bdaddr(&kQcaIo, gBdAddr) == 0) {
             btprintf("bd addr programmed %02x:%02x:%02x:%02x:%02x:%02x\n",
-                     gBdAddr[0], gBdAddr[1], gBdAddr[2], gBdAddr[3], gBdAddr[4], gBdAddr[5]);
+                     gBdAddr[5], gBdAddr[4], gBdAddr[3], gBdAddr[2], gBdAddr[1], gBdAddr[0]);
         }
     }
 
