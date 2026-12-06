@@ -1796,41 +1796,41 @@ void dcvsWorker(void *, wait_result_t)
         const unsigned pct = ok ? static_cast<unsigned>((busy * 100u) / ns) : 0u;
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);
 
-        /* Match caihong PadA750Dcvs: keep active 3K@120Hz compositing >= 578 MHz (lvl 6),
-         * instant boost to ceiling on active display swap, drop to 231 MHz only when truly idle (< 3%). */
+        /* Proportional DCVS scaling across the 12 OPP levels (231..903 MHz):
+         * avoid slamming to 903 MHz on light desktop/UI activity (>=3% busy) while
+         * still ramping smoothly for window drags (366-578 MHz) and heavy 3D (903 MHz). */
         const bool extended = (stockDvfs == 1u && ceiling == kTop);
-        const bool displayBound = extended && ok && pct >= 3u && fenceAgeNs <= 200000000ull;
-        const unsigned activeFloor = extended ? 6u : 1u;
+        const unsigned uiFloor = (extended && ok && fenceAgeNs <= 200000000ull) ? 3u : 1u;
         unsigned target = level;
         if (cooling) {
             target = 1u;
             quietNs = 0;
-        } else if (pct >= 40u || displayBound) {
+        } else if (pct >= 75u) {
             target = ceiling;
             quietNs = 0;
-        } else if (pct >= 25u && level < ceiling) {
-            target = (level + 3u <= ceiling) ? level + 3u : ceiling;
+        } else if (pct >= 50u) {
+            const unsigned step = (level + 2u <= ceiling) ? level + 2u : ceiling;
+            target = (extended && step < 6u) ? 6u : step;
             quietNs = 0;
-        } else if (pct < 3u) {
+        } else if (pct >= 30u) {
+            const unsigned step = (level + 1u <= ceiling) ? level + 1u : ceiling;
+            target = (extended && step < 4u) ? 4u : step;
+            quietNs = 0;
+        } else if (pct >= 12u) {
+            if (level < uiFloor) target = uiFloor;
+            quietNs = 0;
+        } else if (pct >= 3u) {
             quietNs += ns;
-            if (quietNs >= 400000000ull) {
+            if (quietNs >= 250000000ull) {
+                target = (level > 1u) ? level - 1u : 1u;
+                quietNs = 0;
+            }
+        } else {
+            quietNs += ns;
+            if (quietNs >= 200000000ull) {
                 target = 1u;
                 quietNs = 0;
             }
-        } else if (pct < 20u) {
-            if (level < activeFloor) {
-                target = activeFloor;
-                quietNs = 0;
-            } else {
-                quietNs += ns;
-                if (quietNs >= 400000000ull) {
-                    target = (level > activeFloor) ? level - 1u : activeFloor;
-                    quietNs = 0;
-                }
-            }
-        } else {
-            if (level < activeFloor) target = activeFloor;
-            quietNs = 0;
         }
         if (!cooling && extended && ok && temp > kResumeTemp) {
             const unsigned headroom = static_cast<unsigned>(kCoolTemp - temp);
