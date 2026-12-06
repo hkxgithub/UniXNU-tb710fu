@@ -144,22 +144,21 @@ int Tb710fuAudioGeniChannel::read(uint8_t address, const uint8_t *command, uint3
     return 0;
 }
 
-// The amplifier's register convention: 16-bit register address, 16-bit value, most significant
-// byte first on the wire (the AW88xx family's I2C register format; the ACF's pairs are 16-bit
-// little-endian values in the file, this is the wire order).
+// Awinic AW88461 I2C wire convention (hardware-verified on 0x34/0x35 returning chip ID 0x2308):
+// 8-bit register address (1 byte) followed by 16-bit big-endian register value (2 bytes).
 static int ampWrite(void *context, uint16_t address, uint16_t value)
 {
     Tb710fuAudioGeniChannel *channel = static_cast<Tb710fuAudioGeniChannel *>(context);
-    const uint8_t bytes[4] = {(uint8_t)(address >> 8), (uint8_t)address, (uint8_t)(value >> 8), (uint8_t)value};
-    return channel->write(channel->geni.address, bytes, 4);
+    const uint8_t bytes[3] = {(uint8_t)(address & 0xffu), (uint8_t)(value >> 8), (uint8_t)(value & 0xffu)};
+    return channel->write(channel->geni.address, bytes, 3);
 }
 
 static int ampRead(void *context, uint16_t address, uint16_t *value)
 {
     Tb710fuAudioGeniChannel *channel = static_cast<Tb710fuAudioGeniChannel *>(context);
-    const uint8_t command[2] = {(uint8_t)(address >> 8), (uint8_t)address};
+    const uint8_t command[1] = {(uint8_t)(address & 0xffu)};
     uint8_t bytes[2] = {0, 0};
-    if (channel->read(channel->geni.address, command, 2, bytes, 2)) return -1;
+    if (channel->read(channel->geni.address, command, 1, bytes, 2)) return -1;
     *value = (uint16_t)((uint16_t)bytes[0] << 8 | bytes[1]);
     return 0;
 }
