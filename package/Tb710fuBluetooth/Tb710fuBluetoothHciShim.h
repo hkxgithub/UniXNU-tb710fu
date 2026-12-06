@@ -235,6 +235,9 @@ struct Tb710fuBtVscShim {
         } else if (event == 0x0eu && len >= 13u && ev[4] == 0x09u && ev[5] == 0x10u) {
             printf("TB710FU BT: Read_BD_ADDR status=0x%02x addr=%02x:%02x:%02x:%02x:%02x:%02x\n",
                    ev[6], ev[12], ev[11], ev[10], ev[9], ev[8], ev[7]);
+        } else if (event == 0x0eu && len >= 7u && ev[5] == 0x0cu &&
+                   (ev[4] == 0x1au || ev[4] == 0x1cu || ev[4] == 0x47u)) {
+            printf("TB710FU BT: CC op=0x0c%02x status=0x%02x\n", ev[4], ev[6]);
         } else if (event == 0x17u && len >= 9u) {
             printf("TB710FU BT: link key request peer=%02x:%02x:%02x:%02x:%02x:%02x\n",
                    ev[8], ev[7], ev[6], ev[5], ev[4], ev[3]);

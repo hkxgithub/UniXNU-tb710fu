@@ -1798,10 +1798,10 @@ void dcvsWorker(void *, wait_result_t)
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);
 
         /* Proportional DCVS scaling across the 12 OPP levels (231..903 MHz):
-         * avoid slamming to 903 MHz on light desktop/UI activity (>=3% busy) while
-         * still ramping smoothly for window drags (422-578 MHz) and heavy 3D (903 MHz). */
+         * stay at 231 MHz (100 ms backoff) when idle, but jump promptly to 500-720 MHz
+         * during active window drags/animations so 2944x1840 compositing meets 8.33 ms. */
         const bool extended = (stockDvfs == 1u && ceiling == kTop);
-        const unsigned uiFloor = (extended && ok && fenceAgeNs <= 200000000ull) ? 4u : 1u;
+        const unsigned uiFloor = (extended && ok && fenceAgeNs <= 200000000ull) ? 5u : 1u;
         idleSleepMs = (level == 1u && !cooling && pct < 3u && fenceAgeNs >= 500000000ull)
                           ? 100u
                           : ((stockDvfs == 1u) ? 16u : 32u);
@@ -1809,18 +1809,18 @@ void dcvsWorker(void *, wait_result_t)
         if (cooling) {
             target = 1u;
             quietNs = 0;
-        } else if (pct >= 75u) {
+        } else if (pct >= 60u) {
             target = ceiling;
             quietNs = 0;
-        } else if (pct >= 50u) {
+        } else if (pct >= 35u) {
+            const unsigned step = (level + 3u <= ceiling) ? level + 3u : ceiling;
+            target = (extended && step < 9u) ? 9u : step;
+            quietNs = 0;
+        } else if (pct >= 18u) {
             const unsigned step = (level + 2u <= ceiling) ? level + 2u : ceiling;
-            target = (extended && step < 6u) ? 6u : step;
+            target = (extended && step < 7u) ? 7u : step;
             quietNs = 0;
-        } else if (pct >= 30u) {
-            const unsigned step = (level + 1u <= ceiling) ? level + 1u : ceiling;
-            target = (extended && step < 4u) ? 4u : step;
-            quietNs = 0;
-        } else if (pct >= 12u) {
+        } else if (pct >= 8u) {
             if (level < uiFloor) target = uiFloor;
             quietNs = 0;
         } else if (pct >= 3u) {

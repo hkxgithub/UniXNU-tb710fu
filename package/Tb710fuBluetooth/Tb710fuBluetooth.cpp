@@ -600,6 +600,40 @@ bool stageFirmware()
         IOFreeData(nvm, nvmSize);
         return failStage(3, -EILSEQ);
     }
+    /* Program the deterministic unicast BD_ADDR directly into NVM Tag 2 (TB_BT_QCA_TAG_BD_ADDR)
+     * before downloading hmtnv20.bin so WCN7850's baseband Page Scan correlator boots with the
+     * real host address instead of the placeholder ad:5a:00:00:00:00. */
+    {
+        uint64_t seed = 0x5442373130425400ull;
+        IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+        if (chosen) {
+            OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
+            if (id && id->getLength() >= sizeof(seed)) memcpy(&seed, id->getBytesNoCopy(), sizeof(seed));
+            chosen->release();
+        }
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (unsigned i = 0; i < 8; ++i) h = (h ^ ((seed >> (8 * i)) & 0xffu)) * 0x100000001b3ull;
+        uint8_t addrBe[6];
+        for (unsigned i = 0; i < 6; ++i) addrBe[i] = (uint8_t)(h >> (8 * i));
+        addrBe[0] = (uint8_t)((addrBe[0] & 0xfeu) | 0x02u);
+        uint8_t addrLe[6];
+        for (unsigned i = 0; i < 6; ++i) addrLe[i] = addrBe[5u - i];
+        const uint32_t tlvLen = (uint32_t)nvm[1] | ((uint32_t)nvm[2] << 8) | ((uint32_t)nvm[3] << 16);
+        const uint32_t end = (4u + tlvLen <= nvmSize) ? (4u + tlvLen) : nvmSize;
+        uint32_t off = 4u;
+        while (off + 12u <= end) {
+            const uint16_t tid = (uint16_t)nvm[off] | ((uint16_t)nvm[off + 1u] << 8);
+            const uint16_t tlen = (uint16_t)nvm[off + 2u] | ((uint16_t)nvm[off + 3u] << 8);
+            if (off + 12u + tlen > end) break;
+            if (tid == TB_BT_QCA_TAG_BD_ADDR && tlen == 6u) {
+                memcpy(nvm + off + 12u, addrLe, 6u);
+                btprintf("nvm tag2 bdaddr patched %02x:%02x:%02x:%02x:%02x:%02x\n",
+                         addrBe[0], addrBe[1], addrBe[2], addrBe[3], addrBe[4], addrBe[5]);
+                break;
+            }
+            off += 12u + tlen;
+        }
+    }
     native_tb710fu_bt_stats[17] = (int32_t)nvmInfo.tags;
     btprintf("nvm %s %u bytes tags %u (hci %u, deep-sleep %u, bdaddr %u) baud code %u\n", TB_BT_FW_NVM_NAME,
              (unsigned)nvmSize, (unsigned)nvmInfo.tags, (unsigned)nvmInfo.tag_hci,
@@ -1043,10 +1077,12 @@ void btWorker(void *, wait_result_t)
     }
 
     /* bt=4: expose native macOS /dev/cu.BLTH serial HCI + /arm-io/bluetooth IOService
-     * (matching SM8650 caihong PadBluetooth.cpp:407-431) so macOS bluetoothd & System Settings work. */
+     * (matching SM8650 caihong PadBluetooth.cpp:407-431) so macOS bluetoothd & System Settings work.
+     * gBdAddr is in HCI little-endian order (from Read_BD_ADDR); convert to big-endian for Apple
+     * local-mac-address / /chosen/mac-address-bluetooth0. */
     uint8_t btAddr[6] = {};
-    memcpy(btAddr, gBdAddr, 6);
-    if ((btAddr[0] & 1u) || (btAddr[2] == 0 && btAddr[3] == 0 && btAddr[4] == 0 && btAddr[5] == 0)) {
+    for (unsigned i = 0; i < 6; ++i) btAddr[i] = gBdAddr[5u - i];
+    if ((btAddr[0] & 1u) || (btAddr[0] == 0 && btAddr[1] == 0 && btAddr[2] == 0 && btAddr[3] == 0)) {
         uint64_t seed = 0x5442373130425400ull;
         IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
         if (chosen) {
