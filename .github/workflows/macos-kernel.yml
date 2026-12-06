@@ -36,6 +36,13 @@ jobs:
           ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
           path: .work/UniXNU
           persist-credentials: false
+      - name: Check out the pinned official Adreno740 R16 driver
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/Adreno740
+          ref: a8a41de8c65c903887083ad7e02ef2b69ab8cbde
+          path: .work/Adreno740
+          persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.13'

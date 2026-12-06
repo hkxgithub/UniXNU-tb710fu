@@ -38,7 +38,8 @@ def check_generated_display():
         '"Presentation_time","Presentation_delta","Requested_presentation"',
         'native_legacy_relbufinfo_notify_dispatch(this,swapID,absTs,absTs)',
         'tb710fu_period_observe(&periodEst,latchNow,lastConfirmedLatchAbs,vsyncInterval)',
-        'tb710fu_a750_arm_display_watch(fenceTarget)',
+        'native_adreno_surface_fence(slot->physical,slot->midPhysical,slot->lastPhysical,&sfi)',
+        'native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf)',
         'if(gopDirectPipeline)tryStageNext();',
         'if(stagedReady)flipStagedNow();',
         't[6]=(uint8_t)(0x80u|aspect);',
@@ -76,7 +77,8 @@ def check_generated_display():
         'const bool directScanout=',
         '!directScanout && !native_legacy_prepare_scanout()',
         'if(directScanout) {',
-        'if(!gpuWrote(request)) {transferred=true;return;}',
+        'const int slot=directSlot(surface,memory);',
+        'if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr)) {transferred=true;return;}',
         'flip(planeIova,uint32_t(sourceStride))',
     )
     index = 0

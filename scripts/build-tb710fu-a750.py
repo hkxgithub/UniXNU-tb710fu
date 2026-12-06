@@ -27,6 +27,7 @@ import sys
 import tempfile
 
 TARGET = 'arm64e-apple-ios27.0'
+ADRENO740_COMMIT = 'a8a41de8c65c903887083ad7e02ef2b69ab8cbde'
 FORBIDDEN_SYMBOLS = (
     'metal2vulkan',
     'libvulkan_freedreno',
@@ -36,6 +37,10 @@ FORBIDDEN_SYMBOLS = (
 )
 REQUIRED_SYMBOLS = (
     '_native_adreno_publish',
+    '_native_adreno_surface_fence',
+    '_native_adreno_register_display_wake',
+    '_native_adreno_arm_display_watch',
+    '_native_adreno_disarm_display_watch',
     '__ZN14AGXAccelerator10gMetaClassE',
     '_native_adreno_accelerator_allocate',
     '_tb710fu_a750_prepare_firmware',
@@ -132,10 +137,12 @@ def build_compile_cmd(record: dict, source: Path, dest: Path, includes: list, ex
     return cmd
 
 
-def ensure_symlink(link: Path, target: Path) -> None:
+def ensure_symlink(link: Path, target: Path, replace: bool = False) -> None:
     if link.is_symlink() and link.resolve() == target.resolve():
         return
-    if link.exists() or link.is_symlink():
+    if link.is_symlink() and replace:
+        link.unlink()
+    elif link.exists() or link.is_symlink():
         raise SystemExit(f'Unexpected existing path at symlink target: {link}')
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(target, target_is_directory=True)
@@ -178,14 +185,25 @@ def main() -> None:
     smmu = framework / 'kits/ArmSmmu4K'
     fw_kit = framework / 'kits/AdrenoFirmware'
     pm4 = framework / 'kits/AdrenoPM4'
-    adreno = framework / 'drivers/Adreno740'
+    adreno_override = device / '.work/Adreno740'
+    if adreno_override.is_dir():
+        actual_adreno = revision(adreno_override)
+        if actual_adreno != ADRENO740_COMMIT:
+            raise SystemExit(
+                f'Adreno740 override revision {actual_adreno[:12]} != pinned {ADRENO740_COMMIT[:12]}'
+            )
+        adreno = adreno_override
+        submodules['drivers/Adreno740'] = actual_adreno
+        print(f'Using pinned UniXNU/Adreno740 R16 override ({actual_adreno[:12]})', flush=True)
+    else:
+        adreno = framework / 'drivers/Adreno740'
     out = tree / 'build/tb710fu-a750'
     out.mkdir(parents=True, exist_ok=True)
     archive = out / 'libTb710fuA750.a'
     archive.unlink(missing_ok=True)
 
     # 1. Build official staged AGXAccelerator against macOS 27.3 26C5035r IOAccelerator ABI.
-    ensure_symlink(tree / 'drivers/Adreno740', framework / 'drivers/Adreno740')
+    ensure_symlink(tree / 'drivers/Adreno740', adreno, replace=True)
     ensure_symlink(tree / 'drivers/AdrenoMetal', framework / 'drivers/AdrenoMetal')
     plan_src = framework / 'scripts/data/ioaccelerator-base-abi-26C5035r.json'
     plan_dst = tree / 'build/gpu-analysis/ioaccelerator-base-abi-26C5035r.json'

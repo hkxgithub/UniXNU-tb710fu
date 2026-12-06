@@ -440,6 +440,7 @@ extern volatile uint64_t native_legacy_c2_stats[8];
 extern volatile uint32_t native_legacy_scan_return[3];
 extern volatile uint32_t native_legacy_frame_lag[8];
 extern volatile uint64_t native_legacy_pipe_stats[8];
+extern volatile uint64_t native_legacy_e1_stats[8];
 }
 
 extern "C" bool native_legacy_pages_uncached(const uint64_t *pages4k, unsigned count)
@@ -1585,6 +1586,11 @@ extern "C" void tb710fu_gop_display_report(void)
            (unsigned long long)native_legacy_pipe_stats[2], (unsigned long long)native_legacy_pipe_stats[3],
            (unsigned long long)native_legacy_pipe_stats[4], (unsigned long long)native_legacy_pipe_stats[5],
            (unsigned long long)native_legacy_pipe_stats[6], (unsigned long long)native_legacy_pipe_stats[7]);
+    printf("TB710FU GopDisplay: e1 q=%llu r0=%llu r1=%llu clean=%llu fb=%llu early=%llu saved=%llu max=%llu\n",
+           (unsigned long long)native_legacy_e1_stats[0], (unsigned long long)native_legacy_e1_stats[1],
+           (unsigned long long)native_legacy_e1_stats[2], (unsigned long long)native_legacy_e1_stats[3],
+           (unsigned long long)native_legacy_e1_stats[4], (unsigned long long)native_legacy_e1_stats[5],
+           (unsigned long long)native_legacy_e1_stats[6], (unsigned long long)native_legacy_e1_stats[7]);
     /* Whether prepare_scanout() is actually pacing the copy. counters holds the two INTF frame
      * values it last saw: if they never differ, the window it reads is not the one this display
      * advances, and the wait has switched itself off (disabled=1). */
@@ -1932,18 +1938,31 @@ extern "C" void native_gpu_trace_record(uint32_t event, uint32_t pid, const uint
     (void)count;
 }
 
-extern "C" void tb710fu_a750_register_display_wake(void (*cb)(void *), void *ctx)
+extern "C" bool native_adreno_surface_fence(uint64_t first_pa, uint64_t mid_pa, uint64_t last_pa, void *info)
+{
+    (void)first_pa;
+    (void)mid_pa;
+    (void)last_pa;
+    (void)info;
+    return false;
+}
+
+extern "C" void native_adreno_register_display_wake(void (*cb)(void *), void *ctx)
 {
     (void)cb;
     (void)ctx;
 }
 
-extern "C" void tb710fu_a750_arm_display_watch(uint32_t target)
+extern "C" void native_adreno_arm_display_watch(uint32_t r0Target, uint32_t r1Target,
+                                                uint32_t globalTarget, bool useSurface)
 {
-    (void)target;
+    (void)r0Target;
+    (void)r1Target;
+    (void)globalTarget;
+    (void)useSurface;
 }
 
-extern "C" void tb710fu_a750_disarm_display_watch(void)
+extern "C" void native_adreno_disarm_display_watch(void)
 {
 }
 #endif /* !XNU_TB710FU_A750 */

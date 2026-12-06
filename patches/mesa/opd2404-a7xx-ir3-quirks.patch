@@ -1,0 +1,176 @@
+diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
+index 4302b8a..669367a 100644
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -488,6 +488,23 @@ struct fd_dev_info {
+ 
+       uint32_t max_texel_buffer_range_elements;
+       uint32_t max_storage_buffer_range_bytes;
++
++      /* On some HW alias.tex may hang when predicated (i.e. between
++       * predt/predf and prede). (Upstream Mesa 84f090168c2e)
++       */
++      bool alias_predication_quirk;
++
++      /* There seems to be a HW bug where a dummy prefetch sam.s2en always
++       * reads its src2 from fiber 0. This may cause faults when fiber 0 is a
++       * helper and helpers are disabled. We work around this by keeping
++       * helpers enabled until after such sam.s2en. (Upstream Mesa 189ee82449fd)
++       */
++      bool prefetch_sam_helpers_quirk;
++
++      /* Need fake bary.f for (ei) if last input is flat. (QCTDD10204462,
++       * Upstream Mesa e582d67bc481)
++       */
++      bool flat_ei_quirk;
+    } props;
+ };
+ 
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index f74587c..d1e5e77 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -804,6 +804,10 @@ a7xx_base = GPUProps(
+         round_robin_errata = True,
+         max_texel_buffer_range_elements = 1 << 27,
+         max_storage_buffer_range_bytes = 1 << 27,
++
++        alias_predication_quirk = True,
++        prefetch_sam_helpers_quirk = True,
++        flat_ei_quirk = True,
+     )
+ 
+ a7xx_gen1 = GPUProps(
+diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
+index 8d6170f..0f787b4 100644
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -3417,4 +3417,7 @@ unsigned ir3_required_delay(struct ir3_legalize_state *state,
+                             struct ir3_compiler *compiler,
+                             struct ir3_instruction *instr);
+ 
++bool ir3_prefetch_sam_needs_helpers(struct ir3_compiler *compiler,
++                                    struct ir3_instruction *sam);
++
+ #endif /* IR3_H_ */
+diff --git a/src/freedreno/ir3/ir3_alias.c b/src/freedreno/ir3/ir3_alias.c
+index 12d6560..08d01e9 100644
+--- a/src/freedreno/ir3/ir3_alias.c
++++ b/src/freedreno/ir3/ir3_alias.c
+@@ -162,13 +162,27 @@ ir3_create_alias_tex_regs(struct ir3 *ir)
+       return false;
+ 
+    bool progress = false;
++   bool block_is_predicated = false;
+ 
+    foreach_block (block, &ir->block_list) {
+-      foreach_instr (instr, &block->instr_list) {
+-         if (supports_alias_srcs(instr)) {
+-            progress |= alias_srcs(instr);
++      /* All current HW has a limitation where alias.tex is not allowed inside a
++       * predt/predf/prede sequence. (Upstream Mesa 84f090168c2e)
++       */
++      if (!ir->compiler->info->props.alias_predication_quirk ||
++          !block_is_predicated) {
++         foreach_instr (instr, &block->instr_list) {
++            if (supports_alias_srcs(instr)) {
++               progress |= alias_srcs(instr);
++            }
+          }
+       }
++
++      /* If a block ends in pred[tf] then the subsequent block is predicated
++       * (inside a predt/predf/prede sequence).
++       */
++      struct ir3_instruction *terminator = ir3_block_get_terminator(block);
++      block_is_predicated = terminator &&
++         (terminator->opc == OPC_PREDT || terminator->opc == OPC_PREDF);
+    }
+ 
+    return progress;
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index a06d6f8..578a1a1 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -3475,6 +3475,12 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
+ 
+       make_dst_dummy(sam);
+       array_insert(ctx->block, ctx->block->keeps, sam);
++
++      if (ctx->so->type == MESA_SHADER_FRAGMENT &&
++          ir3_prefetch_sam_needs_helpers(ctx->compiler, sam)) {
++         ctx->so->need_pixlod = true;
++      }
++
+       break;
+    }
+    case nir_intrinsic_prefetch_tex_ir3: {
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+index 02c3812..09022f4 100644
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -874,7 +874,9 @@ legalize_block(struct ir3_legalize_ctx *ctx, struct ir3_block *block)
+              * results before releasing the varying memory.
+              */
+             struct ir3_instruction *last_input = n;
+-            if (n->opc == OPC_LDLV) {
++            bool need_fake_bary_f = (n->opc == OPC_LDLV) ||
++               (n->opc == OPC_FLAT_B && ctx->compiler->info->props.flat_ei_quirk);
++            if (need_fake_bary_f) {
+                struct ir3_instruction *baryf;
+ 
+                /* (ss)bary.f (ei)r63.x, 0, r0.x */
+@@ -1621,13 +1623,25 @@ dbg_expand_rpt(struct ir3 *ir)
+    }
+ }
+ 
++bool
++ir3_prefetch_sam_needs_helpers(struct ir3_compiler *compiler,
++                               struct ir3_instruction *sam)
++{
++   assert(sam->opc == OPC_SAM);
++   assert(has_dummy_dst(sam));
++
++   return compiler->info->props.prefetch_sam_helpers_quirk &&
++          (sam->flags & IR3_INSTR_S2EN);
++}
++
+ struct ir3_mark_helpers_data {
+    bool valid;
+    regmask_t needs_helpers;
+ };
+ 
+ static void
+-instr_mark_helpers(struct ir3_mark_helpers_data *bd,
++instr_mark_helpers(struct ir3_compiler *compiler,
++                   struct ir3_mark_helpers_data *bd,
+                    struct ir3_instruction *instr)
+ {
+    if (instr->flags & IR3_INSTR_NEEDS_HELPERS) {
+@@ -1668,6 +1682,17 @@ instr_mark_helpers(struct ir3_mark_helpers_data *bd,
+    case OPC_DSXPP_1:
+    case OPC_DSYPP_1: {
+       if (instr->opc == OPC_SAM && has_dummy_dst(instr)) {
++         if (ir3_prefetch_sam_needs_helpers(compiler, instr)) {
++            /* Prefetch sam.s2en erroneously reads its src2 from fiber 0. To
++             * ensure its src2 is available even when fiber 0 is a helper, we
++             * should keep helpers enabled. We could try to track src2 here but
++             * this complicates the code below. Just mark the instruction
++             * itself. Since (eq) is illegal in the preamble it will propagate
++             * to the start of the main shader anyway.
++             */
++            instr->flags |= IR3_INSTR_NEEDS_HELPERS;
++         }
++
+          /* sam requires helper invocations except for dummy prefetch
+           * instructions.
+           */
+@@ -1776,7 +1801,7 @@ mark_helpers(struct ir3_legalize_ctx *ctx, struct ir3 *ir,
+          }
+ 
+          foreach_instr_rev (instr, &block->instr_list) {
+-            instr_mark_helpers(bd, instr);
++            instr_mark_helpers(ctx->compiler, bd, instr);
+ 
+             /* We only care about the last instruction needing helpers. */
+             if (instr->flags & IR3_INSTR_NEEDS_HELPERS) {

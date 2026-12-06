@@ -362,36 +362,6 @@ volatile uint32_t gGpuIdleEvent = 0;
 volatile uint32_t gGpuIdleWaiters = 0;
 volatile uint32_t gGpuIdleWakeGen = 0;
 
-// Lock-free one-shot display fence watch (M4.8 Component C / Adreno740@e1cca22d).
-// Primary IRQ reads gGpuKernelCpu[2][1] (CP fence page +4) without locks and wakes
-// NativeLegacyDisplay's IOInterruptEventSource directly on fence retirement.
-typedef void (*DisplayWakeCb)(void *);
-DisplayWakeCb gDisplayWakeCb = nullptr;
-void *gDisplayWakeCtx = nullptr;
-volatile uint32_t gDisplayWakeArmed = 0;
-volatile uint32_t gDisplayWakeTarget = 0;
-
-inline uint32_t readHardwareCompletedFence()
-{
-    const volatile uint32_t *fencePage = static_cast<const volatile uint32_t *>(gGpuKernelCpu[2]);
-    if (!fencePage) return 0u;
-    __asm__ volatile("dmb oshld" ::: "memory");
-    return fencePage[1];
-}
-
-inline void notifyDisplayWatchIfReady()
-{
-    if (!__atomic_load_n(&gDisplayWakeArmed, __ATOMIC_ACQUIRE)) return;
-    const uint32_t target = __atomic_load_n(&gDisplayWakeTarget, __ATOMIC_RELAXED);
-    const uint32_t retired = readHardwareCompletedFence();
-    if (int32_t(retired - target) < 0) return;
-    if (__atomic_exchange_n(&gDisplayWakeArmed, 0u, __ATOMIC_ACQ_REL)) {
-        DisplayWakeCb cb = __atomic_load_n(&gDisplayWakeCb, __ATOMIC_ACQUIRE);
-        void *ctx = __atomic_load_n(&gDisplayWakeCtx, __ATOMIC_RELAXED);
-        if (cb) cb(ctx);
-    }
-}
-
 // Diagnostic report strings (printed live and dumped on COM5 "gpu")
 char gRepFw[192] = "not-prepared";
 char gRepCx[220] = "not-run";
@@ -1699,7 +1669,6 @@ void gpuInterruptHandler(void *cookie)
     }
     native_adreno_gpu_interrupt(st);
     if (st & (1u << 20)) {
-        notifyDisplayWatchIfReady();
         if (__atomic_load_n(&gGpuIdleWaiters, __ATOMIC_ACQUIRE)) {
             __atomic_add_fetch(&gGpuIdleWakeGen, 1u, __ATOMIC_RELEASE);
             thread_wakeup(event_t(&gGpuIdleEvent));
@@ -2011,26 +1980,6 @@ IOReturn stagePublishGraphics()
 }
 
 } // namespace
-
-extern "C" void tb710fu_a750_register_display_wake(void (*cb)(void *), void *ctx)
-{
-    __atomic_store_n(&gDisplayWakeArmed, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gDisplayWakeCtx, ctx, __ATOMIC_RELAXED);
-    __atomic_store_n(&gDisplayWakeCb, cb, __ATOMIC_RELEASE);
-}
-
-extern "C" void tb710fu_a750_arm_display_watch(uint32_t target)
-{
-    if (!__atomic_load_n(&gDisplayWakeCb, __ATOMIC_ACQUIRE)) return;
-    __atomic_store_n(&gDisplayWakeTarget, target, __ATOMIC_RELAXED);
-    __atomic_store_n(&gDisplayWakeArmed, 1u, __ATOMIC_RELEASE);
-    notifyDisplayWatchIfReady();
-}
-
-extern "C" void tb710fu_a750_disarm_display_watch(void)
-{
-    __atomic_store_n(&gDisplayWakeArmed, 0u, __ATOMIC_RELEASE);
-}
 
 extern "C" void tb710fu_a750_prepare_firmware(void)
 {
