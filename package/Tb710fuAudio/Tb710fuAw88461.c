@@ -63,10 +63,6 @@ int tb710fu_amp_load(Tb710fuAmp *amp, const Tb710fuAcf *acf, const Tb710fuAcfRec
             continue;
         }
         consecutive = 0;
-        if (i == 0) {
-            /* The stock profile's first write is the part's control word; remember that it is in. */
-            if (address == TB710FU_AMP_REG_CONTROL) amp->control_written = 1;
-        }
         if (verify_every && amp->bus.read && (i % verify_every) == 0) {
             uint16_t back = 0;
             amp->readback++;
@@ -76,24 +72,41 @@ int tb710fu_amp_load(Tb710fuAmp *amp, const Tb710fuAcf *acf, const Tb710fuAcfRec
     return amp->pair_errors ? -1 : 0;
 }
 
+int tb710fu_amp_enable(Tb710fuAmp *amp)
+{
+    /* 0x2308 SYSST: expect BSTS, CLKS and PLLS, with no clock or protection faults. */
+    const uint16_t ready = (1u << 9) | (1u << 4) | 1u;
+    const uint16_t fault = (1u << 14) | (1u << 11) | (1u << 5) | (1u << 3) | (1u << 1);
+    uint16_t control;
+    if (!amp || !amp->present || !amp->pairs || amp->pair_errors) return -1;
+    if (amp_read(amp, TB710FU_AMP_REG_STATUS, &amp->status_word) ||
+        (amp->status_word & (ready | fault)) != ready ||
+        amp_read(amp, TB710FU_AMP_REG_CONTROL, &control)) return -1;
+    const uint16_t active = control & (uint16_t)~TB710FU_AMP_CONTROL_ULS_HMUTE;
+    if (active != control && (amp_write(amp, TB710FU_AMP_REG_CONTROL, active) ||
+        amp_read(amp, TB710FU_AMP_REG_CONTROL, &control) || control != active)) return -1;
+    amp->output_enabled = 1;
+    return 0;
+}
+
 int tb710fu_amp_mute(Tb710fuAmp *amp, int mute)
 {
     if (!amp || !amp->present || !amp->bus.write) return -1;
-    const uint16_t word = mute ? TB710FU_AMP_CONTROL_STANDBY : TB710FU_AMP_CONTROL_ACTIVE;
-    if (amp_write(amp, TB710FU_AMP_REG_CONTROL, word)) return -1;
+    uint16_t control;
+    if (amp_read(amp, TB710FU_AMP_REG_CONTROL, &control)) return -1;
+    const uint16_t word = (control & (uint16_t)~TB710FU_AMP_CONTROL_HMUTE) |
+                          (mute ? TB710FU_AMP_CONTROL_HMUTE : 0u);
+    if (word != control && amp_write(amp, TB710FU_AMP_REG_CONTROL, word)) return -1;
     amp->muted = (uint8_t)(mute ? 1 : 0);
     return 0;
 }
 
 uint16_t tb710fu_amp_volume_word(int32_t db)
 {
-    if (db >= 0) return TB710FU_AMP_VOLUME_0DB;
-    if (db <= TB710FU_AMP_VOLUME_MIN_DB) return 0;
-    /* 0 dB is the top of the field; each step down is 1.5 dB of attenuation. Steps are rounded
-     * to the nearest whole step so -1 dB lands one step down rather than silently at unity. */
-    const int32_t steps = (2 * -db + 1) / 3;
-    const int32_t top = (int32_t)TB710FU_AMP_VOLUME_0DB - steps;
-    return (uint16_t)(top < 0 ? 0 : top);
+    if (db >= 0) return 0;
+    if (db <= TB710FU_AMP_VOLUME_MIN_DB) return TB710FU_AMP_VOLUME_MASK;
+    /* One attenuation step is 1505/16000 dB. Round to the nearest step. */
+    return (uint16_t)((-db * 16000 + 752) / 1505);
 }
 
 int tb710fu_amp_volume(Tb710fuAmp *amp, int32_t db)
@@ -101,8 +114,7 @@ int tb710fu_amp_volume(Tb710fuAmp *amp, int32_t db)
     if (!amp || !amp->present || !amp->bus.write) return -1;
     uint16_t word = 0;
     if (amp_read(amp, TB710FU_AMP_REG_VOLUME, &word)) return -1;
-    word = (uint16_t)((word & (uint16_t)~(uint16_t)(TB710FU_AMP_VOLUME_MASK << TB710FU_AMP_VOLUME_SHIFT)) |
-                      (tb710fu_amp_volume_word(db) << TB710FU_AMP_VOLUME_SHIFT));
+    word = (uint16_t)((word & (uint16_t)~TB710FU_AMP_VOLUME_MASK) | tb710fu_amp_volume_word(db));
     if (amp_write(amp, TB710FU_AMP_REG_VOLUME, word)) return -1;
     amp->volume_db = db < TB710FU_AMP_VOLUME_MIN_DB ? TB710FU_AMP_VOLUME_MIN_DB
                                                     : (db > 0 ? 0 : db);

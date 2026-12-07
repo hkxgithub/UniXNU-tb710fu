@@ -141,11 +141,14 @@ public:
     int32_t volumeDb = 0;
     uint32_t muted = 0;
     uint32_t streamMask = 0;
+    uint32_t ampEnableAttempts = 0;
+    uint64_t ampEnableAfterUs = 0;
     bool ioAudioFamily = false;   // looked up by name at start; never a link symbol
 
     bool setup();
     bool bringUpI2c();
     bool bringUpAmps();
+    void enablePlaybackAmps(uint64_t now);
     bool loadAcf();
     bool bringUpGraph();
     bool startGraph(bool allowStreaming);

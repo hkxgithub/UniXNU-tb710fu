@@ -114,26 +114,15 @@ profile offset, `+0x28` u32 constant `0x34`.
 Profile (364 bytes): `+0x00` u32 identity word, `+0x18` char model[8] `"AW88461"`, `+0x3C` u32 pair count `75`,
 `+0x40` 75 × (u16 register, u16 value) little endian; `0x40 + 4 × 75 = 0x16C` is exactly the stride. The eight
 identities are channel 0 `0x4A38`/`0x47B5`, channel 1 `0x4A4A`/`0x47C7`, channel 2 `0x4A68`/`0x47E5`, channel 3
-`0x4A7A`/`0x47F7` (rate tag `0` then `10`). The replay starts `0x0003 <- 0xFFFF` and continues through
-`0x0004..0x0056`.
+`0x4A7A`/`0x47F7` (rate tag `0` then `10`). The replay starts with the interrupt mask `0x03 = 0xffff`.
+The file stores pairs as little-endian words. The amplifier uses an 8-bit register address followed by a
+big-endian 16-bit value on I2C.
 
-What is **verified**: the container layout, the pair count and the exact byte values of all eight profiles (host
-test parses the shipped file). What is **not**: the three semantics below, which need a data sheet or a hardware
-probe:
-
-1. **Wire byte order.** The file stores 16-bit values little endian. The driver puts *most-significant byte first*
-   on I2C for both the register address and the value (the AW88xx family convention). If `audio=1` reads garbage
-   from all four parts, this is the first thing to flip.
-2. **Amplifier mute word.** `0x0003` bit 15 is treated as HIZ/standby: `0x7FFF` = muted, `0xFFFF` = active. The
-   ACF itself writes `0x0003 <- 0xFFFF` first, so the bit's meaning is an inference from that and from the AW88xx
-   family shape.
-3. **Amplifier volume field.** `0x0004` bits 13:8 are treated as a 6-bit attenuation, `0x3F` = 0 dB, 1.5 dB per
-   step down, with bits 15:14 and 7:0 preserved.
-
-Because all three are inferences, **the amplifier's own mute and volume registers are off by default**. Mute and
-volume are applied where the arithmetic is provable: the service's fader on the copy into the DSP buffer
-(`Tb710fuAudioGain.c`, a dB→ppm table plus saturating 16-bit scaling). `audio-amp-mute=1` and
-`audio-amp-volume=1` opt into the register paths once a hardware run has confirmed them.
+The stock 48 kHz profiles set `SYSCTRL` (`0x04`) to `0xf250`, which leaves `ULS_HMUTE` asserted. After the first
+successful DSP playback completion, the driver checks `SYSST` for PLL lock, stable clock and boost readiness
+before clearing `ULS_HMUTE`. Software mute and gain remain the defaults for volume control. `audio-amp-mute=1`
+changes the separate `HMUTE` bit in `SYSCTRL`. `audio-amp-volume=1` uses the 10-bit `SYSCTRL2` attenuation field.
+[0x2308 register definitions](https://github.com/ArmadaOS-Freedom/armadaos-freedom/blob/11be5577ca295528807d747cce9903dbabe0d1a7/packages/kernel/out-of-tree/aw882xx/aw882xx_pid_2308_reg.h)
 
 ## GPR and AudioReach
 
@@ -236,8 +225,8 @@ Default `audio=0`: nothing is mapped, nothing is written, no GLINK client is tak
 | `audio-capture` | `0` | 1 = open the diagnostic WCD9395 capture graph |
 | `audio-capture-bits` | `16` | capture sample width |
 | `audio-capture-channels` | `2` | 1 or 2 DSP channels, using mask `0x1` or `0x3` |
-| `audio-amp-mute` | `0` | 1 = also use the amplifier's own `0x0003` mute word (unverified) |
-| `audio-amp-volume` | `0` | 1 = also use the amplifier's own `0x0004` attenuation field (unverified) |
+| `audio-amp-mute` | `0` | 1 = also use the amplifier's `SYSCTRL.HMUTE` bit |
+| `audio-amp-volume` | `0` | 1 = also use the amplifier's `SYSCTRL2` attenuation field |
 | `audio-tdm-intf` / `-sd` / `-ws` | `1` / `0` / `1` | I2S interface selectors: secondary / SD0 / internal WS |
 | `audio-tdm-param` | `0` | 1 = also send the unverified TDM parameter `0x0800101A` |
 | `audio-gpr-src` / `audio-gpr-dst` | `3` / `2` | GPR domains (APPS / ADSP) |
@@ -276,8 +265,7 @@ client to the DSP. Audible playback also needs the TDM output and unmuted amplif
 | Open item | How it is settled |
 |---|---|
 | AW88461 wire byte order (address and value MSB-first) | `audio=1`: if all four probes read `0000`/`FFFF` nonsense, flip to LSB-first |
-| `0x0003` bit 15 = HIZ/standby | `audio=2` + `audio-amp-mute=1`: does the speaker go silent and come back |
-| `0x0004` bits 13:8 = 6-bit attenuation, 1.5 dB/step | `audio=2` + `audio-amp-volume=1`: audible level change across `-0..-96 dB` |
+| Amplifier clocks and startup mute | `audio=4`: check the `output enabled` or `remains muted` line for each amplifier after playback starts |
 | GPR domains 3→2 | `audio=3`: a wrong domain shows up as `gpr_answers == 0` and every step timing out; override with `audio-gpr-src`/`-dst` |
 | TDM selectors (interface 1, SD 0, WS internal) | `audio=3` answers, but silence means the DSP's I2S module wants different selectors; override with `audio-tdm-intf/-sd/-ws` |
 | The TDM parameter `0x0800101A` | off by default; `audio-tdm-param=1` only after the selectors are confirmed |

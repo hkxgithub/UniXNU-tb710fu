@@ -236,6 +236,10 @@ int Tb710fuAudioDevice::setMute(uint32_t mute)
 int Tb710fuAudioDevice::startStop(uint32_t mask, uint32_t on)
 {
     IOLockLock(stateLock);
+    if (on && (mask & 1u) && !(streamMask & 1u)) {
+        ampEnableAttempts = 0;
+        ampEnableAfterUs = 0;
+    }
     streamMask = on ? (streamMask | mask) : (streamMask & ~mask);
     const int running = graph.step == Tb710fuGraphRunning && linkReady() ? 0 : -1;
     IOLockUnlock(stateLock);

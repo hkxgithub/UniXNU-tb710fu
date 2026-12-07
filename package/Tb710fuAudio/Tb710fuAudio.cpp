@@ -17,10 +17,8 @@
 // graph stage speaks the same AudioReach protocol the sheng stack runs on SM8550, with the
 // TB710FU TDM frame (4 slots of 32 bits, from the board DTS) as its only platform input.
 //
-// What this file does not do: it never writes an AW88461 control bit that the stock ACF did not
-// write, unless the owner asks with audio-amp-mute=1 (the family's HIZ bit) or
-// audio-amp-volume=1 (the 6-bit attenuation in 0x0004). By default mute and volume are applied
-// where they are provable: the fader on the copy into the DSP buffer (Tb710fuAudioGain.c).
+// The stock profile keeps the amplifiers muted at startup. Release that mute after the DSP
+// accepts playback data and the amplifier reports its clock and boost are ready.
 //
 // No IOAudioFamily: the service is an IOService plus an IOUserClient (Tb710fuAudioAbi.h), and the
 // family is only looked up by name to report whether it is present. See docs/AUDIO_AW88461_ADSP.md.
@@ -441,6 +439,28 @@ bool Tb710fuAudioDevice::bringUpAmps()
     return true;
 }
 
+void Tb710fuAudioDevice::enablePlaybackAmps(uint64_t now)
+{
+    constexpr uint32_t kAttempts = 20;
+    constexpr uint64_t kRetryUs = 50000u;
+    if (!graph.write_done || ampEnableAttempts >= kAttempts || now < ampEnableAfterUs) return;
+    ampEnableAfterUs = now + kRetryUs;
+    ++ampEnableAttempts;
+    bool pending = false;
+    for (auto &part : amp) {
+        if (!part.present || !part.pairs || part.pair_errors || part.output_enabled) continue;
+        i2c.geni.address = part.address;
+        if (tb710fu_amp_enable(&part) == 0) {
+            printf("TB710FU audio: amp 0x%02x output enabled SYSST=0x%04x\n", part.address, part.status_word);
+        } else {
+            pending = true;
+            if (ampEnableAttempts == kAttempts)
+                printf("TB710FU audio: amp 0x%02x remains muted SYSST=0x%04x\n", part.address, part.status_word);
+        }
+    }
+    if (!pending) ampEnableAttempts = kAttempts;
+}
+
 bool Tb710fuAudioDevice::bringUpGraph()
 {
     if (!tb710fu_power_link_acquire || !tb710fu_power_link_send) {
@@ -816,6 +836,8 @@ void Tb710fuAudioDevice::tickOnce()
         native_tb710fu_audio_stats[14] = (int32_t)graph.read_done;
         if (graph.step == Tb710fuGraphRunning)
             stage = graph.config.map_buffer ? Tb710fuAudioStreaming : Tb710fuAudioGraphOpen;
+        if (stage == Tb710fuAudioStreaming && graph.step == Tb710fuGraphRunning)
+            enablePlaybackAmps(now);
     }
     IOLockUnlock(stateLock);
     native_tb710fu_audio_stats[0] = (int32_t)stage;
@@ -897,14 +919,14 @@ static void survey()
 
 extern "C" void tb710fu_audio_report(void)
 {
-    printf("TB710FU audio: stage=%d/%d amps=%d/%d wr=%d err=%x gpr=%d/%d/%d step=%d st=%x i2c=%d/%d text=%s\n",
+    printf("TB710FU audio: stage=%d/%d amps=%d/%d wr=%d err=%x gpr=%d/%d/%d step=%d st=%x i2c=%d/%d playback-done=%d text=%s\n",
            native_tb710fu_audio_stats[0], native_tb710fu_audio_stats[1],
            native_tb710fu_audio_stats[2], native_tb710fu_audio_stats[3],
            native_tb710fu_audio_stats[4], (unsigned)native_tb710fu_audio_stats[5],
            native_tb710fu_audio_stats[6], native_tb710fu_audio_stats[7], native_tb710fu_audio_stats[8],
            native_tb710fu_audio_stats[9], (unsigned)native_tb710fu_audio_stats[10],
            native_tb710fu_audio_stats[11], native_tb710fu_audio_stats[12],
-           native_tb710fu_audio_text);
+           native_tb710fu_audio_stats[13], native_tb710fu_audio_text);
 }
 
 bool Tb710fuAudioDevice::setup()

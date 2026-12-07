@@ -416,25 +416,33 @@ static void testAmp(void)
     CHECK_EQ(load, -1, "a refused pair fails the load");
     CHECK(stubborn.pair_errors >= 1, "the refusal is counted");
 
-    /* Mute and unmute write the control word the ACF itself writes first. */
+    bus.reg[TB710FU_AMP_REG_CONTROL] = 0xF250;
+    bus.reg[TB710FU_AMP_REG_STATUS] = 0x20;
+    CHECK_EQ(tb710fu_amp_enable(&amp), -1, "an unlocked clock keeps startup mute asserted");
+    CHECK_EQ(bus.reg[TB710FU_AMP_REG_CONTROL], 0xF250, "clock failure leaves SYSCTRL unchanged");
+    bus.reg[TB710FU_AMP_REG_STATUS] = 0x4211;
+    CHECK_EQ(tb710fu_amp_enable(&amp), -1, "protection fault keeps startup mute asserted");
+    bus.reg[TB710FU_AMP_REG_STATUS] = 0x0211;
+    CHECK_EQ(tb710fu_amp_enable(&amp), 0, "a ready amplifier can release startup mute");
+    CHECK_EQ(bus.reg[TB710FU_AMP_REG_CONTROL], 0x7250, "only startup mute was cleared");
     CHECK_EQ(tb710fu_amp_mute(&amp, 1), 0, "mute accepted");
-    CHECK_EQ(bus.reg[TB710FU_AMP_REG_CONTROL], TB710FU_AMP_CONTROL_STANDBY, "standby word");
+    CHECK_EQ(bus.reg[TB710FU_AMP_REG_CONTROL], 0x7350, "only runtime mute was set");
     CHECK_EQ(amp.muted, 1, "muted");
     CHECK_EQ(tb710fu_amp_mute(&amp, 0), 0, "unmute accepted");
-    CHECK_EQ(bus.reg[TB710FU_AMP_REG_CONTROL], TB710FU_AMP_CONTROL_ACTIVE, "active word");
+    CHECK_EQ(bus.reg[TB710FU_AMP_REG_CONTROL], 0x7250, "only runtime mute was cleared");
+    CHECK_EQ(bus.reg[3], 0xFF00, "the ACF interrupt mask was preserved");
     CHECK_EQ(amp.muted, 0, "unmuted");
 
-    /* Volume: 0 dB is the top of the six-bit field, -96 dB the bottom, 1.5 dB per step. */
-    CHECK_EQ(tb710fu_amp_volume_word(0), 0x3F, "0 dB");
-    CHECK_EQ(tb710fu_amp_volume_word(-96), 0x00, "-96 dB");
-    CHECK_EQ(tb710fu_amp_volume_word(-1), 0x3E, "-1 dB is one step below unity");
-    CHECK_EQ(tb710fu_amp_volume_word(-48), 0x1F, "-48 dB is half the field");
-    CHECK_EQ(tb710fu_amp_volume_word(-200), 0x00, "below the floor clamps");
-    bus.reg[TB710FU_AMP_REG_VOLUME] = 0xF250;   /* channel tuning that must survive the patch */
+    CHECK_EQ(tb710fu_amp_volume_word(0), 0, "0 dB has no attenuation");
+    CHECK_EQ(tb710fu_amp_volume_word(-96), 0x03FF, "-96 dB is the attenuation floor");
+    CHECK_EQ(tb710fu_amp_volume_word(-1), 11, "-1 dB rounds to eleven steps");
+    CHECK_EQ(tb710fu_amp_volume_word(-48), 510, "-48 dB is approximately half the field");
+    CHECK_EQ(tb710fu_amp_volume_word(-200), 0x03FF, "below the floor clamps");
+    bus.reg[TB710FU_AMP_REG_VOLUME] = 0xC00B;
     CHECK_EQ(tb710fu_amp_volume(&amp, -12), 0, "volume accepted");
-    CHECK_EQ((bus.reg[TB710FU_AMP_REG_VOLUME] >> 8) & 0x3F, 0x37, "-12 dB is eight steps down");
-    CHECK_EQ(bus.reg[TB710FU_AMP_REG_VOLUME] & 0x00C0, 0x0040, "the rest of the word is untouched");
-    printf("ok   amp: probe, presence rules, load, refused writes, mute, volume field\n");
+    CHECK_EQ(bus.reg[TB710FU_AMP_REG_VOLUME], 0xC080, "-12 dB changes only the attenuation field");
+    CHECK_EQ(bus.reg[TB710FU_AMP_REG_CONTROL], 0x7250, "volume leaves SYSCTRL unchanged");
+    printf("ok   amp: probe, profile replay, clock-gated startup, mute and volume\n");
 }
 
 /* ------------------------------------- GPR -------------------------------------- */
