@@ -18,6 +18,7 @@ extern "C" void tb710fu_battery_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fu
 extern "C" void tb710fu_battery_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_adsp_probe(void) __attribute__((weak_import));
 extern "C" int tb710fu_iris_validate_boot_firmware(void) __attribute__((weak_import));
+extern "C" void tb710fu_iris_query_pas(void);
 extern "C" int tb710fu_iris_prepare_rails(void);
 extern "C" int tb710fu_iris_exercise_clocks(void);
 extern "C" void tb710fu_audio_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuAudioService.cpp") __attribute__((weak_import));
@@ -217,12 +218,16 @@ extern "C" void native_tb710fu_services_start(void)
         tb710fu_a750_prepare_firmware();
     }
 
+    unsigned video = 0;
+    const bool videoRequested = PE_parse_boot_argn("vpu", &video, sizeof(video));
+    if (videoRequested && video == 3)
+        tb710fu_iris_query_pas();
+
     /* Optional VPU firmware was staged separately. Validate its MDT layout
      * while the boot addon is still accessible. */
     if (tb710fu_iris_validate_boot_firmware) {
         const int firmware = tb710fu_iris_validate_boot_firmware();
-        unsigned video = 0;
-        if (PE_parse_boot_argn("vpu", &video, sizeof(video)) && (video == 1 || video == 2)) {
+        if (videoRequested && (video == 1 || video == 2)) {
             const int result = firmware ? firmware : tb710fu_iris_prepare_rails();
             printf("TB710FU Iris: rail bring-up result=%d\n", result);
             if (!result && video == 2) {

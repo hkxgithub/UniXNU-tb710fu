@@ -7,6 +7,8 @@
 #include <sys/errno.h>
 
 #include "../Tb710fuA750/QcomRpmh.h"
+#include "../Tb710fuA750/Tb710fuQualcommScm.h"
+#include "../Tb710fuAdsp/QcomScm.h"
 #include "Tb710fuIrisClock.h"
 #include "Tb710fuIrisSmmu.h"
 
@@ -27,6 +29,7 @@ constexpr uint32_t kMinCorner = 56;
 constexpr uint32_t kActiveMode = 1u << 16;
 constexpr uint32_t kCmdResponseComplete = (1u << 16) | (1u << 8);
 constexpr unsigned kRails = 2;
+constexpr uint32_t kIrisPas = 9;
 constexpr uint64_t kGcc = 0x00100000ull, kVideoCc = 0x0aaf0000ull;
 constexpr uint64_t kGccVideoBytes = 0x33000ull, kVideoCcBytes = 0x10000ull;
 uint32_t gClockCycleAttempted;
@@ -190,6 +193,14 @@ extern "C" void tb710fu_iris_inspect_smmu(uintptr_t base, IrisLog log)
            report.slots, report.invalid_fault_slots, report.banks, report.stage2_banks, report.output_bits,
            report.unrouted[3], report.unrouted[2],
            report.unrouted[1], report.unrouted[0]);
+}
+
+extern "C" void tb710fu_iris_query_pas(void)
+{
+    const auto result = tb710fuScmCall(qcom_scm_fn(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_IS_SUPPORTED),
+                                      qcom_scm_args(1, QCOM_SCM_VAL, 0, 0), kIrisPas);
+    printf("TB710FU Iris: PAS id=%u transport=%lld value=%llu\n", kIrisPas,
+           static_cast<long long>(result.transport), static_cast<unsigned long long>(result.result));
 }
 
 extern "C" int tb710fu_iris_prepare_rails(void)

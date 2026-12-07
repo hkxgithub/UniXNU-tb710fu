@@ -22,13 +22,23 @@ VideoToolbox delivery are still open.
 and [SM8650 DTSI](https://github.com/SpendyYT/tb710fu-linux/blob/4d04410798b538fbe4b50664e3a66d9500a2ed31/arch/arm64/boot/dts/qcom/sm8650.dtsi#L5195)
 provide the platform values. The input is the
 [TB710FU stock firmware archive](https://github.com/MeteoricmeteorLL/tb710fu-linux/tree/16e800d4f6e5cf4a8517900a9e11eec0ebc91bd3/firmware).
-Use the [Caihong Iris 3.3 port](https://github.com/breezeczz/UniXNU-caihong/tree/53670d214535f8a69907c4aef3f140197b7024f6/package)
-as the SM8650 reference. Its [video evidence](https://github.com/breezeczz/UniXNU-caihong/blob/53670d214535f8a69907c4aef3f140197b7024f6/evidence/opd2404-video.json)
-records H.264 and HEVC output on stock Android. Its macOS 27.3 run read
-the firmware and confirmed PAS support. PAS authentication, HFI startup
-and VideoToolbox hardware decoding remain unverified in that record.
-The OnePlus and Lenovo firmware files share a name, size and ELF layout
-but have different SHA-256 hashes. TB710FU uses the Lenovo-signed member.
+The OnePlus and Lenovo `vpu33_4v.mbn` files share a name, size and ELF
+layout and have different SHA-256 hashes. TB710FU uses the Lenovo-signed
+member.
+
+### UniXNU references
+
+| Port | Evidence and application to TB710FU |
+| --- | --- |
+| OnePlus Pad Pro Caihong (SM8650) | macOS 27.3 booted PAS 9, acknowledged HFI SYS_INIT and decoded HEVC Main10 at 4K with 30 of 30 frames returned. Its working path handles WAITQ_WAKE. The earlier video file covers the firmware probe and Android output. [Native Iris33 evidence](https://github.com/breezeczz/UniXNU-caihong/blob/53670d214535f8a69907c4aef3f140197b7024f6/evidence/opd2404-wifi-serial-iris33.json#L285-L425) [Earlier probe](https://github.com/breezeczz/UniXNU-caihong/blob/53670d214535f8a69907c4aef3f140197b7024f6/evidence/opd2404-video.json) |
+| Redmi K80 Zorn (SM8650) | Its PAS path was linked and host-tested. Its HFI tests use mainline-style 1 MiB rings. Caihong's native Iris33 uses 800 KiB rings, so the queue size must follow the target ABI. [Zorn PAS evidence](https://github.com/kerrinz/UniXNU-zorn/blob/cb06dab8ee11e196b55f19d34df576fb68f48023/docs/evidence/k80-ios26-iris-pas-2026-11-26.json) [Zorn HFI](https://github.com/kerrinz/UniXNU-zorn/tree/cb06dab8ee11e196b55f19d34df576fb68f48023/native/video) [Caihong queue patch](https://github.com/breezeczz/UniXNU-caihong/blob/53670d214535f8a69907c4aef3f140197b7024f6/patches/iris33/caihong-hfi-queues.patch) |
+| OnePlus Ace 5 Giulia (SM8650) | Wi-Fi DMA uses split 32-bit TTBR accesses on Apps SMMU. Its log also records a 32-bit write to restore CBAR to stage 2 aborting. Use the TB710FU bank state and readback to qualify context programming. [Giulia implementation](https://github.com/tycykp/UniXNU-OnePlus-Ace5/blob/aaa100d19f6fb14e5897a7e496edf7838d4d4e9f/ios16/wifi/giulia_wifi_smmu.h) [Giulia hardware evidence](https://github.com/tycykp/UniXNU-OnePlus-Ace5/blob/aaa100d19f6fb14e5897a7e496edf7838d4d4e9f/hardware/sm8650-wifi-smmu-abort.json) |
+| Xiaomi 14 Houji, Xiaomi 14 Pro Shennong, RedMagic 9 NX769J (SM8650) | Their pinned trees have board, boot or GPU references. The checked revisions provide no Iris driver or hardware decode evidence. [Houji](https://github.com/lonzzi/UniXNU-houji/tree/99beb109d66d24d3a1780901cb8958ec3fb24b06) [Shennong](https://github.com/YX2748198202-lab/UniXNU-shennong/tree/acea8aa2dd5d2d591128a572cfdc87802532728b) [NX769J](https://github.com/Asultop/UniXNU-NX769J/tree/2a265afdbd95d45e4a90664157e793c3bfee3755) |
+
+Sheng (SM8550) supplies the QcomIris source base used by Caihong's build.
+Piano (SM8750) supplies an adjacent VideoToolbox validation reference,
+including decoded 4K P010 frame hashes. [Caihong build](https://github.com/breezeczz/UniXNU-caihong/blob/53670d214535f8a69907c4aef3f140197b7024f6/scripts/build_pad_iris_video.py)
+[Piano hardware evidence](https://github.com/lenzhang/UniXNU-xiaomipad8pro/blob/223b22cc92e5acff648c715b906cb41df5c450a1/docs/drivers/video.md)
 
 The three active RPMh TCS slots are already in use. CPU DDR, USB, Wi-Fi,
 Bluetooth and Iris now serialize transactions on slot 2. The documented
@@ -55,13 +65,25 @@ A successful cycle reports `TB710FU Iris: VideoCC result=0 stage=12 restore=0`
 and `codec=196000000`. The controller rate reflects its own divider.
 Open the VideoToolbox transport after firmware acknowledges HFI init.
 
+## PAS capability query
+
+Boot with `vpu=3` to ask the secure monitor whether Iris PAS peripheral 9
+is supported. The Iris addon is optional. `TB710FU Iris: PAS id=9 transport=0 value=1`
+is the expected result. The query shares the board's existing Qualcomm
+SMC64 transport, including WAITQ_WAKE acknowledgement. This stage verifies
+only the capability bit. PAS authentication and reset require the board's
+DMA and clock setup.
+
 ## Apps SMMU inspection
 
 The TB710FU baseline boot log reports Apps SMMU `sCR0=0x002b0406`,
 `ID0=0x4c017e6b` and 36-bit output addresses. It already faults unmatched
 streams. The stock FDT describes separate command and pixel context banks
-and sets ACTLR to 0x103 for both SIDs. Mainline Linux lists both streams on
-the same Iris node. The stock command pool spans 0x25800000–0xdfffffff
+and sets ACTLR to 0x103 for both SIDs. Caihong's macOS VtParavirt probe
+and mainline Linux both configure the two SIDs through one domain. The
+Caihong probe uses native 64-bit TTBR accesses. [Caihong SMMU attachment](https://github.com/breezeczz/UniXNU-caihong/blob/53670d214535f8a69907c4aef3f140197b7024f6/package/PadIrisVideoProbe.cpp#L621-L645)
+
+The stock TB710FU command pool spans 0x25800000–0xdfffffff
 and the pixel pool spans 0x00100000–0xdfffffff.
 
 After the experimental image has booted and Wi-Fi has initialized, run
