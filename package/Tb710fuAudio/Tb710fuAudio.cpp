@@ -472,7 +472,7 @@ bool Tb710fuAudioDevice::bringUpGraph()
     graphConfig.mic.channel_mask = options.captureChannels > 1 ? 0x3u : 0x1u;
     graphConfig.open_capture = options.enableCapture;
     graphConfig.map_buffer = options.stage >= Tb710fuAudioStreaming;
-    graphConfig.buffer_address = sharedPhysical;
+    graphConfig.buffer_address = sharedDspAddress ? sharedDspAddress : sharedPhysical;
     graphConfig.buffer_bytes = shared ? static_cast<uint32_t>(shared->getLength()) : 0;
     const Tb710fuAudioPort port = {&Tb710fuAudioDevice::portSend, this};
     tb710fu_graph_init(&graph, &port, &graphConfig);
@@ -483,39 +483,104 @@ bool Tb710fuAudioDevice::bringUpGraph()
     return true;
 }
 
+static uint32_t setupAudioSmmuBypass()
+{
+    /* SM8650 apps_smmu (0x15000000, size 0x100000): configure bypass SMR/S2CR for ADSP audio
+     * streams (live.dts: iommus = <0x51 0x1001 0x80 0x51 0x1061 0x00> -> SIDs 0x1001, 0x1081, 0x1061)
+     * so ADSP shared-memory DMA does not fault the SMMU and trigger SoC watchdog reboot. */
+    constexpr uint64_t kSmmuBase = 0x15000000ULL;
+    constexpr uint32_t kSmmuBytes = 0x100000u;
+    static const uint16_t kSids[] = {0x1001u, 0x1081u, 0x1061u};
+    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(kSmmuBase, kSmmuBytes, kIODirectionInOut);
+    IOMemoryMap *map = desc ? desc->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (desc) desc->release();
+    if (!map) return 0u;
+    volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+    const uint32_t scr0 = base[0];
+    if (scr0 & 1u) { /* CLIENTPD=1: translation disabled */
+        map->release();
+        return 0x7u;
+    }
+    const uint32_t idr0 = base[0x20u / 4u];
+    const uint32_t numSmrg = idr0 & 0xffu;
+    uint32_t mask = 0u;
+    for (uint32_t i = 0; i < sizeof(kSids) / sizeof(kSids[0]); ++i) {
+        const uint32_t sid = kSids[i];
+        int slot = -1;
+        for (uint32_t n = 0; n < numSmrg; ++n) {
+            const uint32_t smr = base[(0x800u + n * 4u) / 4u];
+            if ((smr & (1u << 31)) && (smr & 0x7fffu) == sid) {
+                slot = (int)n;
+                break;
+            }
+        }
+        if (slot < 0) {
+            for (uint32_t n = 0; n < numSmrg; ++n) {
+                const uint32_t smr = base[(0x800u + n * 4u) / 4u];
+                if (!(smr & (1u << 31))) {
+                    slot = (int)n;
+                    break;
+                }
+            }
+        }
+        if (slot >= 0) {
+            base[(0x800u + (uint32_t)slot * 4u) / 4u] = (1u << 31) | sid;
+            base[(0xC00u + (uint32_t)slot * 4u) / 4u] = (1u << 16); /* S2CR TYPE=1 (BYPASS) */
+            __asm__ volatile("dsb sy" ::: "memory");
+            mask |= (1u << i);
+        }
+    }
+    printf("TB710FU audio: smmu scr0=0x%08x numSmrg=%u bypass=0x%x\n", scr0, numSmrg, mask);
+    map->release();
+    return mask;
+}
+
 bool Tb710fuAudioDevice::mapBuffer()
 {
     const uint32_t bytes = TB710FU_AUDIO_SHARED_HEADER + TB710FU_AUDIO_SHARED_BYTES;
     const uint32_t mappedBytes = (bytes + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
-    IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::withOptions(
-        static_cast<IOOptionBits>(kIODirectionOutIn) |
-        static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) | kIOMemoryMapperNone,
-        (vm_size_t)mappedBytes, (vm_size_t)PAGE_SIZE);
-    if (!buf) {
-        tb710fu_audio_note("buffer: no contiguous %u bytes\n", mappedBytes);
+    /* ADSP AudioReach requires a 32-bit IOVA (< 4 GiB) tagged with stream index 1 (0x1001 & 0xf)
+     * in bits [35:32]. Kernel RAM on TB710FU starts at 0x8C0000000 (> 4 GiB), so use 0x0D0000000
+     * inside the free 462 MiB low-DRAM conventional run (0x0B8000000..0x0D4E22FFF). */
+    uint64_t pa = 0x0D0000000ULL;
+    PE_parse_boot_argn("audio-pa", &pa, sizeof pa);
+    if ((pa & (PAGE_SIZE - 1u)) || pa + mappedBytes > 0x100000000ULL) {
+        tb710fu_audio_note("buffer: invalid low-DRAM pa 0x%llx\n", pa);
         lastError = Tb710fuAudioErrorBuffer;
         return false;
     }
-    IOByteCount segmentBytes = 0;
-    const addr64_t physical = buf->getPhysicalSegment(0, &segmentBytes, kIOMemoryMapperNone);
-    void *address = buf->getBytesNoCopy();
-    if (!physical || (physical & (PAGE_SIZE - 1u)) || segmentBytes < mappedBytes || !address) {
-        tb710fu_audio_note("buffer: the physical mapping is unavailable\n");
+    (void)setupAudioSmmuBypass();
+    IOMemoryDescriptor *buf = IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)pa, (IOByteCount)mappedBytes, kIODirectionOutIn);
+    if (!buf) {
+        tb710fu_audio_note("buffer: low-DRAM descriptor failed at 0x%llx\n", pa);
         lastError = Tb710fuAudioErrorBuffer;
+        return false;
+    }
+    IOMemoryMap *map = buf->map(kIOMapAnywhere | kIOMapWriteCombineCache);
+    void *address = map ? reinterpret_cast<void *>(map->getVirtualAddress()) : nullptr;
+    if (!map || !address) {
+        tb710fu_audio_note("buffer: low-DRAM map failed at 0x%llx\n", pa);
+        lastError = Tb710fuAudioErrorBuffer;
+        if (map) map->release();
         buf->release();
         return false;
     }
     memset(address, 0, mappedBytes);
     shared = buf;
+    sharedMap = map;
     sharedBytes = bytes;
-    sharedPhysical = physical;
+    sharedPhysical = pa;
+    sharedDspAddress = pa | (1ULL << 32); /* stream index 1 (0x1001 & 0xf) */
     sharedHeader = static_cast<Tb710fuAudioSharedHeader *>(address);
     sharedHeader->magic = TB710FU_AUDIO_ABI_MAGIC;
     sharedHeader->version = TB710FU_AUDIO_ABI_VERSION;
     sharedHeader->bytes = bytes;
     sharedHeader->chunk_bytes = TB710FU_AUDIO_CHUNK_BYTES;
     sharedHeader->chunks = TB710FU_AUDIO_CHUNKS;
-    tb710fu_audio_note("buffer %u bytes (%u mapped) at 0x%llx\n", bytes, mappedBytes, sharedPhysical);
+    printf("TB710FU audio: low-DRAM buffer %u bytes (%u mapped) pa=0x%llx dsp=0x%llx\n",
+           bytes, mappedBytes, sharedPhysical, sharedDspAddress);
+    tb710fu_audio_note("buffer %u bytes pa=0x%llx dsp=0x%llx\n", bytes, sharedPhysical, sharedDspAddress);
     return true;
 }
 

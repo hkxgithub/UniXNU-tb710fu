@@ -1,5 +1,5 @@
 diff --git a/security/mac_file.c b/security/mac_file.c
-index 8e4e4d1..b9d2a14 100644
+index 8e4e4d1..c7e3f19 100644
 --- a/security/mac_file.c
 +++ b/security/mac_file.c
 @@ -44,6 +44,8 @@
@@ -11,7 +11,7 @@ index 8e4e4d1..b9d2a14 100644
  
  #include <security/mac_internal.h>
  
-@@ -155,6 +157,19 @@ mac_file_check_library_validation(struct proc *proc,
+@@ -155,9 +157,22 @@ mac_file_check_library_validation(struct proc *proc,
      struct fileglob *fg, off_t slice_offset,
      user_long_t error_message, size_t error_message_size)
  {
@@ -31,3 +31,22 @@ index 8e4e4d1..b9d2a14 100644
  	int error;
  
  	MAC_CHECK(file_check_library_validation, proc, fg, slice_offset, error_message, error_message_size);
+ 	return error;
+ }
+ 
+@@ -182,6 +197,15 @@ mac_file_check_mmap(struct ucred *cred, struct fileglob *fg, int prot,
+ 	if ((maxp | *maxprot) != *maxprot) {
+ 		panic("file_check_mmap increased max protections");
+ 	}
++	if (error != 0) {
++		uint32_t skip = 0;
++		proc_t curp = current_proc();
++		if (PE_parse_boot_argn("no-lc", &skip, sizeof(skip)) && skip != 0 &&
++		    curp != NULL && csproc_get_platform_binary(curp) == 0 &&
++		    csproc_get_teamid(curp) == NULL) {
++			return 0;
++		}
++	}
+ 	*maxprot = maxp;
+ 	return error;
+ }

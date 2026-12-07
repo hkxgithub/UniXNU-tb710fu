@@ -67,7 +67,7 @@ IOReturn Tb710fuAudioUserClient::clientMemoryForType(UInt32 type, IOOptionBits *
     if (type != 0 || !device || !device->shared || !memory) return kIOReturnNoResources;
     device->shared->retain();
     *memory = device->shared;
-    *options = 0;
+    *options = kIOMapWriteCombineCache;
     return kIOReturnSuccess;
 }
 

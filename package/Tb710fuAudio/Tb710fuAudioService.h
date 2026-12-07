@@ -130,9 +130,11 @@ public:
     IOTimerEventSource *tick = nullptr;
     IOLock *stateLock = nullptr;
     IOMemoryDescriptor *shared = nullptr;
+    IOMemoryMap *sharedMap = nullptr;
     Tb710fuAudioSharedHeader *sharedHeader = nullptr;
     uint32_t sharedBytes = 0;
     uint64_t sharedPhysical = 0;
+    uint64_t sharedDspAddress = 0;
     uint32_t stage = 0;
     uint32_t lastError = Tb710fuAudioNoError;
     int32_t volumeDb = 0;
