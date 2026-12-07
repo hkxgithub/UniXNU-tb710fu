@@ -48,6 +48,9 @@ extern char native_tb710fu_audio_text[TB710FU_AUDIO_TEXT_BYTES];
  * these a silent HAL failure (a refused memory map, a StartIO that never arrived) looks exactly
  * like a DSP that never answers. See tb710fu_audio_report() for the slot order. */
 extern volatile int32_t native_tb710fu_audio_client[20];
+/* What the HAL plugin saw CoreAudio ask, copied from the shared header's reserved words. A refused
+ * query with its selector is the one fact user space cannot report back by itself. */
+extern volatile int32_t native_tb710fu_audio_hal[8];
 /* Pid of the last process that opened the user client, rendered as text. "open=2" alone cannot
  * tell coreaudiod from a probe that merely looked the device up and left. */
 extern char native_tb710fu_audio_owner[32];
