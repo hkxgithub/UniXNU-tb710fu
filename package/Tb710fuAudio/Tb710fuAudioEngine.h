@@ -6,13 +6,15 @@
  * stage 3 verifiable on a host against a simulated APM, and what lets the driver stop cleanly at
  * any answer it does not understand instead of continuing into a half-open graph.
  *
- * Sequence, playback first and capture if asked for:
+ * Sequence:
  *   SPF state -> open speaker -> open playback stream -> configure speaker -> configure playback
- *   stream -> configure playback shared memory -> prepare speaker -> prepare playback stream ->
- *   start speaker -> start playback stream
+ *   stream -> configure playback shared memory
  *   (capture opt-in) open microphone -> open capture stream -> configure microphone -> configure capture
- *   stream -> prepare microphone -> prepare capture stream -> start microphone -> start capture
- *   (streaming) map the region, then Running. A failure stops at its step with the status in last_status, and the driver reports
+ *   stream
+ *   (streaming) map the region before preparing any graph
+ *   prepare speaker -> prepare playback stream -> start speaker -> start playback stream
+ *   (capture opt-in) prepare microphone -> prepare capture stream -> start microphone -> start capture
+ *   then Running. A failure stops at its step with the status in last_status, and the driver reports
  * the step number: the point of the stages is to know exactly where the board stopped. */
 #ifndef TB710FU_AUDIO_ENGINE_H
 #define TB710FU_AUDIO_ENGINE_H

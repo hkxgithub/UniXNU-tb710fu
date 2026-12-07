@@ -15,23 +15,24 @@ static uint32_t next_step(const Tb710fuAudioGraph *g, uint32_t step)
     case Tb710fuGraphPlaybackOpen: return Tb710fuGraphSpeakerCfg;
     case Tb710fuGraphSpeakerCfg: return Tb710fuGraphPlaybackCfg;
     case Tb710fuGraphPlaybackCfg: return Tb710fuGraphShmemCfg;
-    case Tb710fuGraphShmemCfg: return Tb710fuGraphSpeakerPrepare;
+    case Tb710fuGraphShmemCfg:
+        if (g->config.open_capture) return Tb710fuGraphMicOpen;
+        return g->config.map_buffer ? Tb710fuGraphMap : Tb710fuGraphSpeakerPrepare;
+    case Tb710fuGraphMicOpen: return Tb710fuGraphCaptureOpen;
+    case Tb710fuGraphCaptureOpen: return Tb710fuGraphMicCfg;
+    case Tb710fuGraphMicCfg: return Tb710fuGraphCaptureCfg;
+    case Tb710fuGraphCaptureCfg:
+        return g->config.map_buffer ? Tb710fuGraphMap : Tb710fuGraphSpeakerPrepare;
+    case Tb710fuGraphMap: return Tb710fuGraphSpeakerPrepare;
     case Tb710fuGraphSpeakerPrepare: return Tb710fuGraphPlaybackPrepare;
     case Tb710fuGraphPlaybackPrepare: return Tb710fuGraphSpeakerStart;
     case Tb710fuGraphSpeakerStart: return Tb710fuGraphPlaybackStart;
     case Tb710fuGraphPlaybackStart:
-        if (g->config.open_capture) return Tb710fuGraphMicOpen;
-        return g->config.map_buffer ? Tb710fuGraphMap : Tb710fuGraphRunning;
-    case Tb710fuGraphMicOpen: return Tb710fuGraphCaptureOpen;
-    case Tb710fuGraphCaptureOpen: return Tb710fuGraphMicCfg;
-    case Tb710fuGraphMicCfg: return Tb710fuGraphCaptureCfg;
-    case Tb710fuGraphCaptureCfg: return Tb710fuGraphMicPrepare;
+        return g->config.open_capture ? Tb710fuGraphMicPrepare : Tb710fuGraphRunning;
     case Tb710fuGraphMicPrepare: return Tb710fuGraphCapturePrepare;
     case Tb710fuGraphCapturePrepare: return Tb710fuGraphMicStart;
     case Tb710fuGraphMicStart: return Tb710fuGraphCaptureStart;
-    case Tb710fuGraphCaptureStart:
-        return g->config.map_buffer ? Tb710fuGraphMap : Tb710fuGraphRunning;
-    case Tb710fuGraphMap: return Tb710fuGraphRunning;
+    case Tb710fuGraphCaptureStart: return Tb710fuGraphRunning;
     default: return Tb710fuGraphFailed;
     }
 }

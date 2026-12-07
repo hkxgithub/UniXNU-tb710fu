@@ -929,14 +929,20 @@ void Tb710fuAudioDevice::tickOnce()
             static uint32_t reportedStep = 0xffffffffu;
             if (reportedStep != graph.step) {
                 reportedStep = graph.step;
-                printf("TB710FU audio: graph did not pass its step (status 0x%x, timeouts %u)\n", graph.last_status,
-                       graph.timeouts);
+                printf("TB710FU audio: graph failed err=0x%x status=0x%x timeouts=%u rx=%u foreign=%u\n",
+                       lastError, graph.last_status, graph.timeouts, graph.gpr.received, graph.foreign);
+                if (graph.data_completion)
+                    printf("TB710FU audio: outstanding PCM result=%d token=%u addr=0x%llx handle=0x%x bytes=%u\n",
+                           graph.data_completion, graph.token, (unsigned long long)graph.data_address,
+                           graph.handle, graph.data_bytes);
                 tb710fu_audio_note("graph failed status=0x%x timeouts=%u\n", graph.last_status, graph.timeouts);
             }
         }
         native_tb710fu_audio_stats[6] = (int32_t)graph.gpr.sent;
         native_tb710fu_audio_stats[7] = (int32_t)graph.answers;
         native_tb710fu_audio_stats[8] = (int32_t)graph.timeouts;
+        native_tb710fu_audio_stats[9] = (int32_t)graph.step;
+        native_tb710fu_audio_stats[10] = (int32_t)graph.last_status;
         native_tb710fu_audio_stats[13] = (int32_t)graph.write_done;
         native_tb710fu_audio_stats[14] = (int32_t)graph.read_done;
         if (graph.step == Tb710fuGraphRunning)

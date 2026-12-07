@@ -644,6 +644,9 @@ static int apmAnswer(FakeApm *apm, const uint8_t *packet, uint32_t bytes)
     CHECK_EQ(request.src_domain, apm->appsDomain, "command source is the configured APPS domain");
     CHECK_EQ(request.dst_domain, apm->dspDomain, "command destination is the configured DSP domain");
     CHECK_EQ(request.src_port, TB710FU_GPR_PORT_APM, "command uses the host APM port");
+    if (request.opcode == TB710FU_AR_OP_GRAPH_PREPARE || request.opcode == TB710FU_AR_OP_GRAPH_START)
+        CHECK_EQ(apm->graph.handle, apm->graph.config.map_buffer ? apm->mapHandle : 0,
+                 "streaming registers the PCM region before preparing or starting any graph");
     Tb710fuGpr gpr;
     tb710fu_gpr_init(&gpr, request.dst_domain, request.src_domain, request.dst_port);
     gpr.next_token = request.token - 1;   /* answer with the same token */
