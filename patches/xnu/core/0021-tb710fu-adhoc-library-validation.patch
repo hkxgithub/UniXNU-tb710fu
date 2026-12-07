@@ -11,7 +11,7 @@ index 8e4e4d1..b9d2a14 100644
  
  #include <security/mac_internal.h>
  
-@@ -155,6 +157,17 @@ mac_file_check_library_validation(struct proc *proc,
+@@ -155,6 +157,19 @@ mac_file_check_library_validation(struct proc *proc,
      struct fileglob *fg, off_t slice_offset,
      user_long_t error_message, size_t error_message_size)
  {
