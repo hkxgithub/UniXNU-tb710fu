@@ -28,7 +28,6 @@
 extern "C" {
 #endif
 
-#define TB710FU_GRAPH_BUFFER_PACKETS 512u   /* how many 4 KiB chunks the mapped region holds */
 #define TB710FU_GRAPH_STEP_MS 250u          /* one packet's answer deadline */
 
 typedef struct {

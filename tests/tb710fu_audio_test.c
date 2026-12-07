@@ -885,8 +885,10 @@ static void testAbi(void)
     CHECK_EQ(sizeof(Tb710fuAudioStatus) % 8, 0, "status is a whole number of words");
     CHECK_EQ(offsetof(Tb710fuAudioStatus, magic), 0u, "magic first");
     CHECK_EQ(offsetof(Tb710fuAudioStatus, amp_identity[0]) % 4, 0u, "identity array is word aligned");
-    CHECK_EQ(TB710FU_AUDIO_SHARED_BYTES, 16384u, "four 4 KiB chunks");
-    CHECK_EQ(TB710FU_AUDIO_FRAMES_PER_CHUNK, 1024u, "1024 frames per chunk at two channels and 16 bits");
+    CHECK_EQ(TB710FU_AUDIO_PERIOD_FRAMES, 480u, "the endpoint's 480-frame period step");
+    CHECK_EQ(TB710FU_AUDIO_CHUNK_BYTES, 1920u, "480 stereo 16-bit frames");
+    CHECK_EQ(TB710FU_AUDIO_SHARED_BYTES, 7680u, "four periods of 1920 bytes");
+    CHECK_EQ(TB710FU_AUDIO_FRAMES_PER_CHUNK, 480u, "480 frames per chunk at two channels and 16 bits");
     CHECK_EQ(sizeof(Tb710fuAudioSharedHeader), TB710FU_AUDIO_SHARED_HEADER, "the header is exactly 64 bytes");
 
     CHECK_EQ(tb710fu_audio_gain_ppm(0), 1000000, "0 dB is unity");

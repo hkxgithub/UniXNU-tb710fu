@@ -28,9 +28,9 @@ enum {
 #define kModelUID       "Tb710fuSpeakersModel"
 #define kSampleRate     48000.0
 #define kChannels       2u
-#define kChunkFrames    (TB710FU_AUDIO_CHUNK_BYTES / (kChannels * sizeof(int16_t))) /* 1024 frames = 21.33 ms */
-#define kRingFrames     (kChunkFrames * TB710FU_AUDIO_CHUNKS)                      /* 4096 frames */
-#define kSafetyFrames   (kChunkFrames * 2u)                                        /* 2048 frames */
+#define kChunkFrames    (TB710FU_AUDIO_CHUNK_BYTES / (kChannels * sizeof(int16_t))) /* 480 frames = 10 ms */
+#define kRingFrames     (kChunkFrames * TB710FU_AUDIO_CHUNKS)                      /* 1920 frames */
+#define kSafetyFrames   (kChunkFrames * 2u)                                        /* 960 frames */
 
 static AudioServerPlugInHostRef gHost = NULL;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
