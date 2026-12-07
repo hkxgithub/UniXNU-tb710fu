@@ -674,7 +674,7 @@ bool Tb710fuAudioDevice::mapBuffer()
         buf->release();
         return false;
     }
-    memset(address, 0, mappedBytes);
+    tb710fu_audio_clear_dma(static_cast<volatile uint32_t *>(address), mappedBytes / sizeof(uint32_t));
     shared = buf;
     sharedMap = map;
     sharedBytes = bytes;
@@ -734,6 +734,8 @@ bool Tb710fuAudioDevice::linkReady()
 int Tb710fuAudioDevice::pushPacket(const uint8_t *packet, uint32_t bytes)
 {
     if (!linkReady() || !tb710fu_power_link_send) return -1;
+    // Complete writes to the write-combined DSP buffer before sending a DMA command.
+    __asm__ volatile("dsb oshst" ::: "memory");
     return tb710fu_power_link_send(link, packet, bytes) ? -1 : 0;
 }
 

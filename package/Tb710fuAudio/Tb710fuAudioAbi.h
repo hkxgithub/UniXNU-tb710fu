@@ -161,7 +161,8 @@ enum {
 int32_t tb710fu_audio_gain_ppm(int32_t db);
 
 /* Applies the service gain to count interleaved 16-bit samples in place. */
-void tb710fu_audio_apply_gain(int16_t *samples, uint32_t count, int32_t db);
+void tb710fu_audio_apply_gain(volatile int16_t *samples, uint32_t count, int32_t db);
+void tb710fu_audio_clear_dma(volatile uint32_t *words, uint32_t count);
 
 #ifdef __cplusplus
 }

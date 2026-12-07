@@ -638,7 +638,8 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, A
     while (done < frameCount) {
         UInt32 space = kChunkFrames - gStagingFrames;
         UInt32 take = (frameCount - done < space) ? (frameCount - done) : space;
-        int16_t *dst = (int16_t *)(gChunksBase + gStagingChunk * TB710FU_AUDIO_CHUNK_BYTES) + gStagingFrames * kChannels;
+        volatile int16_t *dst = (volatile int16_t *)(gChunksBase + gStagingChunk * TB710FU_AUDIO_CHUNK_BYTES)
+            + gStagingFrames * kChannels;
         for (UInt32 i = 0; i < take * kChannels; ++i) {
             Float32 s = src[done * kChannels + i];
             if (s > 1.0f) s = 1.0f;

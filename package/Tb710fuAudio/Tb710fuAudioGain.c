@@ -31,7 +31,7 @@ int32_t tb710fu_audio_gain_ppm(int32_t db)
     return kGainPpm[-db];
 }
 
-void tb710fu_audio_apply_gain(int16_t *samples, uint32_t count, int32_t db)
+void tb710fu_audio_apply_gain(volatile int16_t *samples, uint32_t count, int32_t db)
 {
     if (!samples) return;
     const int32_t ppm = tb710fu_audio_gain_ppm(db);
@@ -42,4 +42,12 @@ void tb710fu_audio_apply_gain(int16_t *samples, uint32_t count, int32_t db)
         else if (scaled < -32768) scaled = -32768;
         samples[i] = (int16_t)scaled;
     }
+}
+
+void tb710fu_audio_clear_dma(volatile uint32_t *words, uint32_t count)
+{
+    // Low DRAM is outside XNU's DRAM aperture and has Device attributes.
+    // The kernel's bulk zero routine uses DC ZVA, which faults on this mapping.
+    for (uint32_t i = 0; i < count; ++i)
+        words[i] = 0;
 }

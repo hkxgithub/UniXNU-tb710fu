@@ -259,7 +259,8 @@ int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
     const uint64_t offset = TB710FU_AUDIO_SHARED_HEADER + chunk * TB710FU_AUDIO_CHUNK_BYTES;
     int16_t *samples = reinterpret_cast<int16_t *>(reinterpret_cast<char *>(sharedHeader) + offset);
     if (muted) {
-        memset(samples, 0, TB710FU_AUDIO_CHUNK_BYTES);
+        tb710fu_audio_clear_dma(reinterpret_cast<volatile uint32_t *>(samples),
+                                TB710FU_AUDIO_CHUNK_BYTES / sizeof(uint32_t));
     } else {
         tb710fu_audio_apply_gain(samples, TB710FU_AUDIO_CHUNK_BYTES / sizeof(*samples), volumeDb);
     }

@@ -869,7 +869,13 @@ static void testAbi(void)
     CHECK_EQ(samples[2], 16422, "a hot sample scales");
     tb710fu_audio_apply_gain(samples, 4, -96);
     CHECK_EQ(samples[3], 0, "-96 dB rounds the low sample to zero");
-    printf("ok   abi: layout, gain table, gain application\n");
+
+    uint32_t dma[5] = {1, 2, 3, 4, 5};
+    tb710fu_audio_clear_dma(dma + 1, 3);
+    CHECK_EQ(dma[0], 1u, "DMA clear leaves preceding word alone");
+    CHECK_EQ(dma[1] | dma[2] | dma[3], 0u, "DMA clear zeros the requested words");
+    CHECK_EQ(dma[4], 5u, "DMA clear leaves following word alone");
+    printf("ok   abi: layout, gain, DMA clear\n");
 }
 
 int main(void)
