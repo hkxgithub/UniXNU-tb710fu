@@ -54,6 +54,11 @@ extern "C" {
 volatile int32_t native_tb710fu_audio_stats[16];
 volatile int32_t native_tb710fu_audio_pins[4];   // TLMM GPIO_CFG of the four reset lines, as read
 char native_tb710fu_audio_text[TB710FU_AUDIO_TEXT_BYTES];
+/* Slot order (see tb710fu_audio_report): 0 opens, 1 closes, 2 maps granted, 3 maps refused,
+ * 4 GetStatus calls, 5 Start calls, 6 Stop calls, 7 CommitPlayback calls, 8 CommitPlayback
+ * rejections, 9 SetVolume calls, 10 SetMute calls, 11 GetText calls, 12 unsupported selectors,
+ * 13 shared->produced, 14 shared->consumed, 15 streamMask. */
+volatile int32_t native_tb710fu_audio_client[20];
 uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value) __attribute__((weak_import));
 vm_offset_t tb710fu_cdc_smmu_va(void) __attribute__((weak_import));
 }
@@ -950,6 +955,10 @@ void Tb710fuAudioDevice::tickOnce()
         if (stage == Tb710fuAudioStreaming && graph.step == Tb710fuGraphRunning)
             enablePlaybackAmps(now);
     }
+    /* Sampled outside the link branch so a dropped GLINK channel cannot hide the ring's state. */
+    native_tb710fu_audio_client[13] = sharedHeader ? (int32_t)sharedHeader->produced : -1;
+    native_tb710fu_audio_client[14] = sharedHeader ? (int32_t)sharedHeader->consumed : -1;
+    native_tb710fu_audio_client[15] = (int32_t)streamMask;
     IOLockUnlock(stateLock);
     native_tb710fu_audio_stats[0] = (int32_t)stage;
 }
@@ -1041,6 +1050,19 @@ extern "C" void tb710fu_audio_report(void)
            native_tb710fu_audio_stats[9], (unsigned)native_tb710fu_audio_stats[10],
            native_tb710fu_audio_stats[11], native_tb710fu_audio_stats[12],
            native_tb710fu_audio_stats[13], native_tb710fu_audio_text);
+    /* What user space asked for. open/close/map-refused locate a HAL that never attached;
+     * start/commit locate one that attached but was never driven; produced/consumed show whether
+     * the ring moved at all. */
+    printf("TB710FU audio-client: open=%d close=%d map=%d/%d status=%d start=%d stop=%d commit=%d/%d "
+           "volume=%d mute=%d text=%d unsup=%d produced=%d consumed=%d streams=%d\n",
+           native_tb710fu_audio_client[0], native_tb710fu_audio_client[1],
+           native_tb710fu_audio_client[2], native_tb710fu_audio_client[3],
+           native_tb710fu_audio_client[4], native_tb710fu_audio_client[5],
+           native_tb710fu_audio_client[6], native_tb710fu_audio_client[7],
+           native_tb710fu_audio_client[8], native_tb710fu_audio_client[9],
+           native_tb710fu_audio_client[10], native_tb710fu_audio_client[11],
+           native_tb710fu_audio_client[12], native_tb710fu_audio_client[13],
+           native_tb710fu_audio_client[14], native_tb710fu_audio_client[15]);
 }
 
 bool Tb710fuAudioDevice::setup()

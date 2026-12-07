@@ -44,6 +44,10 @@ void tb710fu_fw_close(void *) __attribute__((weak_import));
 extern volatile int32_t native_tb710fu_audio_stats[16];
 extern volatile int32_t native_tb710fu_audio_pins[4];
 extern char native_tb710fu_audio_text[TB710FU_AUDIO_TEXT_BYTES];
+/* What the user-space side has actually asked of this service, one slot per observable. Without
+ * these a silent HAL failure (a refused memory map, a StartIO that never arrived) looks exactly
+ * like a DSP that never answers. See tb710fu_audio_report() for the slot order. */
+extern volatile int32_t native_tb710fu_audio_client[20];
 }
 
 /* Hardware facts, each from one device tree node (see docs/AUDIO_AW88461_ADSP.md):
