@@ -1067,6 +1067,18 @@ extern "C" void tb710fu_audio_report(void)
            native_tb710fu_audio_client[12], native_tb710fu_audio_client[13],
            native_tb710fu_audio_client[14], native_tb710fu_audio_client[15],
            native_tb710fu_audio_owner);
+    /* The plugin's view of CoreAudio, carried in the reserved words of the shared header. An
+     * all-zero row means the bundle never reached a property query; a refused count with a selector
+     * names the query that made CoreAudio drop the device. */
+    if (sharedHeader) {
+        printf("TB710FU audio-hal: has=%d size=%d data=%d startio=%d stopio=%d refused=%d last=0x%x\n",
+               (int)sharedHeader->reserved[0], (int)sharedHeader->reserved[1],
+               (int)sharedHeader->reserved[2], (int)sharedHeader->reserved[3],
+               (int)sharedHeader->reserved[4], (int)sharedHeader->reserved[5],
+               (unsigned)sharedHeader->reserved[6]);
+    } else {
+        printf("TB710FU audio-hal: no shared header\n");
+    }
 }
 
 bool Tb710fuAudioDevice::setup()
