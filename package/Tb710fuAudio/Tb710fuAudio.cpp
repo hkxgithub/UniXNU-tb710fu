@@ -57,8 +57,10 @@ char native_tb710fu_audio_text[TB710FU_AUDIO_TEXT_BYTES];
 /* Slot order (see tb710fu_audio_report): 0 opens, 1 closes, 2 maps granted, 3 maps refused,
  * 4 GetStatus calls, 5 Start calls, 6 Stop calls, 7 CommitPlayback calls, 8 CommitPlayback
  * rejections, 9 SetVolume calls, 10 SetMute calls, 11 GetText calls, 12 unsupported selectors,
- * 13 shared->produced, 14 shared->consumed, 15 streamMask. */
+ * 13 shared->produced, 14 shared->consumed, 15 streamMask, 16 clientDied calls, 17 clients whose
+ * start() attached to the device. */
 volatile int32_t native_tb710fu_audio_client[20];
+char native_tb710fu_audio_owner[32];
 uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value) __attribute__((weak_import));
 vm_offset_t tb710fu_cdc_smmu_va(void) __attribute__((weak_import));
 }
@@ -1053,16 +1055,18 @@ extern "C" void tb710fu_audio_report(void)
     /* What user space asked for. open/close/map-refused locate a HAL that never attached;
      * start/commit locate one that attached but was never driven; produced/consumed show whether
      * the ring moved at all. */
-    printf("TB710FU audio-client: open=%d close=%d map=%d/%d status=%d start=%d stop=%d commit=%d/%d "
-           "volume=%d mute=%d text=%d unsup=%d produced=%d consumed=%d streams=%d\n",
+    printf("TB710FU audio-client: open=%d close=%d died=%d attached=%d map=%d/%d status=%d start=%d stop=%d "
+           "commit=%d/%d volume=%d mute=%d text=%d unsup=%d produced=%d consumed=%d streams=%d owner=%s\n",
            native_tb710fu_audio_client[0], native_tb710fu_audio_client[1],
+           native_tb710fu_audio_client[16], native_tb710fu_audio_client[17],
            native_tb710fu_audio_client[2], native_tb710fu_audio_client[3],
            native_tb710fu_audio_client[4], native_tb710fu_audio_client[5],
            native_tb710fu_audio_client[6], native_tb710fu_audio_client[7],
            native_tb710fu_audio_client[8], native_tb710fu_audio_client[9],
            native_tb710fu_audio_client[10], native_tb710fu_audio_client[11],
            native_tb710fu_audio_client[12], native_tb710fu_audio_client[13],
-           native_tb710fu_audio_client[14], native_tb710fu_audio_client[15]);
+           native_tb710fu_audio_client[14], native_tb710fu_audio_client[15],
+           native_tb710fu_audio_owner);
 }
 
 bool Tb710fuAudioDevice::setup()

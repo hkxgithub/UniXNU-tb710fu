@@ -22,6 +22,7 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/libkern.h>
+#include <kern/task.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
@@ -36,6 +37,29 @@ OSDefineMetaClassAndStructors(Tb710fuAudioUserClient, IOUserClient)
  * kTb710fuAudioFetchCapture answers kIOReturnUnsupported, so it shares the unsupported slot. */
 static const uint8_t kClientSlot[kTb710fuAudioCount] = {4u, 9u, 10u, 5u, 6u, 7u, 12u, 11u};
 
+/* "open=2" cannot say who opened it. Record the last opener's pid so a probe that merely looked
+ * the device up and left is distinguishable from coreaudiod (pid 255 on this board). The pid is
+ * taken from the task rather than from <sys/proc.h>, whose bsd/sys/ucred.h the pinned local
+ * clang rejects; the name is read back from the CDC shell's ps. */
+static void noteOwner(task_t owningTask)
+{
+    const int pid = owningTask ? task_pid(owningTask) : 0;
+    /* Kernel builds have no <stdio.h>; render the pid by hand. */
+    char digits[12];
+    unsigned value = pid < 0 ? 0u : (unsigned)pid;
+    unsigned count = 0;
+    do {
+        digits[count++] = (char)('0' + value % 10u);
+        value /= 10u;
+    } while (value && count < sizeof digits);
+    char *out = native_tb710fu_audio_owner;
+    const char prefix[] = "pid ";
+    for (unsigned i = 0; i < sizeof prefix - 1; ++i) *out++ = prefix[i];
+    while (count) *out++ = digits[--count];
+    *out = 0;
+    printf("TB710FU audio: user client opened by pid %d\n", pid);
+}
+
 /* --------------------------------- the user client -------------------------------- */
 
 bool Tb710fuAudioUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type,
@@ -43,6 +67,7 @@ bool Tb710fuAudioUserClient::initWithTask(task_t owningTask, void *securityID, U
 {
     if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) return false;
     owner = owningTask;
+    noteOwner(owningTask);
     __atomic_fetch_add(&native_tb710fu_audio_client[0], 1, __ATOMIC_RELAXED);
     return true;
 }
@@ -51,6 +76,7 @@ bool Tb710fuAudioUserClient::start(IOService *provider)
 {
     if (!IOUserClient::start(provider)) return false;
     device = OSDynamicCast(Tb710fuAudioDevice, provider);
+    if (device) __atomic_fetch_add(&native_tb710fu_audio_client[17], 1, __ATOMIC_RELAXED);
     return device != nullptr;
 }
 
@@ -67,7 +93,14 @@ IOReturn Tb710fuAudioUserClient::clientClose()
     return kIOReturnSuccess;
 }
 
-IOReturn Tb710fuAudioUserClient::clientDied() {return clientClose();}
+/* A client that dies without closing is not the same event as an orderly close; counting them
+ * together made "open=2 close=4" look like two extra closes. */
+IOReturn Tb710fuAudioUserClient::clientDied()
+{
+    device = nullptr;
+    __atomic_fetch_add(&native_tb710fu_audio_client[16], 1, __ATOMIC_RELAXED);
+    return kIOReturnSuccess;
+}
 
 IOReturn Tb710fuAudioUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
 {
