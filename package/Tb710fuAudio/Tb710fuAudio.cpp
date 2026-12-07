@@ -585,10 +585,11 @@ bool Tb710fuAudioDevice::bringUpGraph()
     graphConfig.tdm.interface = options.tdmInterface;
     graphConfig.tdm.sd_line = options.tdmSd;
     graphConfig.tdm.ws_source = options.tdmWs;
-    graphConfig.tdm.slots = options.speakerChannels;
-    graphConfig.tdm.slot_bits = options.speakerBits;
+    // The working board topology uses slots 0..3 of an eight-slot DSP_B frame.
+    graphConfig.tdm.slots = options.tdmParam ? 8u : options.speakerChannels;
+    graphConfig.tdm.slot_bits = options.tdmParam ? 32u : options.speakerBits;
     graphConfig.tdm.channels = options.speakerChannels;
-    graphConfig.tdm.send_tdm_parameter = (int)options.tdmParam;
+    graphConfig.tdm.use_tdm = (int)options.tdmParam;
     graphConfig.mic.lpaif = 1;
     graphConfig.mic.codec_dma_index = 4;   // TX_CODEC_DMA_TX_3
     graphConfig.mic.channel_mask = options.captureChannels > 1 ? 0x3u : 0x1u;
@@ -598,9 +599,10 @@ bool Tb710fuAudioDevice::bringUpGraph()
     graphConfig.buffer_bytes = shared ? static_cast<uint32_t>(shared->getLength()) : 0;
     const Tb710fuAudioPort port = {&Tb710fuAudioDevice::portSend, this};
     tb710fu_graph_init(&graph, &port, &graphConfig);
-    tb710fu_audio_note("graph armed spk=%uch@%u/%ubit tdm intf=%u sd=%u ws=%u cap=%uch gpr=%u->%u\n",
-                       options.speakerChannels, options.rate, options.speakerBits, options.tdmInterface,
-                       options.tdmSd, options.tdmWs, options.enableCapture ? options.captureChannels : 0, options.gprSrc, options.gprDst);
+    tb710fu_audio_note("graph armed spk=%uch@%u/%ubit %s intf=%u slots=%u width=%u cap=%uch gpr=%u->%u\n",
+                       options.speakerChannels, options.rate, options.speakerBits, options.tdmParam ? "TDM" : "I2S",
+                       options.tdmInterface, graphConfig.tdm.slots, graphConfig.tdm.slot_bits,
+                       options.enableCapture ? options.captureChannels : 0, options.gprSrc, options.gprDst);
     stage = Tb710fuAudioGraphOpen;
     return true;
 }
@@ -870,11 +872,12 @@ void Tb710fuAudioDevice::serviceRing()
         ringHead = (ringHead + 1) % kRing;
         ringCount--;
         IOSimpleLockUnlock(ringLock);
+        const uint32_t activeStep = graph.step;
         if (tb710fu_graph_packet(&graph, packet, length) < 0) {
             lastError = Tb710fuAudioErrorGraph;
             native_tb710fu_audio_stats[9] = (int32_t)graph.step;
             native_tb710fu_audio_stats[10] = (int32_t)graph.last_status;
-            printf("TB710FU audio: graph stopped at step %u status 0x%x\n", graph.step, graph.last_status);
+            printf("TB710FU audio: graph refused step %u status 0x%x\n", activeStep, graph.last_status);
             tb710fu_audio_note("graph stopped at step %u status 0x%x\n", graph.step, graph.last_status);
         } else {
             native_tb710fu_audio_stats[9] = (int32_t)graph.step;
@@ -901,9 +904,10 @@ void Tb710fuAudioDevice::tickOnce()
         }
         // Start command deadlines only when the remote GLINK channel can answer.
         if (graph.step != Tb710fuGraphFailed && linkReady()) {
-            /* Ask for the TDM bit clock once AudioReach has answered, so the request cannot race
-             * the SPF probe, and well before the speaker endpoint starts. */
-            if (!tdmClockRequested && graph.step != Tb710fuGraphSpfProbe) tdmClockRequested = requestTdmClock();
+            /* The native TDM endpoint drives its clocks in internal-sync mode. Linux's
+             * DT clock index 37 is not a resource ID in the PRM wire protocol. */
+            if (!graph.config.tdm.use_tdm && !tdmClockRequested && graph.step != Tb710fuGraphSpfProbe)
+                tdmClockRequested = requestTdmClock();
             serviceRing();
             (void)tb710fu_graph_timeout(&graph, now);
             (void)tb710fu_graph_pump(&graph, now);
@@ -962,7 +966,7 @@ void tb710fu_audio_parse_options(Tb710fuAudioBootOptions *o)
     o->tdmInterface = 1;         // secondary: SECONDARY_TDM_RX_0
     o->tdmSd = 1;                // I2S_SD0 (1-based in AudioReach)
     o->tdmWs = 1;                // internal
-    o->tdmParam = 0;
+    o->tdmParam = 1;
     o->gprDst = TB710FU_GPR_DOMAIN_ADSP;
     o->gprSrc = TB710FU_GPR_DOMAIN_APPS;
     strlcpy(o->acfPath, kAcfDefault, sizeof o->acfPath);

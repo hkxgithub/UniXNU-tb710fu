@@ -517,26 +517,37 @@ static void testReach(void)
     Tb710fuCaptureConfig mic = {1, 4, 0x3};
     Tb710fuGprPacket decoded;
 
-    const uint32_t size = tb710fu_ar_open_speaker(packet, (uint32_t)sizeof packet, &gpr, 7);
+    const uint32_t size = tb710fu_ar_open_speaker(packet, (uint32_t)sizeof packet, &gpr, 7, 1);
     CHECK(size > TB710FU_GPR_HEADER_BYTES + 64, "speaker graph packet has content");
     CHECK_EQ(tb710fu_gpr_decode(packet, size, &decoded), Tb710fuGprOk, "speaker packet decodes");
     CHECK_EQ(decoded.size, size, "size patched to the real length");
     CHECK_EQ(decoded.opcode, TB710FU_AR_OP_GRAPH_OPEN, "GRAPH_OPEN");
     CHECK_EQ(decoded.token, 7, "token travels");
     CHECK_EQ((size - TB710FU_GPR_HEADER_BYTES) % 8, 0, "payload is a whole number of parameter blocks");
+    CHECK(containsWord(packet, size, TB710FU_AR_MOD_TDM_SINK), "TDM graph has a TDM sink");
+    CHECK(!containsWord(packet, size, TB710FU_AR_MOD_I2S_SINK), "TDM graph has no I2S sink");
+    const uint32_t play = tb710fu_ar_open_playback(packet, (uint32_t)sizeof packet, &gpr, 8, 1);
+    CHECK(containsWord(packet, play, TB710FU_AR_MOD_MFC), "TDM stream has an MFC module");
 
     const uint32_t cfg = tb710fu_ar_config_speaker(packet, (uint32_t)sizeof packet, &gpr, 9, &speaker, &tdm);
     CHECK_EQ(tb710fu_gpr_decode(packet, cfg, &decoded), Tb710fuGprOk, "speaker config decodes");
     CHECK_EQ(decoded.opcode, TB710FU_AR_OP_SET_CFG, "SET_CFG");
     CHECK_EQ(decoded.dst_port, TB710FU_AR_APM_IID, "config goes to the APM");
-    CHECK(containsWord(packet + TB710FU_GPR_HEADER_BYTES, size - TB710FU_GPR_HEADER_BYTES, 0x08001019u),
+    CHECK(containsWord(packet + TB710FU_GPR_HEADER_BYTES, cfg - TB710FU_GPR_HEADER_BYTES, 0x08001019u),
           "the I2S interface parameter is present");
     Tb710fuTdmConfig withTdm = tdm;
-    withTdm.send_tdm_parameter = 1;
+    withTdm.use_tdm = 1;
+    withTdm.slots = 8;
     const uint32_t cfgTdm = tb710fu_ar_config_speaker(packet, (uint32_t)sizeof packet, &gpr, 10, &speaker, &withTdm);
-    CHECK_EQ(cfgTdm, cfg + 24, "the optional TDM parameter adds a 16-byte block plus padding");
-    const uint32_t cfgPlain = tb710fu_ar_config_speaker(packet, (uint32_t)sizeof packet, &gpr, 10, &speaker, &tdm);
-    CHECK_EQ(cfgTdm, cfgPlain + 24, "and it is only there when asked for");
+    CHECK_EQ(cfgTdm, cfg + 16, "the TDM frame parameter replaces the I2S parameter");
+    const uint8_t *intf = packet + TB710FU_GPR_HEADER_BYTES + 16;
+    CHECK_EQ(le32(intf + 4), 0x0800101Bu, "TDM interface parameter ID");
+    CHECK_EQ(le32(intf + 8), 28u, "TDM interface payload excludes transport padding");
+    CHECK_EQ(le32(intf + 20), 1u, "secondary interface");
+    CHECK_EQ(le32(intf + 24), 0x10001u, "internal sync and data out enabled");
+    CHECK_EQ(le32(intf + 28), 0xFu, "four active slots");
+    CHECK_EQ(le32(intf + 32), 0x00200008u, "eight 32-bit slots");
+    CHECK_EQ(le32(intf + 36) | le32(intf + 40), 0u, "DSP_B short sync, delay zero");
 
     /* The bit clock the amplifiers gate their unmute on is a PRM vote, not an APM parameter. */
     const uint32_t prm = tb710fu_ar_prm_clock(packet, (uint32_t)sizeof packet, &gpr, 20,
@@ -550,7 +561,8 @@ static void testReach(void)
 
     Tb710fuFormat client = speaker;
     client.bits = TB710FU_AUDIO_CLIENT_PCM_BITS;
-    const uint32_t playbackCfg = tb710fu_ar_config_playback(packet, (uint32_t)sizeof packet, &gpr, 11, &client, &speaker);
+    client.channels = TB710FU_AUDIO_CLIENT_PCM_CHANNELS;
+    const uint32_t playbackCfg = tb710fu_ar_config_playback(packet, (uint32_t)sizeof packet, &gpr, 11, &client, &speaker, 1);
     CHECK_EQ(tb710fu_gpr_decode(packet, playbackCfg, &decoded), Tb710fuGprOk, "playback config decodes");
     CHECK(containsWord(packet, playbackCfg, 0x08001008u), "PCM output parameter is present");
     const uint8_t *decoderParam = packet + TB710FU_GPR_HEADER_BYTES + 16;
@@ -558,14 +570,11 @@ static void testReach(void)
     CHECK_EQ(le32(decoderParam), TB710FU_AR_IID_PLAY_DEC, "decoder parameter");
     CHECK_EQ(le32(converterParam), TB710FU_AR_IID_PLAY_CNV, "converter parameter");
     CHECK_EQ(le32(decoderParam + 28) & 0xffffu, 16, "decoder keeps the client bit depth");
-    CHECK_EQ(le32(converterParam + 28) & 0xffffu, 32, "converter feeds the speaker bit depth");
-    /* Slots 0..3 are left, right, left, right on this board: repeating FL/FR keeps all four
-     * amplifiers fed, where FL/FR/LS/RS would leave slots 2 and 3 silent. */
-    const uint8_t *converterMap = converterParam + 44;
-    CHECK_EQ(converterMap[0], 1u, "slot 0 is the front left channel");
-    CHECK_EQ(converterMap[1], 2u, "slot 1 is the front right channel");
-    CHECK_EQ(converterMap[2], 1u, "slot 2 repeats the front left channel");
-    CHECK_EQ(converterMap[3], 2u, "slot 3 repeats the front right channel");
+    CHECK_EQ(le32(decoderParam + 44) & 0xffffu, 0x0201u, "stereo decoder preserves FL and FR");
+    CHECK_EQ(le32(converterParam + 4), 0x08001024u, "MFC output configuration");
+    CHECK_EQ(le32(converterParam + 20), 0x00040020u, "converter outputs four 32-bit channels");
+    CHECK_EQ(le32(converterParam + 24), 0x00020001u, "first speaker pair is FL FR");
+    CHECK_EQ(le32(converterParam + 28), 0x00020001u, "second speaker pair repeats FL FR");
 
     const uint32_t shmem = tb710fu_ar_config_playback_shmem(packet, (uint32_t)sizeof packet, &gpr, 12, &client);
     CHECK_EQ(tb710fu_gpr_decode(packet, shmem, &decoded), Tb710fuGprOk, "shared-memory config decodes");
@@ -721,9 +730,10 @@ static void testEngine(void)
         config.tdm.interface = 1;
         config.tdm.sd_line = 0;
         config.tdm.ws_source = 1;
-        config.tdm.slots = 4;
+        config.tdm.slots = 8;
         config.tdm.slot_bits = 32;
         config.tdm.channels = 4;
+        config.tdm.use_tdm = 1;
         config.mic.lpaif = 1;
         config.mic.codec_dma_index = 4;
         config.mic.channel_mask = 0x3;

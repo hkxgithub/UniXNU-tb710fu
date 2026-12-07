@@ -116,14 +116,19 @@ static int emit(Tb710fuAudioGraph *g, uint64_t now_us, uint8_t *packet)
                                   &token);
         break;
     }
-    case Tb710fuGraphSpeakerOpen: size = tb710fu_ar_open_speaker(packet, TB710FU_GPR_MAX_PACKET, &g->gpr, 0); break;
-    case Tb710fuGraphPlaybackOpen: size = tb710fu_ar_open_playback(packet, TB710FU_GPR_MAX_PACKET, &g->gpr, 0); break;
+    case Tb710fuGraphSpeakerOpen:
+        size = tb710fu_ar_open_speaker(packet, TB710FU_GPR_MAX_PACKET, &g->gpr, 0, g->config.tdm.use_tdm);
+        break;
+    case Tb710fuGraphPlaybackOpen:
+        size = tb710fu_ar_open_playback(packet, TB710FU_GPR_MAX_PACKET, &g->gpr, 0, g->config.tdm.use_tdm);
+        break;
     case Tb710fuGraphSpeakerCfg:
         size = tb710fu_ar_config_speaker(packet, TB710FU_GPR_MAX_PACKET, &g->gpr, 0, &g->config.speaker,
                                          &g->config.tdm);
         break;
     case Tb710fuGraphPlaybackCfg:
-        size = tb710fu_ar_config_playback(packet, TB710FU_GPR_MAX_PACKET, &g->gpr, 0, &client, &g->config.speaker);
+        size = tb710fu_ar_config_playback(packet, TB710FU_GPR_MAX_PACKET, &g->gpr, 0, &client,
+                                          &g->config.speaker, g->config.tdm.use_tdm);
         break;
     case Tb710fuGraphShmemCfg:
         size = tb710fu_ar_config_playback_shmem(packet, TB710FU_GPR_MAX_PACKET, &g->gpr, 0, &client);
