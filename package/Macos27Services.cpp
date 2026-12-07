@@ -19,6 +19,7 @@ extern "C" void tb710fu_battery_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_adsp_probe(void) __attribute__((weak_import));
 extern "C" int tb710fu_iris_validate_boot_firmware(void) __attribute__((weak_import));
 extern "C" void tb710fu_iris_query_pas(void);
+extern "C" void tb710fu_iris_check_hfi_bootstrap(void);
 extern "C" int tb710fu_iris_prepare_rails(void);
 extern "C" int tb710fu_iris_exercise_clocks(void);
 extern "C" void tb710fu_audio_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuAudioService.cpp") __attribute__((weak_import));
@@ -220,8 +221,10 @@ extern "C" void native_tb710fu_services_start(void)
 
     unsigned video = 0;
     const bool videoRequested = PE_parse_boot_argn("vpu", &video, sizeof(video));
-    if (videoRequested && video == 3)
+    if (videoRequested && video == 3) {
         tb710fu_iris_query_pas();
+        tb710fu_iris_check_hfi_bootstrap();
+    }
 
     /* Optional VPU firmware was staged separately. Validate its MDT layout
      * while the boot addon is still accessible. */

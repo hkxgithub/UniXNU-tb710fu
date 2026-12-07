@@ -65,14 +65,23 @@ A successful cycle reports `TB710FU Iris: VideoCC result=0 stage=12 restore=0`
 and `codec=196000000`. The controller rate reflects its own divider.
 Open the VideoToolbox transport after firmware acknowledges HFI init.
 
-## PAS capability query
+## PAS and HFI preflight
 
 Boot with `vpu=3` to ask the secure monitor whether Iris PAS peripheral 9
-is supported. The Iris addon is optional. `TB710FU Iris: PAS id=9 transport=0 value=1`
-is the expected result. The query shares the board's existing Qualcomm
-SMC64 transport, including WAITQ_WAKE acknowledgement. This stage verifies
-only the capability bit. PAS authentication and reset require the board's
-DMA and clock setup.
+is supported and build the initial HFI data in CPU memory. The Iris addon
+is optional. Expected kernel log lines:
+
+- `TB710FU Iris: PAS id=9 transport=0 value=1`
+- `TB710FU Iris: HFI bootstrap table=456 queues=3 ring_bytes=819200 SYS_INIT=320 packets=8`
+
+The PAS query reuses the board's Qualcomm SMC64 transport, including
+WAITQ_WAKE acknowledgement. The HFI preflight follows the native
+Caihong Iris33 ABI. It builds three 800 KiB queue descriptors in a 3 MiB
+command window and encodes the eight-packet SYS_INIT and UBWC setup.
+Host tests compare the complete 456-byte table and 320-byte packet against
+the wire words and check the TB710FU command IOVA window boundaries. A
+live firmware start still needs verified SMMU mappings, the SFR and
+firmware memory-map pages, PAS authentication and an HFI response.
 
 ## Apps SMMU inspection
 
@@ -110,7 +119,7 @@ with two 32-bit writes to a disabled bank. The current ArmSmmu4K context
 API requires a real 64-bit TTBR access, so Iris needs a platform-supported
 context programming path before enabling DMA.
 
-To exercise the clock sequence and the SMMU snapshot without hardware:
+Run the clock, SMMU and HFI host checks with:
 
 ```sh
 c++ -std=c++17 -Wall -Wextra -Werror -I package/Tb710fuIris \
@@ -122,6 +131,11 @@ c++ -std=c++17 -Wall -Wextra -Werror -I package/Tb710fuIris \
   scripts/tests/tb710fu_iris_smmu_test.cpp package/Tb710fuIris/Tb710fuIrisSmmu.cpp \
   -o /tmp/tb710fu-iris-smmu-test
 /tmp/tb710fu-iris-smmu-test
+
+c++ -std=c++17 -Wall -Wextra -Werror -I package/Tb710fuIris \
+  scripts/tests/tb710fu_iris_hfi_test.cpp package/Tb710fuIris/Tb710fuIrisHfi.cpp \
+  -o /tmp/tb710fu-iris-hfi-test
+/tmp/tb710fu-iris-hfi-test
 ```
 
 ## Packaging and verification

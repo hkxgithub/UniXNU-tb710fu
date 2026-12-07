@@ -10,6 +10,7 @@
 #include "../Tb710fuA750/Tb710fuQualcommScm.h"
 #include "../Tb710fuAdsp/QcomScm.h"
 #include "Tb710fuIrisClock.h"
+#include "Tb710fuIrisHfi.h"
 #include "Tb710fuIrisSmmu.h"
 
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void);
@@ -201,6 +202,18 @@ extern "C" void tb710fu_iris_query_pas(void)
                                       qcom_scm_args(1, QCOM_SCM_VAL, 0, 0), kIrisPas);
     printf("TB710FU Iris: PAS id=%u transport=%lld value=%llu\n", kIrisPas,
            static_cast<long long>(result.transport), static_cast<unsigned long long>(result.result));
+}
+
+extern "C" void tb710fu_iris_check_hfi_bootstrap(void)
+{
+    IrisHfiQueueTable table;
+    IrisHfiSystemInit init;
+    if (!tb710fu_iris_hfi_bootstrap(kIrisCommandIovaBase, table, init)) {
+        printf("TB710FU Iris: HFI bootstrap layout rejected\n");
+        return;
+    }
+    printf("TB710FU Iris: HFI bootstrap table=%u queues=%u ring_bytes=%u SYS_INIT=%u packets=%u\n",
+           table.size, table.active_queues, table.queue[0].size_words * 4u, init.size, init.packets);
 }
 
 extern "C" int tb710fu_iris_prepare_rails(void)
