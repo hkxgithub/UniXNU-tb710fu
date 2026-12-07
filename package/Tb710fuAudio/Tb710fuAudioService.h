@@ -59,7 +59,7 @@ static constexpr uint32_t kResetPin[kAmpCount] = {9, 8, 2, 60};
 static constexpr char kAcfDefault[] = "/private/var/firmware/awinic/aw88461_tb710fu.bin";
 static constexpr char kChannel[] = "adsp_apps";        // sm8650.dtsi: gpr qcom,glink-channels
 static constexpr uint32_t kI2cTimeoutUs = 2000;
-static constexpr uint32_t kTickMs = 10;
+static constexpr uint32_t kTickMs = 4;
 static constexpr uint32_t kRing = 8;
 static constexpr uint32_t kMessage = TB710FU_GPR_MAX_PACKET;
 

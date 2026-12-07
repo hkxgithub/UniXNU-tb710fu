@@ -18,3 +18,5 @@
 0018-tb710fu-macos-pageout-balance.patch
 0019-tb710fu-macos-idle-compressor.patch
 0020-tb710fu-memorystatus-clean-warn.patch
+0021-tb710fu-adhoc-library-validation.patch
+0022-tb710fu-audio-hal-mount.patch

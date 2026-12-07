@@ -245,7 +245,13 @@ int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
 {
     if (chunk >= TB710FU_AUDIO_CHUNKS || !sharedHeader || !shared) return -1;
     IOLockLock(stateLock);
-    if (graph.step != Tb710fuGraphRunning || !graph.handle || graph.waiting || !linkReady()) {
+    if (graph.step != Tb710fuGraphRunning || !graph.handle || !linkReady()) {
+        IOLockUnlock(stateLock);
+        return -1;
+    }
+    const uint32_t produced = sharedHeader->produced;
+    const uint32_t consumed = sharedHeader->consumed;
+    if (produced - consumed >= TB710FU_AUDIO_CHUNKS) {
         IOLockUnlock(stateLock);
         return -1;
     }
@@ -256,12 +262,17 @@ int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
     } else {
         tb710fu_audio_apply_gain(samples, TB710FU_AUDIO_CHUNK_BYTES / sizeof(*samples), volumeDb);
     }
+    sharedHeader->produced = produced + 1u;
     int rc = 0;
-    if (tb710fu_graph_write(&graph, offset, TB710FU_AUDIO_CHUNK_BYTES, nowUs())) {
-        rc = -1;
-    } else {
-        sharedHeader->produced = sharedHeader->produced + 1u;
-        native_tb710fu_audio_stats[13] = (int32_t)graph.write_done;
+    if (!graph.waiting) {
+        const uint32_t nextChunk = consumed % TB710FU_AUDIO_CHUNKS;
+        const uint64_t nextOffset = TB710FU_AUDIO_SHARED_HEADER + nextChunk * TB710FU_AUDIO_CHUNK_BYTES;
+        if (!tb710fu_graph_write(&graph, nextOffset, TB710FU_AUDIO_CHUNK_BYTES, nowUs())) {
+            sharedHeader->consumed = consumed + 1u;
+            native_tb710fu_audio_stats[13] = (int32_t)graph.write_done;
+        } else {
+            rc = -1;
+        }
     }
     IOLockUnlock(stateLock);
     return rc;

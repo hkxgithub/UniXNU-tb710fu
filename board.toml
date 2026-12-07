@@ -172,7 +172,6 @@ kernel_args = [
   "gpu-stock-dvfs=1",
   "adsp=2",
   "audio=4",
-  "audio-tdm-sd=1",
   "battery=1",
   "tb710fu-cpufreq=4",
   "tb710fu-touch=3",

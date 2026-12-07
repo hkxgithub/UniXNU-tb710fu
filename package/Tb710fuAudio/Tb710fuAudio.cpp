@@ -593,6 +593,17 @@ void Tb710fuAudioDevice::tickOnce()
             serviceRing();
             (void)tb710fu_graph_timeout(&graph, now);
             (void)tb710fu_graph_pump(&graph, now);
+            if (graph.step == Tb710fuGraphRunning && graph.handle && !graph.waiting && sharedHeader) {
+                const uint32_t consumed = sharedHeader->consumed;
+                const uint32_t produced = sharedHeader->produced;
+                if (consumed < produced) {
+                    const uint32_t chunk = consumed % TB710FU_AUDIO_CHUNKS;
+                    const uint64_t offset = TB710FU_AUDIO_SHARED_HEADER + chunk * TB710FU_AUDIO_CHUNK_BYTES;
+                    if (!tb710fu_graph_write(&graph, offset, TB710FU_AUDIO_CHUNK_BYTES, now)) {
+                        sharedHeader->consumed = consumed + 1u;
+                    }
+                }
+            }
         }
         if (graph.step == Tb710fuGraphFailed) {
             lastError = graph.last_error ? graph.last_error : Tb710fuAudioErrorGraph;
@@ -625,12 +636,12 @@ void tb710fu_audio_parse_options(Tb710fuAudioBootOptions *o)
     memset(o, 0, sizeof *o);
     uint32_t value = 0;
     o->rate = 48000;
-    o->speakerBits = 32;
-    o->speakerChannels = 4;      // dai-tdm-slot-num
+    o->speakerBits = 16;
+    o->speakerChannels = 2;      // I2S_SINK on single SD0 line (hardware-verified stage=4/4)
     o->captureBits = 16;
     o->captureChannels = 2;
     o->tdmInterface = 1;         // secondary: SECONDARY_TDM_RX_0
-    o->tdmSd = 0;
+    o->tdmSd = 1;                // I2S_SD0 (1-based in AudioReach)
     o->tdmWs = 1;                // internal
     o->tdmParam = 0;
     o->gprDst = TB710FU_GPR_DOMAIN_ADSP;
