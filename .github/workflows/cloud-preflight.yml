@@ -4,11 +4,11 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: tb710fu-macos-cloud
+  group: tb710fu-macos-intel-preflight
   cancel-in-progress: false
 jobs:
   preflight:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -20,6 +20,9 @@ jobs:
           set -euo pipefail
           sw_vers
           uname -m
+          df -h .
+          command -v aea hdiutil diskutil
+          sudo -n true
           ls -d /Applications/Xcode_*.app
           test -d /Applications/Xcode_26.6.app/Contents/Developer
           export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
@@ -27,5 +30,3 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk macosx --show-sdk-version
           python3 --version
-          df -h .
-          printf 'Verified runner prerequisites for the pinned official workflow.\n' >> "$GITHUB_STEP_SUMMARY"
