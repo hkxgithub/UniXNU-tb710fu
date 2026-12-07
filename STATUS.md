@@ -5,7 +5,7 @@
 
 ## Hardware-Verified Progress on `dev` · 2026-12-07
 
-- **Current B-slot image**: `dev@649e98b` + `audio-tdm-sd=1` (CI `47704972781`, `out/dev-649e98b-audio-drain/signed-sd1/`, `vendor_boot_b` sha256 `50298775...`, `vbmeta_b` sha256 `de142aa5...`; boot-args `999 B < 1024 B`).
+- **Current B-slot image**: `dev@d32a8be` (CI native `47730098343`, strict prelink + HAL `47731435838`, `out/dev-d32a8be-audio-hal/signed/`, `vendor_boot_b` sha256 `891e3993...`, `vbmeta_b` sha256 `ea1c27a7...`; boot-args `984 B < 1024 B`).
 - **Mac App Store & FairPlay/ACM (`f6c180e`, `2c0a749`, `d55b8a4`) — HARDWARE VERIFIED**:
   - Prelinked `com.apple.driver.FairPlayIOKit` + `com.apple.driver.AppleCredentialManager` (`acm_fastsim=1` fixes black desktop SEP timeout), ported `UniXNU@cf924b27` (`vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd`), backported `SoftwareAES@e060206f` (`0x899` FairPlay wrapping key), and injected `serial-number=TB7631DACB7`.
   - User confirmed native Mac App Store downloads work cleanly.
@@ -17,12 +17,13 @@
   - Added real PMIC-GLINK `AppleSMC` (`Tb710fuSmc.cpp`), fixing `PerfPowerServices` 100% CPU loop (~90x reduction).
   - Tuned GPU DCVS (366/422 MHz UI floors, 72–82°C smooth thermal taper vs 90°C cliff), CPU/DDR touch boost, and ported 3 upstream `UniXNU` macOS VM patches (`0018` `macos-pageout-balance`, `0019` `4K 4x free-page reserve + idle compressor`, `0020` `memorystatus-clean-warn`).
   - Verified on hardware: 3–6 vsync frame lag dropped >3x (87% of frames in tightest 2-vsync bucket), GPU peak 720 MHz / idle 231 MHz (`54.5°C`), `faults=0/0/0`.
-- **AW88461 + ADSP Speaker Audio (`8835b2e`, `aa299e6`, `e0573be`, `649e98b`) — IN PROGRESS (STAGE 3/4)**:
+- **AW88461 + ADSP Speaker Audio & CoreAudio HAL (`8835b2e`..`d32a8be`) — HARDWARE VERIFIED STAGE 4/4 (HAL STAGED)**:
   - Enabled GCC `i2c_hub_4` clocks (`0x152008`), `gpio72/73` `i2chub0_se4` pinmux, 100 kHz SCL counters, AW88461 reset release, 8-bit register wire format, and GENI NACK drain; packed `aw88461_tb710fu.bin` in NGPUADD2 RAM addon.
-  - Verified on hardware: 3/4 AW88461 amps (`0x34`/`0x35`/`0x37`, chip ID `0x2308`) load all 75 stock ACF pairs (`10/10` readback ok, `267` I2C ops, 0 write errors), `Tb710fuAudioDevice` registered (`registered=1`), ADSP GPR/APM passes 8/10 graph steps (`SpfProbe`..`PlaybackPrepare`).
-  - **Next open items**:
-    1. Wire `prm_clock_attr()` (Q6PRM `LPASS_CLK_ID_SEC_MI2S_IBIT`) before `SpeakerStart` (step 8 `status=0x1`) + check `amp 2` (`0x36`, `TLMM 2` EGPIO).
-    2. Build & install CoreAudio `AudioServerPlugIn` (`Tb710fuAudio.driver` -> `/Library/Audio/Plug-Ins/HAL/`) speaking `Tb710fuAudioAbi.h`.
+  - Verified on hardware: 3/4 AW88461 amps (`0x34`/`0x35`/`0x37`, chip ID `0x2308`) load all 75 stock ACF pairs (`10/10` readback ok, `267` I2C ops, 0 write errors), and with `2ch/16bit@48000` on `I2S_SD0=1` ADSP AudioReach reaches `stage=4/4` (`step=19` Running, `st=0`, `gpr=14/11/1`).
+  - Built and staged `Tb710fuAudio.driver` (`hal/Tb710fuAudioPlugIn.c`, CDHash `871ffe0c...` in trustcache) to `/private/var/ngpu/audio/Tb710fuAudio.driver` (ready to copy to `/Library/Audio/Plug-Ins/HAL/`).
+- **PlayCover iOS App Launch (`592fba9`, `d32a8be`) — FLASHED, AWAITING USER APP LAUNCH TEST**:
+  - Root-caused `minecraftpe` & `Runner/UZN` crashes: `F_CHECK_LV` (`different Team IDs`) under release AMFI ignoring `amfi_get_out_of_my_way=1`.
+  - Added `patches/xnu/core/0021-tb710fu-adhoc-library-validation.patch` relaxing `mac_file_check_library_validation` only for non-platform ad-hoc processes (`TeamID==NULL`) under `no-lc=1`.
 
 ## Current Release Baseline (`main`)
 
