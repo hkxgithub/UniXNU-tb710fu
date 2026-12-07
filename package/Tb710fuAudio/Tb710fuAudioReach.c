@@ -263,7 +263,11 @@ static void frame_size_factor(W *w, uint32_t iid)
 
 static void channel_map(W *w, unsigned channels)
 {
-    for (unsigned i = 0; i < channels; ++i) put8(w, i + 1);   /* FL = 1, FR = 2, then the TDM slots */
+    /* The board's four AW88461 parts hang off TDM slots 0..3 in the order left, right, left,
+     * right (sm8650-lenovo-tb710fu.dts: awinic,audio-channel 0..3 with dai-tdm-slot-rx-mask
+     * <1 1 1 1>). The default FL, FR, LS, RS mapping silences slots 2 and 3, so a four-channel
+     * backend must repeat the front pair instead. */
+    for (unsigned i = 0; i < channels; ++i) put8(w, (channels == 4u && (i & 1u)) ? 2u : 1u);
 }
 
 uint32_t tb710fu_ar_config_speaker(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr, uint32_t token,

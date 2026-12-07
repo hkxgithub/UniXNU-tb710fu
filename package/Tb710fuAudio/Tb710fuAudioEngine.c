@@ -102,7 +102,11 @@ static int emit(Tb710fuAudioGraph *g, uint64_t now_us, uint8_t *packet)
     uint32_t token = 0;
     uint32_t size;
     Tb710fuFormat client = g->config.speaker;
+    /* The stream side stays the stereo 16-bit format the HAL writes (4096 B = 1024 frames at
+     * 2ch/16-bit); the PCM converter turns it into the speaker format, which is the four-slot
+     * 32-bit TDM frame the amplifiers sit on. */
     client.bits = TB710FU_AUDIO_CLIENT_PCM_BITS;
+    client.channels = TB710FU_AUDIO_CLIENT_PCM_CHANNELS;
 
     switch (g->step) {
     case Tb710fuGraphSpfProbe: {

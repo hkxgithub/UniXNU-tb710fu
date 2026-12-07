@@ -310,6 +310,61 @@ static void configureI2cHub4PinsAndResetAmps()
     map->release();
 }
 
+/*
+ * The board DTS applies tdm1_default through the sndcard node's pinctrl-0, which macOS has no
+ * driver for, so nothing on this side ever muxed gpio121..124 away from GPIO mode. The AW88461
+ * parts then see no bit clock and report SYSST.NOCLKS (bit 5), which blocks their unmute.
+ *
+ * sm8650-lenovo-tb710fu.dts, all four groups identical in the properties that matter:
+ *   clk-pins  gpio121 i2s1_sck    drive-strength 8, bias-disable
+ *   ws-pins   gpio123 i2s1_ws     drive-strength 8, bias-disable
+ *   din-pins  gpio122 i2s1_data0  drive-strength 8, bias-disable
+ *   dout-pins gpio124 i2s1_data1  drive-strength 8, bias-disable
+ *
+ * msm_pinmux_set_mux() writes the index of the requested function inside the pin's funcs array,
+ * not the enum id: pinctrl-sm8650.c lists gpio first and i2s1_* second for all four pins, so the
+ * value is 1. mux_bit is 2, drv_bit is 6, and msm_regval_to_drive(v) is (v + 1) * 2, so 8 mA is 3.
+ * bias-disable leaves pull at 0. The DTS sets no output-high/output-low on any of them, so OE
+ * (bit 9) stays clear and the LPASS block, not the TLMM pad driver, owns the direction.
+ */
+static bool configureTdmPins()
+{
+    constexpr uint32_t kFuncI2s1 = 1u;
+    constexpr uint32_t kMuxShift = 2u;
+    constexpr uint32_t kDriveShift = 6u;
+    constexpr uint32_t kDrive8mA = 3u;
+    struct Pin {
+        uint32_t gpio;
+        const char *name;
+    };
+    const Pin pins[] = {
+        {121u, "sck"},
+        {123u, "ws"},
+        {122u, "data0"},
+        {124u, "data1"},
+    };
+    IOMemoryDescriptor *tlmm =
+        IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)kTlmmBase, kTlmmBytes, kIODirectionInOut);
+    IOMemoryMap *map = tlmm ? tlmm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (tlmm) tlmm->release();
+    if (!map) {
+        tb710fu_audio_note("tdm: TLMM did not map\n");
+        return false;
+    }
+    uint8_t *base = (uint8_t *)map->getVirtualAddress();
+    const uint32_t cfg = (kFuncI2s1 << kMuxShift) | (kDrive8mA << kDriveShift);
+    for (unsigned i = 0; i < sizeof pins / sizeof pins[0]; ++i) {
+        volatile uint32_t *ctl = (volatile uint32_t *)(base + pins[i].gpio * kTlmmPinStride);
+        const uint32_t before = *ctl;
+        *ctl = cfg;
+        const uint32_t after = *ctl;
+        printf("TB710FU audio: tdm pin gpio%u %s cfg=%08x->%08x\n", pins[i].gpio, pins[i].name, before, after);
+    }
+    map->release();
+    tb710fu_audio_note("tdm pins muxed (i2s1 sck/ws/data0/data1)\n");
+    return true;
+}
+
 bool Tb710fuAudioDevice::bringUpI2c()
 {
     if (!enableI2cHub4Clocks()) {
@@ -317,6 +372,7 @@ bool Tb710fuAudioDevice::bringUpI2c()
         return false;
     }
     configureI2cHub4PinsAndResetAmps();
+    configureTdmPins();   // the sndcard's pinctrl-0 has no driver here; without it the amps see no bclk
     if (!i2c.mapRegisters()) {
         tb710fu_audio_note("i2c: i2c_hub_4 at 0x%08x did not map\n", kI2cBase);
         lastError = Tb710fuAudioErrorI2c;
@@ -441,7 +497,11 @@ bool Tb710fuAudioDevice::bringUpAmps()
 
 void Tb710fuAudioDevice::enablePlaybackAmps(uint64_t now)
 {
-    constexpr uint32_t kAttempts = 20;
+    /* The amplifier only reports BSTS/CLKS/PLLS once the TDM bit clock is running, which happens
+     * when the DSP's hardware endpoint actually starts streaming - later than the first write.
+     * Keep polling for half a minute instead of giving up after one second; the earlier window
+     * expired long before the clock appeared and left the parts muted for the whole session. */
+    constexpr uint32_t kAttempts = 600;
     constexpr uint64_t kRetryUs = 50000u;
     if (!graph.write_done || ampEnableAttempts >= kAttempts || now < ampEnableAfterUs) return;
     ampEnableAfterUs = now + kRetryUs;
@@ -459,6 +519,44 @@ void Tb710fuAudioDevice::enablePlaybackAmps(uint64_t now)
         }
     }
     if (!pending) ampEnableAttempts = kAttempts;
+}
+
+/*
+ * The TDM bit clock (dai@40's "bclk") is served by the DSP's own resource manager: sm8650.dtsi
+ * clocks = <&q6prmcc LPASS_CLK_ID_SEC_TDM_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>. Linux gets it
+ * through q6prm, which votes on PRM port 2 over GPR. Nothing on the macOS side ever did, so the
+ * LPASS never started the SEC_TDM bit clock and the amplifiers stayed in SYSST.NOCLKS.
+ *
+ * The request is fire-and-forget: it goes out on the same GLINK channel the graph uses, and any
+ * answer lands in the ring as an unclaimed PRM completion, which the graph counts as foreign.
+ * Losing that race must not stop the graph, so the answer is not awaited here.
+ */
+bool Tb710fuAudioDevice::requestTdmClock()
+{
+    uint8_t packet[kMessage];
+    /* One bclk per slot bit: rate x slots x slot_width, from the same TDM frame the endpoint runs. */
+    const uint32_t slots = graphConfig.tdm.slots ? graphConfig.tdm.slots : options.speakerChannels;
+    const uint32_t slotBits = graphConfig.tdm.slot_bits ? graphConfig.tdm.slot_bits : options.speakerBits;
+    const uint32_t hz = options.rate * slots * slotBits;
+    const uint32_t bytes = tb710fu_ar_prm_clock(packet, sizeof packet, &graph.gpr, 0,
+                                                TB710FU_AR_CLK_SEC_TDM_IBIT, hz);
+    if (!bytes) {
+        tb710fu_audio_note("prm: bclk request did not encode\n");
+        return false;
+    }
+    /* The builder wrote token 0; give it a real one so a completion can be told apart. */
+    const uint32_t token = graph.gpr.next_token + 1u;
+    graph.gpr.next_token = token;
+    packet[16] = (uint8_t)token;
+    packet[17] = (uint8_t)(token >> 8);
+    packet[18] = (uint8_t)(token >> 16);
+    packet[19] = (uint8_t)(token >> 24);
+    graph.gpr.sent++;
+    const int rc = pushPacket(packet, bytes);
+    printf("TB710FU audio: prm bclk request clock=%u hz=%u token=%u rc=%d\n",
+           (unsigned)TB710FU_AR_CLK_SEC_TDM_IBIT, hz, token, rc);
+    tb710fu_audio_note("prm bclk %u Hz rc=%d\n", hz, rc);
+    return rc == 0;
 }
 
 bool Tb710fuAudioDevice::bringUpGraph()
@@ -803,6 +901,9 @@ void Tb710fuAudioDevice::tickOnce()
         }
         // Start command deadlines only when the remote GLINK channel can answer.
         if (graph.step != Tb710fuGraphFailed && linkReady()) {
+            /* Ask for the TDM bit clock once AudioReach has answered, so the request cannot race
+             * the SPF probe, and well before the speaker endpoint starts. */
+            if (!tdmClockRequested && graph.step != Tb710fuGraphSpfProbe) tdmClockRequested = requestTdmClock();
             serviceRing();
             (void)tb710fu_graph_timeout(&graph, now);
             (void)tb710fu_graph_pump(&graph, now);
@@ -851,8 +952,11 @@ void tb710fu_audio_parse_options(Tb710fuAudioBootOptions *o)
     memset(o, 0, sizeof *o);
     uint32_t value = 0;
     o->rate = 48000;
-    o->speakerBits = 16;
-    o->speakerChannels = 2;      // I2S_SINK on single SD0 line (hardware-verified stage=4/4)
+    /* The board DTS's "Secondary TDM0 Playback" link is dai-tdm-slot-num 4, dai-tdm-slot-width 32,
+     * dai-tdm-slot-rx-mask <1 1 1 1>, with one AW88461 per slot. A 2-channel/16-bit endpoint makes
+     * the DSP feed a stereo stream into that four-slot frame, which plays as silence. */
+    o->speakerBits = 32;
+    o->speakerChannels = 4;
     o->captureBits = 16;
     o->captureChannels = 2;
     o->tdmInterface = 1;         // secondary: SECONDARY_TDM_RX_0

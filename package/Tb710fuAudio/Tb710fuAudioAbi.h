@@ -39,8 +39,13 @@ extern "C" {
 
 #define TB710FU_AUDIO_CHUNK_BYTES 4096u
 #define TB710FU_AUDIO_CHUNKS 4u
+/* The client side of the shared buffer is the stereo 16-bit format the HAL writes (the same
+ * format CoreAudio hands it); the PCM converter expands it into the speaker's four-slot TDM
+ * frame. 4096 bytes / (2 channels x 2 bytes) = 1024 frames = 21.33 ms at 48 kHz. */
 #define TB710FU_AUDIO_CLIENT_PCM_BITS 16u
-#define TB710FU_AUDIO_FRAMES_PER_CHUNK (TB710FU_AUDIO_CHUNK_BYTES / 8u)   /* 4 channels, 16-bit */
+#define TB710FU_AUDIO_CLIENT_PCM_CHANNELS 2u
+#define TB710FU_AUDIO_FRAMES_PER_CHUNK \
+    (TB710FU_AUDIO_CHUNK_BYTES / (TB710FU_AUDIO_CLIENT_PCM_CHANNELS * (TB710FU_AUDIO_CLIENT_PCM_BITS / 8u)))
 #define TB710FU_AUDIO_SHARED_BYTES (TB710FU_AUDIO_CHUNK_BYTES * TB710FU_AUDIO_CHUNKS)
 #define TB710FU_AUDIO_TEXT_BYTES 256u
 

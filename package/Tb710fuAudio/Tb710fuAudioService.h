@@ -143,6 +143,7 @@ public:
     uint32_t streamMask = 0;
     uint32_t ampEnableAttempts = 0;
     uint64_t ampEnableAfterUs = 0;
+    bool tdmClockRequested = false;
     bool ioAudioFamily = false;   // looked up by name at start; never a link symbol
 
     bool setup();
@@ -151,6 +152,7 @@ public:
     void enablePlaybackAmps(uint64_t now);
     bool loadAcf();
     bool bringUpGraph();
+    bool requestTdmClock();
     bool startGraph(bool allowStreaming);
     bool mapBuffer();
     void tickOnce();

@@ -538,6 +538,16 @@ static void testReach(void)
     const uint32_t cfgPlain = tb710fu_ar_config_speaker(packet, (uint32_t)sizeof packet, &gpr, 10, &speaker, &tdm);
     CHECK_EQ(cfgTdm, cfgPlain + 24, "and it is only there when asked for");
 
+    /* The bit clock the amplifiers gate their unmute on is a PRM vote, not an APM parameter. */
+    const uint32_t prm = tb710fu_ar_prm_clock(packet, (uint32_t)sizeof packet, &gpr, 20,
+                                              TB710FU_AR_CLK_SEC_TDM_IBIT, 48000u * 4u * 32u);
+    CHECK(prm > TB710FU_GPR_HEADER_BYTES, "the bclk request encodes");
+    CHECK_EQ(tb710fu_gpr_decode(packet, prm, &decoded), Tb710fuGprOk, "bclk request decodes");
+    CHECK_EQ(decoded.opcode, TB710FU_AR_OP_PRM_REQUEST, "bclk is a PRM request");
+    CHECK_EQ(decoded.dst_port, TB710FU_GPR_PORT_PRM, "and it goes to the resource manager");
+    CHECK_EQ(decoded.token, 20, "the PRM request carries its token");
+    CHECK(containsWord(packet, prm, TB710FU_AR_CLK_SEC_TDM_IBIT), "the SEC_TDM clock id is named");
+
     Tb710fuFormat client = speaker;
     client.bits = TB710FU_AUDIO_CLIENT_PCM_BITS;
     const uint32_t playbackCfg = tb710fu_ar_config_playback(packet, (uint32_t)sizeof packet, &gpr, 11, &client, &speaker);
@@ -549,6 +559,13 @@ static void testReach(void)
     CHECK_EQ(le32(converterParam), TB710FU_AR_IID_PLAY_CNV, "converter parameter");
     CHECK_EQ(le32(decoderParam + 28) & 0xffffu, 16, "decoder keeps the client bit depth");
     CHECK_EQ(le32(converterParam + 28) & 0xffffu, 32, "converter feeds the speaker bit depth");
+    /* Slots 0..3 are left, right, left, right on this board: repeating FL/FR keeps all four
+     * amplifiers fed, where FL/FR/LS/RS would leave slots 2 and 3 silent. */
+    const uint8_t *converterMap = converterParam + 44;
+    CHECK_EQ(converterMap[0], 1u, "slot 0 is the front left channel");
+    CHECK_EQ(converterMap[1], 2u, "slot 1 is the front right channel");
+    CHECK_EQ(converterMap[2], 1u, "slot 2 repeats the front left channel");
+    CHECK_EQ(converterMap[3], 2u, "slot 3 repeats the front right channel");
 
     const uint32_t shmem = tb710fu_ar_config_playback_shmem(packet, (uint32_t)sizeof packet, &gpr, 12, &client);
     CHECK_EQ(tb710fu_gpr_decode(packet, shmem, &decoded), Tb710fuGprOk, "shared-memory config decodes");
@@ -856,7 +873,7 @@ static void testAbi(void)
     CHECK_EQ(offsetof(Tb710fuAudioStatus, magic), 0u, "magic first");
     CHECK_EQ(offsetof(Tb710fuAudioStatus, amp_identity[0]) % 4, 0u, "identity array is word aligned");
     CHECK_EQ(TB710FU_AUDIO_SHARED_BYTES, 16384u, "four 4 KiB chunks");
-    CHECK_EQ(TB710FU_AUDIO_FRAMES_PER_CHUNK, 512u, "512 frames per chunk at four channels and 16 bits");
+    CHECK_EQ(TB710FU_AUDIO_FRAMES_PER_CHUNK, 1024u, "1024 frames per chunk at two channels and 16 bits");
     CHECK_EQ(sizeof(Tb710fuAudioSharedHeader), TB710FU_AUDIO_SHARED_HEADER, "the header is exactly 64 bytes");
 
     CHECK_EQ(tb710fu_audio_gain_ppm(0), 1000000, "0 dB is unity");
