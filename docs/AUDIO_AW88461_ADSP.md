@@ -242,9 +242,10 @@ Default `audio=0`: nothing is mapped, nothing is written, no GLINK client is tak
 | `audio-tdm-param` | `0` | 1 = also send the unverified TDM parameter `0x0800101A` |
 | `audio-gpr-src` / `audio-gpr-dst` | `3` / `2` | GPR domains (APPS / ADSP) |
 | `audio-acf` | `/private/var/firmware/awinic/aw88461_tb710fu.bin` | ACF path on the Data volume |
+| `audio-pa` | `0xd0000000` | Page-aligned DSP buffer base within the 64 KiB low-DRAM reservation in `board.toml` |
 
-The ACF file must be staged on the Data volume (the firmware is never committed): copy
-`awinic/aw88461_tb710fu.bin` from the stock firmware set to that path, or point `audio-acf=` at it.
+The driver reads the stock ACF from the Data volume first. The boot addon also accepts
+`EFI/UniXNU/firmware/Adsp/aw88461_tb710fu.bin` and `awinic/aw88461_tb710fu.bin`.
 
 ## Bring-up stages and what each proves
 
@@ -265,9 +266,10 @@ DSP capture graphs. A successful sequence establishes that APM accepted the requ
 Playback still requires an audible test. Microphone capture requires the native WCD9395 and SoundWire route,
 a PCM read path, and a recording test.
 
-`audio=4` — maps the contiguous region, sends it to the DSP, and accepts chunks from the user client. **Proves**:
-the path from a HAL-style client to the DSP buffer. Audible playback also needs the TDM output and unmuted
-AW88461 amplifiers. Acoustic capture needs the WCD9395 input route and a SoundWire host port carrying samples.
+`audio=4` starts streaming on a worker after CDC has finished its SMMU takeover. It reuses a verified Stage-1
+identity context for the ADSP stream mappings, then sends the low-DRAM buffer to the DSP. If the routes fail
+verification, audio stays at graph-only stage 3. A successful DMA transfer establishes the path from the HAL
+client to the DSP. Audible playback also needs the TDM output and unmuted amplifiers.
 
 ## What is not verified, and how to settle it
 

@@ -57,6 +57,7 @@ volatile int32_t native_tb710fu_audio_stats[16];
 volatile int32_t native_tb710fu_audio_pins[4];   // TLMM GPIO_CFG of the four reset lines, as read
 char native_tb710fu_audio_text[TB710FU_AUDIO_TEXT_BYTES];
 uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value) __attribute__((weak_import));
+vm_offset_t tb710fu_cdc_smmu_va(void) __attribute__((weak_import));
 }
 
 IOLock *gTextLock = nullptr;
@@ -345,12 +346,15 @@ bool Tb710fuAudioDevice::loadAcf()
     }
     void *handle = nullptr;
     uint64_t size = 0;
-    if (tb710fu_fw_open(options.acfPath, &handle, &size) || !handle || !size) {
-        if (!tb710fu_fw_open_addon ||
-            tb710fu_fw_open_addon("aw88461_tb710fu.bin", &handle, &size) || !handle || !size) {
-            tb710fu_audio_note("acf: %s not readable\n", options.acfPath);
-            return false;
-        }
+    int error = tb710fu_fw_open(options.acfPath, &handle, &size);
+    if (error && tb710fu_fw_open_addon)
+        error = tb710fu_fw_open_addon("aw88461_tb710fu.bin", &handle, &size);
+    if (error && tb710fu_fw_open_addon_path)
+        error = tb710fu_fw_open_addon_path("awinic/aw88461_tb710fu.bin", &handle, &size);
+    if (error || !handle || !size) {
+        lastError = Tb710fuAudioErrorFirmware;
+        tb710fu_audio_note("acf: unavailable on Data and in the boot addon (error %d)\n", error);
+        return false;
     }
     if (size > 64 * 1024) { tb710fu_fw_close(handle); return false; }
     acfBytes = (uint8_t *)IOMalloc((vm_size_t)size);
@@ -471,8 +475,8 @@ bool Tb710fuAudioDevice::bringUpGraph()
     graphConfig.mic.codec_dma_index = 4;   // TX_CODEC_DMA_TX_3
     graphConfig.mic.channel_mask = options.captureChannels > 1 ? 0x3u : 0x1u;
     graphConfig.open_capture = options.enableCapture;
-    graphConfig.map_buffer = options.stage >= Tb710fuAudioStreaming;
-    graphConfig.buffer_address = sharedDspAddress ? sharedDspAddress : sharedPhysical;
+    graphConfig.map_buffer = shared != nullptr;
+    graphConfig.buffer_address = sharedDspAddress;
     graphConfig.buffer_bytes = shared ? static_cast<uint32_t>(shared->getLength()) : 0;
     const Tb710fuAudioPort port = {&Tb710fuAudioDevice::portSend, this};
     tb710fu_graph_init(&graph, &port, &graphConfig);
@@ -483,144 +487,167 @@ bool Tb710fuAudioDevice::bringUpGraph()
     return true;
 }
 
-static uint32_t setupAudioSmmuBypass()
+/*
+ * Qualcomm firmware can reject S2CR.TYPE=BYPASS. Share an existing VA64
+ * Stage-1 identity bank, following the storage/CDC pass-through sequence.
+ * The CDC route lives for the boot once its takeover completes. Audio owns
+ * only its own stream entries and never changes the bank's registers.
+ */
+template <typename Read, typename Write>
+static const char *configureAudioSmmu(Read rd, Write wr)
 {
-    /* SM8650 apps_smmu (0x15000000, size 0x100000): Qualcomm EL2 rejects S2CR TYPE=BYPASS.
-     * Reuse the hardware-verified Stage-1 Identity Context Bank recipe from Tb710fuWifiBoard.c
-     * (SCTLR=0, CBA2R=1, CBAR=0x10000, S2CR=cbndx, then SMR=(1<<31)|sid) for ADSP audio SIDs
-     * {0x1001, 0x1081, 0x1061} (from live.dts: iommus = <0x51 0x1001 0x80 0x51 0x1061 0x00>). */
-    constexpr uint64_t kSmmuBase = 0x15000000ULL;
-    constexpr uint32_t kSmmuBytes = 0x100000u;
-    static const uint16_t kSids[] = {0x1001u, 0x1081u, 0x1061u};
-    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(kSmmuBase, kSmmuBytes, kIODirectionInOut);
-    IOMemoryMap *map = desc ? desc->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-    if (desc) desc->release();
-    if (!map) return 0u;
-    const uintptr_t va = (uintptr_t)map->getVirtualAddress();
-    auto rd = [va](uint32_t off) -> uint32_t {
-        uint32_t v = 0;
-        __asm__ volatile("ldr %w0, [%1]\n\tdsb sy" : "=r"(v) : "r"(va + off) : "memory");
-        return v;
-    };
-    auto wr = [va](uint32_t off, uint32_t v) {
-        __asm__ volatile("str %w0, [%1]\n\tdsb sy" :: "r"(v), "r"(va + off) : "memory");
-    };
+    constexpr uint32_t kValid = 1u << 31;
+    constexpr uint32_t kDwc3Sid = 0x40u;
+    constexpr uint32_t kSids[] = {0x1001u, 0x1081u, 0x1061u};
+    constexpr unsigned kStreams = sizeof(kSids) / sizeof(kSids[0]);
+    constexpr unsigned kUfsReservedBanks = 8;
+    constexpr unsigned kSmmuBytes = 0x100000u;
     const uint32_t scr0 = rd(0x000u);
-    if (scr0 & 1u) { /* CLIENTPD=1: translation off */
-        map->release();
-        return 0x7u;
-    }
+    if (scr0 & 1u) return nullptr; // CLIENTPD: traffic already passes through.
     const uint32_t idr0 = rd(0x020u);
     const uint32_t idr1 = rd(0x024u);
-    const uint32_t groups = idr0 & 0xffu;
-    const uint32_t banks = idr1 & 0xffu;
-    const uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
-    if (!groups || groups > 128u || !banks || banks > 128u || pages > 128u ||
-        (pages + banks) * 4096u > kSmmuBytes) {
-        printf("TB710FU audio: smmu geometry unusable scr0=0x%08x g=%u b=%u p=%u\n", scr0, groups, banks, pages);
-        map->release();
-        return 0u;
+    const uint32_t idr2 = rd(0x028u);
+    const unsigned groups = idr0 & 0xffu;
+    const unsigned banks = idr1 & 0xffu;
+    const unsigned pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+    if ((scr0 & 8u) || !(idr0 & (1u << 27)) || !(idr0 & (1u << 30)) || !(idr2 & (1u << 12)) ||
+        (idr1 & (1u << 31)) || groups < 2 || groups > 128 || !banks || banks > 128 ||
+        pages > 128 || (pages + banks) * 4096u > kSmmuBytes) {
+        return "unsupported APPS SMMU geometry";
     }
-    /* Find an existing Stage-1 identity context bank (SCTLR=0, CBAR=0x10000, CBA2R=1) or a
-     * free unreferenced bank with SCTLR.M=0 (scanning from banks-1 downward to stay clear of
-     * low firmware/Wi-Fi banks). */
-    bool bankUsed[128] = {};
-    for (uint32_t g = 0; g < groups; ++g) {
+    for (unsigned shift = 0; shift <= 8; shift += 4)
+        if (((idr2 >> shift) & 0xfu) > 5u) return "unsupported APPS SMMU address width";
+
+    auto identityBank = [&](uint32_t s2cr) {
+        const unsigned bank = s2cr & 0xffu;
+        if ((s2cr & 0x30000u) || !bank || bank >= banks || banks - bank <= kUfsReservedBanks)
+            return false;
+        // Inspect GR1 first so only a nominated identity context page is read.
+        return rd(0x1000u + 4u * bank) == 0x10000u && rd(0x1800u + 4u * bank) == 1u &&
+               rd((pages + bank) * 4096u) == 0u;
+    };
+    struct Route {
+        unsigned slot;
+        uint32_t smr, s2cr;
+    };
+    Route matches[kStreams] = {};
+    Route freeSlots[kStreams] = {};
+    unsigned freeCount = 0;
+    unsigned sharedBank = 0;
+    unsigned cdcMatches = 0;
+    for (unsigned g = groups; g-- > 0;) {
         const uint32_t smr = rd(0x800u + 4u * g);
-        if (!(smr & (1u << 31))) continue;
-        const uint32_t s2cr = rd(0xc00u + 4u * g);
-        if (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xffu) < banks) bankUsed[s2cr & 0xffu] = true;
-    }
-    int chosenBank = -1;
-    bool bankReady = false;
-    for (uint32_t b = 1u; b < banks; ++b) {
-        if (rd((pages + b) * 4096u) == 0u && rd(0x1000u + 4u * b) == 0x10000u && rd(0x1800u + 4u * b) == 1u) {
-            chosenBank = (int)b;
-            bankReady = true;
-            break;
-        }
-    }
-    if (chosenBank < 0) {
-        for (int b = (int)banks - 1; b >= 1; --b) {
-            if (!bankUsed[b] && (rd((pages + (uint32_t)b) * 4096u) & 1u) == 0u) {
-                chosenBank = b;
-                break;
-            }
-        }
-    }
-    if (chosenBank < 0) {
-        printf("TB710FU audio: smmu no free context bank (banks=%u)\n", banks);
-        map->release();
-        return 0u;
-    }
-    const uint32_t cb = (uint32_t)chosenBank;
-    if (!bankReady) {
-        wr((pages + cb) * 4096u, 0u);
-        wr(0x1800u + 4u * cb, 1u);
-        wr(0x1000u + 4u * cb, 0x10000u);
-        if (rd((pages + cb) * 4096u) != 0u || rd(0x1800u + 4u * cb) != 1u || rd(0x1000u + 4u * cb) != 0x10000u) {
-            printf("TB710FU audio: smmu bank %u init readback failed\n", cb);
-            map->release();
-            return 0u;
-        }
-    }
-    uint32_t mask = 0u;
-    for (uint32_t i = 0; i < sizeof(kSids) / sizeof(kSids[0]); ++i) {
-        const uint32_t sid = kSids[i];
-        int freeSlot = -1;
-        bool already = false;
-        bool conflict = false;
-        for (uint32_t g = 0; g < groups; ++g) {
-            const uint32_t smr = rd(0x800u + 4u * g);
-            if (!(smr & (1u << 31))) {
-                if (freeSlot < 0) freeSlot = (int)g;
-                continue;
-            }
-            const uint32_t smrMask = (smr >> 16) & 0x7fffu;
-            if (((smr ^ sid) & 0xffffu & ~smrMask) != 0u) continue;
-            if (smrMask == 0u) {
-                const uint32_t s2cr = rd(0xc00u + 4u * g);
-                if (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xffu) == cb) {
-                    already = true;
-                } else {
-                    conflict = true;
-                }
-            } else {
-                conflict = true;
-            }
-            break;
-        }
-        if (already) {
-            mask |= (1u << i);
+        if (!(smr & kValid)) {
+            // Storage takes its group from the top. CDC and Wi-Fi allocate from the bottom.
+            if (g + 1u < groups && freeCount < kStreams)
+                freeSlots[freeCount++] = {g, smr, rd(0xc00u + 4u * g)};
             continue;
         }
-        if (conflict || freeSlot < 0) continue;
-        /* Write S2CR before SMR, matching Tb710fuWifiBoard.c. */
-        wr(0xc00u + 4u * (uint32_t)freeSlot, cb);
-        if (rd(0xc00u + 4u * (uint32_t)freeSlot) != cb) continue;
-        wr(0x800u + 4u * (uint32_t)freeSlot, (1u << 31) | sid);
-        if (rd(0x800u + 4u * (uint32_t)freeSlot) == ((1u << 31) | sid)) mask |= (1u << i);
+        const uint32_t mask = (smr >> 16) & 0x7fffu;
+        if (((smr ^ kDwc3Sid) & 0xffffu & ~mask) == 0u) {
+            const uint32_t s2cr = rd(0xc00u + 4u * g);
+            if (++cdcMatches == 1u && mask == 0u && identityBank(s2cr))
+                sharedBank = s2cr & 0xffu;
+            else
+                sharedBank = 0;
+        }
+        for (unsigned i = 0; i < kStreams; ++i) {
+            if (((smr ^ kSids[i]) & 0xffffu & ~mask) != 0u) continue;
+            if (matches[i].smr) return "overlapping ADSP stream entries";
+            const uint32_t s2cr = rd(0xc00u + 4u * g);
+            if ((s2cr & 0x30000u) != 0x10000u && !identityBank(s2cr))
+                return "ADSP stream has a non-identity route";
+            matches[i] = {g, smr, s2cr};
+        }
     }
-    printf("TB710FU audio: smmu scr0=0x%08x cb=%u groups=%u identity=0x%x\n", scr0, cb, groups, mask);
-    map->release();
-    return mask;
+
+    unsigned needed = 0;
+    for (const Route &match : matches)
+        if (!match.smr) ++needed;
+    if (!needed) return nullptr;
+    if (!sharedBank) return "no verified USB CDC identity context for ADSP";
+    if (needed > freeCount) return "no free ADSP stream groups";
+
+    unsigned applied = 0;
+    uint32_t newSmrs[kStreams] = {};
+    const char *error = nullptr;
+    for (unsigned i = 0; i < kStreams; ++i) {
+        if (matches[i].smr) continue;
+        const Route &route = freeSlots[applied];
+        const unsigned smrOff = 0x800u + 4u * route.slot;
+        const unsigned s2crOff = 0xc00u + 4u * route.slot;
+        if (rd(smrOff) != route.smr || rd(s2crOff) != route.s2cr) {
+            error = "ADSP stream group changed before setup";
+            break;
+        }
+        const uint32_t smr = kValid | kSids[i];
+        newSmrs[applied++] = smr;
+        wr(s2crOff, sharedBank);
+        if (rd(s2crOff) != sharedBank) {
+            error = "ADSP stream context readback";
+            break;
+        }
+        wr(smrOff, smr);
+        if (rd(smrOff) != smr || rd(s2crOff) != sharedBank) {
+            error = "ADSP stream mapping readback";
+            break;
+        }
+    }
+    if (error) {
+        while (applied) {
+            --applied;
+            const Route &route = freeSlots[applied];
+            const unsigned smrOff = 0x800u + 4u * route.slot;
+            const unsigned s2crOff = 0xc00u + 4u * route.slot;
+            if (rd(smrOff) == newSmrs[applied]) wr(smrOff, route.smr);
+            if (rd(smrOff) == route.smr && rd(s2crOff) != route.s2cr) wr(s2crOff, route.s2cr);
+        }
+    }
+    return error;
+}
+
+static const char *setupAudioSmmu()
+{
+    constexpr uint64_t kSmmuBase = 0x15000000ULL;
+    constexpr uint32_t kSmmuBytes = 0x100000u;
+    IOMemoryMap *map = nullptr;
+    uintptr_t va = tb710fu_cdc_smmu_va ? tb710fu_cdc_smmu_va() : 0;
+    if (!va) {
+        IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(kSmmuBase, kSmmuBytes, kIODirectionInOut);
+        map = desc ? desc->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+        if (desc) desc->release();
+        if (!map) return "APPS SMMU map failed";
+        va = (uintptr_t)map->getVirtualAddress();
+    }
+    auto rd = [va](uint32_t off) -> uint32_t {
+        uint32_t value;
+        __asm__ volatile("ldr %w0, [%1]\n\tdsb sy" : "=r"(value) : "r"(va + off) : "memory");
+        return value;
+    };
+    auto wr = [va](uint32_t off, uint32_t value) {
+        __asm__ volatile("str %w0, [%1]\n\tdsb sy" :: "r"(value), "r"(va + off) : "memory");
+    };
+    const char *error = va ? configureAudioSmmu(rd, wr) : "APPS SMMU map has no address";
+    if (map) map->release();
+    return error;
 }
 
 bool Tb710fuAudioDevice::mapBuffer()
 {
     const uint32_t bytes = TB710FU_AUDIO_SHARED_HEADER + TB710FU_AUDIO_SHARED_BYTES;
     const uint32_t mappedBytes = (bytes + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
-    /* ADSP AudioReach requires a 32-bit IOVA (< 4 GiB) tagged with stream index 1 (0x1001 & 0xf)
-     * in bits [35:32]. Kernel RAM on TB710FU starts at 0x8C0000000 (> 4 GiB), so use 0x0D0000000
-     * inside the free 462 MiB low-DRAM conventional run (0x0B8000000..0x0D4E22FFF). */
-    uint64_t pa = 0x0D0000000ULL;
+    // AudioReach takes a 32-bit address tagged with the stream index in bits [35:32].
+    // Keep the write-combined buffer in the low-DRAM reservation in board.toml.
+    constexpr uint64_t kBufferStart = 0xd0000000ULL;
+    constexpr uint64_t kBufferEnd = kBufferStart + 0x10000u;
+    uint64_t pa = kBufferStart;
     PE_parse_boot_argn("audio-pa", &pa, sizeof pa);
-    if ((pa & (PAGE_SIZE - 1u)) || pa + mappedBytes > 0x100000000ULL) {
+    if (mappedBytes > kBufferEnd - kBufferStart || (pa & (PAGE_SIZE - 1u)) ||
+        pa < kBufferStart || pa > kBufferEnd - mappedBytes) {
         tb710fu_audio_note("buffer: invalid low-DRAM pa 0x%llx\n", pa);
         lastError = Tb710fuAudioErrorBuffer;
         return false;
     }
-    (void)setupAudioSmmuBypass();
     IOMemoryDescriptor *buf = IOMemoryDescriptor::withPhysicalAddress(
         (IOPhysicalAddress)pa, (IOByteCount)mappedBytes, kIODirectionOutIn);
     if (!buf) {
@@ -634,6 +661,16 @@ bool Tb710fuAudioDevice::mapBuffer()
         tb710fu_audio_note("buffer: low-DRAM map failed at 0x%llx\n", pa);
         lastError = Tb710fuAudioErrorBuffer;
         if (map) map->release();
+        buf->release();
+        return false;
+    }
+    printf("TB710FU audio: configuring ADSP stream routes\n");
+    const char *routeError = setupAudioSmmu();
+    if (routeError) {
+        tb710fu_audio_note("buffer: %s\n", routeError);
+        printf("TB710FU audio: %s\n", routeError);
+        lastError = Tb710fuAudioErrorBuffer;
+        map->release();
         buf->release();
         return false;
     }
@@ -652,6 +689,24 @@ bool Tb710fuAudioDevice::mapBuffer()
     printf("TB710FU audio: low-DRAM buffer %u bytes (%u mapped) pa=0x%llx dsp=0x%llx\n",
            bytes, mappedBytes, sharedPhysical, sharedDspAddress);
     tb710fu_audio_note("buffer %u bytes pa=0x%llx dsp=0x%llx\n", bytes, sharedPhysical, sharedDspAddress);
+    return true;
+}
+
+bool Tb710fuAudioDevice::startGraph(bool allowStreaming)
+{
+    if (options.stage >= Tb710fuAudioStreaming) {
+        if (allowStreaming) {
+            (void)mapBuffer(); // Keep the graph available when DMA cannot be established.
+        } else {
+            lastError = Tb710fuAudioErrorTimeout;
+            printf("TB710FU audio: DSP DMA setup deferred, starting graph-only audio\n");
+        }
+    }
+    if (!bringUpGraph()) return false;
+    native_tb710fu_audio_stats[0] = (int32_t)stage;
+    native_tb710fu_audio_stats[15] = (int32_t)lastError;
+    setProperty("tb710fu-audio-stage", (unsigned long long)stage, 32);
+    tick->setTimeoutMS(kTickMs);
     return true;
 }
 
@@ -872,12 +927,7 @@ bool Tb710fuAudioDevice::setup()
     if (!ringLock || !loop || !tick || loop->addEventSource(tick) != kIOReturnSuccess) return false;
     if (!bringUpI2c()) return false;
     if (!bringUpAmps()) return false;
-    if (options.stage >= Tb710fuAudioGraphOpen) {
-        if (options.stage >= Tb710fuAudioStreaming && !mapBuffer()) return false;
-        if (!bringUpGraph()) return false;
-        tick->setTimeoutMS(kTickMs);
-    }
-    stage = options.stage == Tb710fuAudioStreaming ? Tb710fuAudioGraphOpen : stage;
+    if (options.stage == Tb710fuAudioGraphOpen && !startGraph(false)) return false;
     native_tb710fu_audio_stats[0] = (int32_t)stage;
     {
         // Is IOAudioFamily in this kernel? A name lookup, not a symbol: this archive stays free of

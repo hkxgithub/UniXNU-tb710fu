@@ -221,10 +221,8 @@ extern "C" void native_tb710fu_services_start(void)
         tb710fu_adsp_probe();
     }
 
-    /* Audio: reads audio=1..4 boot-arg. 1/2 run the host-side self test, 3 writes
-     * the AW88461 ACF profiles over GENI I2C, 4 builds the full AudioReach graph
-     * over the GPR client the ADSP probe just registered. Every level fails closed
-     * on its own, so an unset boot argument leaves the amps untouched. */
+    /* Audio loads the AW88461 profiles before the boot addon is released.
+     * Streaming starts on a separate thread after the CDC SMMU takeover. */
     if (tb710fu_audio_start) {
         tb710fu_audio_start();
     }

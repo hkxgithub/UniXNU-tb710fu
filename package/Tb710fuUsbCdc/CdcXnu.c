@@ -136,6 +136,7 @@ vm_offset_t tb710fu_cdc_smmu_va(void)
     return gCdc.smmu;
 }
 static unsigned gAttempted;
+static unsigned gSmmuSettled;
 static unsigned gSleepChannel;
 static IOLock *gCdcTcsLock;
 static char gRxLine[192];
@@ -1778,6 +1779,7 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
     }
     cdc_log("TB710FU CDC: image %s\n", TB710FU_CDC_IMAGE);
     const int ready = cdc_prepare(&gCdc);
+    __atomic_store_n(&gSmmuSettled, 1u, __ATOMIC_RELEASE);
     cdc_log("TB710FU CDC: stage=%s failure=%s\n", gStage,
            gReport.failure ? gReport.failure : "-");
     cdc_log("TB710FU CDC: gcc bcr=%08x gdscr=%08x sts=%08x m=%08x s=%08x "
@@ -2026,6 +2028,7 @@ void tb710fu_cdc_start(void)
     if (kr != KERN_SUCCESS) {
         cdc_checkpoint("cdcnothr");
         cdc_log("TB710FU CDC: worker creation failed kr=%d\n", kr);
+        __atomic_store_n(&gSmmuSettled, 1u, __ATOMIC_RELEASE);
         return;
     }
     thread_deallocate(worker);
@@ -2049,6 +2052,11 @@ int tb710fu_cdc_owns_display(void)
     int enabled = 0;
     if (!PE_parse_boot_argn("tb710fu-cdc", &enabled, sizeof(enabled)) || !enabled) return 0;
     return enabled == 1 ? 1 : 0;
+}
+
+int tb710fu_cdc_smmu_settled(void)
+{
+    return !tb710fu_cdc_owns_display() || __atomic_load_n(&gSmmuSettled, __ATOMIC_ACQUIRE);
 }
 
 /*

@@ -37,6 +37,7 @@ int tb710fu_power_link_send(Tb710fuPowerLink *, const void *, uint32_t) __attrib
 // Firmware files: the Data volume or the boot addon (Tb710fuAdspFirmware.c).
 int tb710fu_fw_open(const char *, void **, uint64_t *) __attribute__((weak_import));
 int tb710fu_fw_open_addon(const char *, void **, uint64_t *) __attribute__((weak_import));
+int tb710fu_fw_open_addon_path(const char *, void **, uint64_t *) __attribute__((weak_import));
 int tb710fu_fw_read(void *, uint64_t, void *, size_t) __attribute__((weak_import));
 void tb710fu_fw_close(void *) __attribute__((weak_import));
 
@@ -147,6 +148,7 @@ public:
     bool bringUpAmps();
     bool loadAcf();
     bool bringUpGraph();
+    bool startGraph(bool allowStreaming);
     bool mapBuffer();
     void tickOnce();
     bool linkReady();

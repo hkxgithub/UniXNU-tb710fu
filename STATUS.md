@@ -5,7 +5,9 @@
 
 ## Hardware-Verified Progress on `dev` · 2026-12-07
 
-- **Current B-slot image**: `dev@d32a8be` (CI native `47730098343`, strict prelink + HAL `47731435838`, `out/dev-d32a8be-audio-hal/signed/`, `vendor_boot_b` sha256 `891e3993...`, `vbmeta_b` sha256 `ea1c27a7...`; boot-args `984 B < 1024 B`).
+- **Latest COM5 observation**: `power` answered with ADSP stage 13 and `audio stage=0/4`, reporting the AW88461 ACF unreadable. One local `f378fff` pair used `awinic/aw88461_tb710fu.bin` in NGPUADD2, while its driver searched the Data path and `EFI/UniXNU/firmware/Adsp/` only. Both local `f378fff` pairs passed AVB payload checks. Exact flashed revision and the initial zero-byte capture's cause remain unverified.
+- **Audio repair awaiting device validation**: Accept both NGPUADD2 paths. Defer streaming setup past CDC's SMMU takeover, reuse a verified Stage-1 identity bank and require ADSP route readback before DMA. Keep graph-only audio if routing fails.
+- **Last recorded B-slot image**: `dev@d32a8be` (CI native `47730098343`, strict prelink + HAL `47731435838`, `out/dev-d32a8be-audio-hal/signed/`, `vendor_boot_b` sha256 `891e3993...`, `vbmeta_b` sha256 `ea1c27a7...`; boot-args `984 B < 1024 B`).
 - **Mac App Store & FairPlay/ACM (`f6c180e`, `2c0a749`, `d55b8a4`) — HARDWARE VERIFIED**:
   - Prelinked `com.apple.driver.FairPlayIOKit` + `com.apple.driver.AppleCredentialManager` (`acm_fastsim=1` fixes black desktop SEP timeout), ported `UniXNU@cf924b27` (`vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd`), backported `SoftwareAES@e060206f` (`0x899` FairPlay wrapping key), and injected `serial-number=TB7631DACB7`.
   - User confirmed native Mac App Store downloads work cleanly.

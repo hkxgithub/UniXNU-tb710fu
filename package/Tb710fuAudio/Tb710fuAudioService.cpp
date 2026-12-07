@@ -22,6 +22,7 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/libkern.h>
+#include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
@@ -283,6 +284,24 @@ int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
 // Keeps the metaclass registration constructor in this translation unit linked, the way the
 // other TB710FU subsystems do (package/Tb710fuPower/Tb710fuBattery.cpp).
 extern "C" void tb710fu_audio_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuAudioService.cpp");
+extern "C" int tb710fu_cdc_smmu_settled(void) __attribute__((weak_import));
+
+static void startStreamingAudio(void *context, wait_result_t)
+{
+    auto *device = static_cast<Tb710fuAudioDevice *>(context);
+    // CDC can defer its shared APPS SMMU takeover while storage starts.
+    constexpr unsigned kPollMs = 100;
+    constexpr unsigned kWaitMs = 10000;
+    for (unsigned elapsed = 0; elapsed < kWaitMs && tb710fu_cdc_smmu_settled &&
+         !tb710fu_cdc_smmu_settled(); elapsed += kPollMs) {
+        IOSleep(kPollMs);
+    }
+    const bool ready = !tb710fu_cdc_smmu_settled || tb710fu_cdc_smmu_settled();
+    if (!device->startGraph(ready))
+        printf("TB710FU audio: ADSP graph setup failed\n");
+    device->registerService();
+    device->release();
+}
 
 /* Called by Macos27Services.cpp, like the other subsystems' entry points. */
 extern "C" void tb710fu_audio_start(void)
@@ -306,6 +325,17 @@ extern "C" void tb710fu_audio_start(void)
         device->release();
         printf("TB710FU audio: stage %u did not come up; see native_tb710fu_audio_stats and the text buffer\n", stage);
         return;
+    }
+    if (device->options.stage == Tb710fuAudioStreaming) {
+        // The ACF can come from the boot addon. Do amplifier setup above,
+        // before launchd releases it, and leave the DSP DMA work to this thread.
+        thread_t worker = THREAD_NULL;
+        if (kernel_thread_start(startStreamingAudio, device, &worker) == KERN_SUCCESS) {
+            thread_deallocate(worker);
+            return; // The worker owns the allocation reference.
+        }
+        printf("TB710FU audio: could not start streaming worker\n");
+        device->startGraph(false);
     }
     device->registerService();
     device->release();   // the platform's attachment keeps it
