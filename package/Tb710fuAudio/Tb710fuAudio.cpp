@@ -485,9 +485,10 @@ bool Tb710fuAudioDevice::bringUpGraph()
 
 static uint32_t setupAudioSmmuBypass()
 {
-    /* SM8650 apps_smmu (0x15000000, size 0x100000): configure bypass SMR/S2CR for ADSP audio
-     * streams (live.dts: iommus = <0x51 0x1001 0x80 0x51 0x1061 0x00> -> SIDs 0x1001, 0x1081, 0x1061)
-     * so ADSP shared-memory DMA does not fault the SMMU and trigger SoC watchdog reboot. */
+    /* SM8650 apps_smmu (0x15000000, size 0x100000): Qualcomm EL2 rejects S2CR TYPE=BYPASS.
+     * Reuse the hardware-verified Stage-1 Identity Context Bank recipe from Tb710fuWifiBoard.c
+     * (SCTLR=0, CBA2R=1, CBAR=0x10000, S2CR=cbndx, then SMR=(1<<31)|sid) for ADSP audio SIDs
+     * {0x1001, 0x1081, 0x1061} (from live.dts: iommus = <0x51 0x1001 0x80 0x51 0x1061 0x00>). */
     constexpr uint64_t kSmmuBase = 0x15000000ULL;
     constexpr uint32_t kSmmuBytes = 0x100000u;
     static const uint16_t kSids[] = {0x1001u, 0x1081u, 0x1061u};
@@ -495,42 +496,112 @@ static uint32_t setupAudioSmmuBypass()
     IOMemoryMap *map = desc ? desc->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     if (desc) desc->release();
     if (!map) return 0u;
-    volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
-    const uint32_t scr0 = base[0];
-    if (scr0 & 1u) { /* CLIENTPD=1: translation disabled */
+    const uintptr_t va = (uintptr_t)map->getVirtualAddress();
+    auto rd = [va](uint32_t off) -> uint32_t {
+        uint32_t v = 0;
+        __asm__ volatile("ldr %w0, [%1]\n\tdsb sy" : "=r"(v) : "r"(va + off) : "memory");
+        return v;
+    };
+    auto wr = [va](uint32_t off, uint32_t v) {
+        __asm__ volatile("str %w0, [%1]\n\tdsb sy" :: "r"(v), "r"(va + off) : "memory");
+    };
+    const uint32_t scr0 = rd(0x000u);
+    if (scr0 & 1u) { /* CLIENTPD=1: translation off */
         map->release();
         return 0x7u;
     }
-    const uint32_t idr0 = base[0x20u / 4u];
-    const uint32_t numSmrg = idr0 & 0xffu;
-    uint32_t mask = 0u;
-    for (uint32_t i = 0; i < sizeof(kSids) / sizeof(kSids[0]); ++i) {
-        const uint32_t sid = kSids[i];
-        int slot = -1;
-        for (uint32_t n = 0; n < numSmrg; ++n) {
-            const uint32_t smr = base[(0x800u + n * 4u) / 4u];
-            if ((smr & (1u << 31)) && (smr & 0x7fffu) == sid) {
-                slot = (int)n;
+    const uint32_t idr0 = rd(0x020u);
+    const uint32_t idr1 = rd(0x024u);
+    const uint32_t groups = idr0 & 0xffu;
+    const uint32_t banks = idr1 & 0xffu;
+    const uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+    if (!groups || groups > 128u || !banks || banks > 128u || pages > 128u ||
+        (pages + banks) * 4096u > kSmmuBytes) {
+        printf("TB710FU audio: smmu geometry unusable scr0=0x%08x g=%u b=%u p=%u\n", scr0, groups, banks, pages);
+        map->release();
+        return 0u;
+    }
+    /* Find an existing Stage-1 identity context bank (SCTLR=0, CBAR=0x10000, CBA2R=1) or a
+     * free unreferenced bank with SCTLR.M=0 (scanning from banks-1 downward to stay clear of
+     * low firmware/Wi-Fi banks). */
+    bool bankUsed[128] = {};
+    for (uint32_t g = 0; g < groups; ++g) {
+        const uint32_t smr = rd(0x800u + 4u * g);
+        if (!(smr & (1u << 31))) continue;
+        const uint32_t s2cr = rd(0xc00u + 4u * g);
+        if (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xffu) < banks) bankUsed[s2cr & 0xffu] = true;
+    }
+    int chosenBank = -1;
+    bool bankReady = false;
+    for (uint32_t b = 1u; b < banks; ++b) {
+        if (rd((pages + b) * 4096u) == 0u && rd(0x1000u + 4u * b) == 0x10000u && rd(0x1800u + 4u * b) == 1u) {
+            chosenBank = (int)b;
+            bankReady = true;
+            break;
+        }
+    }
+    if (chosenBank < 0) {
+        for (int b = (int)banks - 1; b >= 1; --b) {
+            if (!bankUsed[b] && (rd((pages + (uint32_t)b) * 4096u) & 1u) == 0u) {
+                chosenBank = b;
                 break;
             }
         }
-        if (slot < 0) {
-            for (uint32_t n = 0; n < numSmrg; ++n) {
-                const uint32_t smr = base[(0x800u + n * 4u) / 4u];
-                if (!(smr & (1u << 31))) {
-                    slot = (int)n;
-                    break;
-                }
-            }
-        }
-        if (slot >= 0) {
-            base[(0x800u + (uint32_t)slot * 4u) / 4u] = (1u << 31) | sid;
-            base[(0xC00u + (uint32_t)slot * 4u) / 4u] = (1u << 16); /* S2CR TYPE=1 (BYPASS) */
-            __asm__ volatile("dsb sy" ::: "memory");
-            mask |= (1u << i);
+    }
+    if (chosenBank < 0) {
+        printf("TB710FU audio: smmu no free context bank (banks=%u)\n", banks);
+        map->release();
+        return 0u;
+    }
+    const uint32_t cb = (uint32_t)chosenBank;
+    if (!bankReady) {
+        wr((pages + cb) * 4096u, 0u);
+        wr(0x1800u + 4u * cb, 1u);
+        wr(0x1000u + 4u * cb, 0x10000u);
+        if (rd((pages + cb) * 4096u) != 0u || rd(0x1800u + 4u * cb) != 1u || rd(0x1000u + 4u * cb) != 0x10000u) {
+            printf("TB710FU audio: smmu bank %u init readback failed\n", cb);
+            map->release();
+            return 0u;
         }
     }
-    printf("TB710FU audio: smmu scr0=0x%08x numSmrg=%u bypass=0x%x\n", scr0, numSmrg, mask);
+    uint32_t mask = 0u;
+    for (uint32_t i = 0; i < sizeof(kSids) / sizeof(kSids[0]); ++i) {
+        const uint32_t sid = kSids[i];
+        int freeSlot = -1;
+        bool already = false;
+        bool conflict = false;
+        for (uint32_t g = 0; g < groups; ++g) {
+            const uint32_t smr = rd(0x800u + 4u * g);
+            if (!(smr & (1u << 31))) {
+                if (freeSlot < 0) freeSlot = (int)g;
+                continue;
+            }
+            const uint32_t smrMask = (smr >> 16) & 0x7fffu;
+            if (((smr ^ sid) & 0xffffu & ~smrMask) != 0u) continue;
+            if (smrMask == 0u) {
+                const uint32_t s2cr = rd(0xc00u + 4u * g);
+                if (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xffu) == cb) {
+                    already = true;
+                } else {
+                    conflict = true;
+                }
+            } else {
+                conflict = true;
+            }
+            break;
+        }
+        if (already) {
+            mask |= (1u << i);
+            continue;
+        }
+        if (conflict || freeSlot < 0) continue;
+        /* Write S2CR before SMR, matching Tb710fuWifiBoard.c. */
+        wr(0xc00u + 4u * (uint32_t)freeSlot, cb);
+        if (rd(0xc00u + 4u * (uint32_t)freeSlot) != cb) continue;
+        wr(0x800u + 4u * (uint32_t)freeSlot, (1u << 31) | sid);
+        if (rd(0x800u + 4u * (uint32_t)freeSlot) == ((1u << 31) | sid)) mask |= (1u << i);
+    }
+    printf("TB710FU audio: smmu scr0=0x%08x cb=%u groups=%u identity=0x%x\n", scr0, cb, groups, mask);
     map->release();
     return mask;
 }
