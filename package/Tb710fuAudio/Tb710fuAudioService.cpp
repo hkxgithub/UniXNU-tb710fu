@@ -10,7 +10,7 @@
 // guessing. The same pattern package/Tb710fuEthernet.cpp uses for IONetworkingFamily.
 //
 // Audio data crosses as a shared, physically contiguous region: clientMemoryForType(0) hands the
-// client the region Tb710fuAudio.cpp mapped; the client fills one 4 KiB chunk, commits it with
+// client the staging region Tb710fuAudio.cpp mapped; the client fills one chunk, commits it with
 // kTb710fuAudioCommitPlayback, and the service copies it into the DSP's shared-memory endpoint
 // with the current gain applied. Capture is the mirror: the service asks the DSP for a chunk, the
 // client takes it with kTb710fuAudioFetchCapture.
@@ -298,40 +298,43 @@ int Tb710fuAudioDevice::startStop(uint32_t mask, uint32_t on)
 
 int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
 {
-    if (chunk >= TB710FU_AUDIO_CHUNKS || !sharedHeader || !shared) return -1;
+    if (chunk >= TB710FU_AUDIO_CHUNKS || !sharedHeader || !playbackMap) return -1;
     IOLockLock(stateLock);
     if (graph.step != Tb710fuGraphRunning || !graph.handle || !linkReady()) {
         IOLockUnlock(stateLock);
         return -1;
     }
-    const uint32_t produced = sharedHeader->produced;
-    const uint32_t consumed = sharedHeader->consumed;
-    if (produced - consumed >= TB710FU_AUDIO_CHUNKS) {
+    // The following graph write reserves this same free slot under stateLock.
+    const unsigned slot = tb710fu_graph_free_slot(&graph);
+    if (slot == TB710FU_GRAPH_DATA_DEPTH) {
         IOLockUnlock(stateLock);
         return -1;
     }
-    const uint64_t offset = TB710FU_AUDIO_SHARED_HEADER + chunk * TB710FU_AUDIO_CHUNK_BYTES;
-    int16_t *samples = reinterpret_cast<int16_t *>(reinterpret_cast<char *>(sharedHeader) + offset);
+    const uint32_t stagingOffset = TB710FU_AUDIO_SHARED_HEADER + chunk * TB710FU_AUDIO_CHUNK_BYTES;
+    const uint32_t playbackOffset = slot * TB710FU_AUDIO_CHUNK_BYTES;
+    const auto *source = reinterpret_cast<const volatile int16_t *>(
+        reinterpret_cast<const char *>(sharedHeader) + stagingOffset);
+    const uintptr_t playbackVa = playbackMap->getVirtualAddress() + playbackOffset;
+    auto *destination = reinterpret_cast<volatile int16_t *>(playbackVa);
+    constexpr uint32_t samples = TB710FU_AUDIO_CHUNK_BYTES / sizeof(int16_t);
     if (muted) {
-        tb710fu_audio_clear_dma(reinterpret_cast<volatile uint32_t *>(samples),
+        tb710fu_audio_clear_dma(reinterpret_cast<volatile uint32_t *>(playbackVa),
                                 TB710FU_AUDIO_CHUNK_BYTES / sizeof(uint32_t));
     } else {
-        tb710fu_audio_apply_gain(samples, TB710FU_AUDIO_CHUNK_BYTES / sizeof(*samples), volumeDb);
+        for (uint32_t i = 0; i < samples; ++i) destination[i] = source[i];
+        tb710fu_audio_apply_gain(destination, samples, volumeDb);
     }
-    sharedHeader->produced = produced + 1u;
-    int rc = 0;
-    /* Hand the next period to the DSP while the queue has room. A full queue is not an error: the
-     * tick drains it as completions arrive, and the ring holds exactly as many chunks as the queue
-     * is deep, so a period is never rewritten while the endpoint still owns it. */
-    if (tb710fu_graph_data_count(&graph) < TB710FU_GRAPH_DATA_DEPTH) {
-        const uint32_t nextChunk = consumed % TB710FU_AUDIO_CHUNKS;
-        const uint64_t nextOffset = TB710FU_AUDIO_SHARED_HEADER + nextChunk * TB710FU_AUDIO_CHUNK_BYTES;
-        if (!tb710fu_graph_write(&graph, nextOffset, TB710FU_AUDIO_CHUNK_BYTES, nowUs())) {
-            sharedHeader->consumed = consumed + 1u;
-            native_tb710fu_audio_stats[13] = (int32_t)graph.write_done;
-        } else {
-            rc = -1;
-        }
+
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const uintptr_t line = 4u << ((ctr >> 16) & 15u);
+    for (uintptr_t at = playbackVa & ~(line - 1u); at < playbackVa + TB710FU_AUDIO_CHUNK_BYTES; at += line)
+        __asm__ volatile("dc cvac, %0" :: "r"(at) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+    const int rc = tb710fu_graph_write(&graph, playbackOffset, TB710FU_AUDIO_CHUNK_BYTES, nowUs());
+    if (!rc) {
+        sharedHeader->produced = sharedHeader->produced + 1u;
+        sharedHeader->consumed = sharedHeader->consumed + 1u;
     }
     IOLockUnlock(stateLock);
     return rc;

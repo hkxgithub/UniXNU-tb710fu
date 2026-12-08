@@ -121,6 +121,9 @@ int tb710fu_graph_packet(Tb710fuAudioGraph *graph, const uint8_t *data, uint32_t
  * DSP may still own the buffer. Return 1 when the graph has failed. */
 int tb710fu_graph_timeout(Tb710fuAudioGraph *graph, uint64_t now_us);
 
+/* Next slot submit_data() will reserve, or TB710FU_GRAPH_DATA_DEPTH if full. */
+unsigned tb710fu_graph_free_slot(const Tb710fuAudioGraph *graph);
+
 /* Queue a chunk within the mapped region. Return 0 when sent, 1 when the queue is full, and -1 when
  * the request is invalid or the graph is unavailable. */
 int tb710fu_graph_write(Tb710fuAudioGraph *graph, uint64_t buffer_offset, uint32_t bytes, uint64_t now_us);

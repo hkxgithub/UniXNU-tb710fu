@@ -142,6 +142,7 @@ public:
     IOLock *stateLock = nullptr;
     IOMemoryDescriptor *shared = nullptr;
     IOMemoryMap *sharedMap = nullptr;
+    IOMemoryMap *playbackMap = nullptr;
     Tb710fuAudioSharedHeader *sharedHeader = nullptr;
     uint32_t sharedBytes = 0;
     uint64_t sharedPhysical = 0;

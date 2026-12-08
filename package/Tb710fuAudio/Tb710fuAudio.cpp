@@ -606,9 +606,9 @@ bool Tb710fuAudioDevice::bringUpGraph()
     graphConfig.mic.codec_dma_index = 4;   // TX_CODEC_DMA_TX_3
     graphConfig.mic.channel_mask = options.captureChannels > 1 ? 0x3u : 0x1u;
     graphConfig.open_capture = options.enableCapture;
-    graphConfig.map_buffer = shared != nullptr;
+    graphConfig.map_buffer = playbackMap != nullptr;
     graphConfig.buffer_address = sharedDspAddress;
-    graphConfig.buffer_bytes = shared ? static_cast<uint32_t>(shared->getLength()) : 0;
+    graphConfig.buffer_bytes = playbackMap ? static_cast<uint32_t>(playbackMap->getLength()) : 0;
     const Tb710fuAudioPort port = {&Tb710fuAudioDevice::portSend, this};
     tb710fu_graph_init(&graph, &port, &graphConfig);
     tb710fu_audio_note("graph armed spk=%uch@%u/%ubit %s intf=%u slots=%u width=%u cap=%uch gpr=%u->%u\n",
@@ -768,14 +768,17 @@ bool Tb710fuAudioDevice::mapBuffer()
 {
     const uint32_t bytes = TB710FU_AUDIO_SHARED_HEADER + TB710FU_AUDIO_SHARED_BYTES;
     const uint32_t mappedBytes = (bytes + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
+    const uint32_t playbackBytes = TB710FU_GRAPH_DATA_DEPTH * TB710FU_AUDIO_CHUNK_BYTES;
+    const uint32_t playbackMappedBytes = (playbackBytes + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
+    const uint32_t reservedBytes = mappedBytes + playbackMappedBytes;
     // AudioReach takes a 32-bit address tagged with the stream index in bits [35:32].
     // Keep the write-combined buffer in the low-DRAM reservation in board.toml.
     constexpr uint64_t kBufferStart = 0xd0000000ULL;
     constexpr uint64_t kBufferEnd = kBufferStart + 0x10000u;
     uint64_t pa = kBufferStart;
     PE_parse_boot_argn("audio-pa", &pa, sizeof pa);
-    if (mappedBytes > kBufferEnd - kBufferStart || (pa & (PAGE_SIZE - 1u)) ||
-        pa < kBufferStart || pa > kBufferEnd - mappedBytes) {
+    if (reservedBytes > kBufferEnd - kBufferStart || (pa & (PAGE_SIZE - 1u)) ||
+        pa < kBufferStart || pa > kBufferEnd - reservedBytes) {
         tb710fu_audio_note("buffer: invalid low-DRAM pa 0x%llx\n", pa);
         lastError = Tb710fuAudioErrorBuffer;
         return false;
@@ -796,12 +799,28 @@ bool Tb710fuAudioDevice::mapBuffer()
         buf->release();
         return false;
     }
+    // Keep HAL staging separate from periods that the DSP still owns.
+    const uint64_t playbackPa = pa + mappedBytes;
+    IOMemoryDescriptor *playback = IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)playbackPa, (IOByteCount)playbackMappedBytes, kIODirectionOutIn);
+    IOMemoryMap *dma = playback ? playback->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+    if (playback) playback->release();
+    if (!dma || !dma->getVirtualAddress()) {
+        tb710fu_audio_note("buffer: playback DMA map failed at 0x%llx\n", playbackPa);
+        lastError = Tb710fuAudioErrorBuffer;
+        if (dma) dma->release();
+        map->release();
+        buf->release();
+        return false;
+    }
+
     printf("TB710FU audio: configuring ADSP stream routes\n");
     const char *routeError = setupAudioSmmu();
     if (routeError) {
         tb710fu_audio_note("buffer: %s\n", routeError);
         printf("TB710FU audio: %s\n", routeError);
         lastError = Tb710fuAudioErrorBuffer;
+        dma->release();
         map->release();
         buf->release();
         return false;
@@ -809,18 +828,20 @@ bool Tb710fuAudioDevice::mapBuffer()
     tb710fu_audio_clear_dma(static_cast<volatile uint32_t *>(address), mappedBytes / sizeof(uint32_t));
     shared = buf;
     sharedMap = map;
+    playbackMap = dma;
     sharedBytes = bytes;
-    sharedPhysical = pa;
-    sharedDspAddress = pa | (1ULL << 32); /* stream index 1 (0x1001 & 0xf) */
+    sharedPhysical = playbackPa;
+    sharedDspAddress = playbackPa | (1ULL << 32); /* stream index 1 (0x1001 & 0xf) */
     sharedHeader = static_cast<Tb710fuAudioSharedHeader *>(address);
     sharedHeader->magic = TB710FU_AUDIO_ABI_MAGIC;
     sharedHeader->version = TB710FU_AUDIO_ABI_VERSION;
     sharedHeader->bytes = bytes;
     sharedHeader->chunk_bytes = TB710FU_AUDIO_CHUNK_BYTES;
     sharedHeader->chunks = TB710FU_AUDIO_CHUNKS;
-    printf("TB710FU audio: low-DRAM buffer %u bytes (%u mapped) pa=0x%llx dsp=0x%llx\n",
-           bytes, mappedBytes, sharedPhysical, sharedDspAddress);
-    tb710fu_audio_note("buffer %u bytes pa=0x%llx dsp=0x%llx\n", bytes, sharedPhysical, sharedDspAddress);
+    printf("TB710FU audio: low-DRAM playback %u bytes (%u mapped) pa=0x%llx dsp=0x%llx\n",
+           playbackBytes, playbackMappedBytes, sharedPhysical, sharedDspAddress);
+    tb710fu_audio_note("buffer %u bytes pa=0x%llx dsp=0x%llx\n",
+                       playbackBytes, sharedPhysical, sharedDspAddress);
     return true;
 }
 
@@ -866,20 +887,6 @@ bool Tb710fuAudioDevice::linkReady()
 int Tb710fuAudioDevice::pushPacket(const uint8_t *packet, uint32_t bytes)
 {
     if (!linkReady() || !tb710fu_power_link_send) return -1;
-    // The DSP reads the period through its own SMMU mapping, so the write-combined buffer has to
-    // reach memory before the command that points at it. HAL-written samples sit in the CPU's
-    // write-combining buffers otherwise and the endpoint renders silence. This is what the board's
-    // own client does before every period (caihong's PadAudio.cpp cacheClean: dc cvac + dsb sy).
-    if (sharedHeader) {
-        uint64_t ctr = 0;
-        __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-        const uintptr_t line = 4u << ((ctr >> 16) & 15u);
-        const uintptr_t begin = reinterpret_cast<uintptr_t>(sharedHeader) & ~(line - 1u);
-        const uintptr_t end = reinterpret_cast<uintptr_t>(sharedHeader) + sharedBytes;
-        for (uintptr_t at = begin; at < end; at += line)
-            __asm__ volatile("dc cvac, %0" :: "r"(at) : "memory");
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
     return tb710fu_power_link_send(link, packet, bytes) ? -1 : 0;
 }
 
@@ -935,20 +942,6 @@ void Tb710fuAudioDevice::tickOnce()
             serviceRing();
             (void)tb710fu_graph_timeout(&graph, now);
             (void)tb710fu_graph_pump(&graph, now);
-            if (graph.step == Tb710fuGraphRunning && graph.handle && sharedHeader) {
-                /* Keep the endpoint's queue topped up: it only renders while it holds periods, and
-                 * the ring never holds more chunks than the queue is deep, so a period is handed
-                 * over exactly once. */
-                uint32_t consumed = sharedHeader->consumed;
-                const uint32_t produced = sharedHeader->produced;
-                while (consumed < produced &&
-                       tb710fu_graph_data_count(&graph) < TB710FU_GRAPH_DATA_DEPTH) {
-                    const uint32_t chunk = consumed % TB710FU_AUDIO_CHUNKS;
-                    const uint64_t offset = TB710FU_AUDIO_SHARED_HEADER + chunk * TB710FU_AUDIO_CHUNK_BYTES;
-                    if (tb710fu_graph_write(&graph, offset, TB710FU_AUDIO_CHUNK_BYTES, now)) break;
-                    sharedHeader->consumed = ++consumed;
-                }
-            }
         }
         if (graph.step == Tb710fuGraphFailed) {
             lastError = graph.last_error ? graph.last_error : Tb710fuAudioErrorGraph;

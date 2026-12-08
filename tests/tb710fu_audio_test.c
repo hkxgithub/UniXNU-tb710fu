@@ -820,6 +820,8 @@ static void testEngine(void)
             CHECK_EQ(tb710fu_graph_packet(&apm.graph, reply, length), 0, "wrong address does not complete");
             CHECK_EQ(tb710fu_graph_data_count(&apm.graph), TB710FU_GRAPH_DATA_DEPTH,
                      "the DSP still owns every chunk");
+            CHECK_EQ(tb710fu_graph_free_slot(&apm.graph), TB710FU_GRAPH_DATA_DEPTH,
+                     "a mismatched completion cannot expose a DMA slot");
             completion[0] = 0x80001000u;
             gpr.next_token = tokens[0] - 1;
             length = tb710fu_gpr_encode(&gpr, reply, sizeof reply, 1, TB710FU_AR_OP_WRITE_DONE,
@@ -834,6 +836,7 @@ static void testEngine(void)
             length = tb710fu_gpr_encode(&gpr, reply, sizeof reply, 1, TB710FU_AR_OP_WRITE_DONE,
                                         completion, sizeof completion, NULL);
             CHECK_EQ(tb710fu_graph_packet(&apm.graph, reply, length), 1, "an out-of-order completion is accepted");
+            CHECK_EQ(apm.graph.data[2].token, 0u, "the DSP released the slot named by the reply");
             CHECK_EQ(tb710fu_graph_data_count(&apm.graph), TB710FU_GRAPH_DATA_DEPTH - 2u,
                      "and frees its own slot");
             CHECK_EQ(apm.graph.write_done, 3, "out-of-order completions are counted too");

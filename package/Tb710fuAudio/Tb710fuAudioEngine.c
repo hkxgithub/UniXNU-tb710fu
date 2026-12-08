@@ -346,6 +346,13 @@ int tb710fu_graph_timeout(Tb710fuAudioGraph *graph, uint64_t now_us)
     return 1;
 }
 
+unsigned tb710fu_graph_free_slot(const Tb710fuAudioGraph *graph)
+{
+    unsigned slot = 0;
+    while (slot < TB710FU_GRAPH_DATA_DEPTH && graph->data[slot].token) ++slot;
+    return slot;
+}
+
 static int submit_data(Tb710fuAudioGraph *graph, uint64_t offset, uint32_t bytes, uint64_t now_us,
                        int capture)
 {
@@ -356,9 +363,7 @@ static int submit_data(Tb710fuAudioGraph *graph, uint64_t offset, uint32_t bytes
         graph->buffer_address + offset > UINT64_MAX - (bytes - 1u)) return -1;
     /* The queue, not the single command in flight, is what limits a stream: the endpoint needs
      * several periods outstanding before it renders. */
-    unsigned slot = 0;
-    for (; slot < TB710FU_GRAPH_DATA_DEPTH; ++slot)
-        if (!graph->data[slot].token) break;
+    const unsigned slot = tb710fu_graph_free_slot(graph);
     if (slot == TB710FU_GRAPH_DATA_DEPTH) return 1;
 
     uint8_t packet[TB710FU_GPR_MAX_PACKET];
