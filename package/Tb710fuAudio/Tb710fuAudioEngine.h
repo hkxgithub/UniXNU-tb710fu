@@ -6,13 +6,15 @@
  * stage 3 verifiable on a host against a simulated APM, and what lets the driver stop cleanly at
  * any answer it does not understand instead of continuing into a half-open graph.
  *
- * Sequence, playback first and capture if asked for:
+ * Sequence:
  *   SPF state -> open speaker -> open playback stream -> configure speaker -> configure playback
- *   stream -> configure playback shared memory -> prepare speaker -> prepare playback stream ->
- *   start speaker -> start playback stream
+ *   stream -> configure playback shared memory
  *   (capture opt-in) open microphone -> open capture stream -> configure microphone -> configure capture
- *   stream -> prepare microphone -> prepare capture stream -> start microphone -> start capture
- *   (streaming) map the region, then Running. A failure stops at its step with the status in last_status, and the driver reports
+ *   stream
+ *   (streaming) map the region before preparing any graph
+ *   prepare speaker -> prepare playback stream -> start speaker -> start playback stream
+ *   (capture opt-in) prepare microphone -> prepare capture stream -> start microphone -> start capture
+ *   then Running. A failure stops at its step with the status in last_status, and the driver reports
  * the step number: the point of the stages is to know exactly where the board stopped. */
 #ifndef TB710FU_AUDIO_ENGINE_H
 #define TB710FU_AUDIO_ENGINE_H
@@ -26,8 +28,13 @@
 extern "C" {
 #endif
 
-#define TB710FU_GRAPH_BUFFER_PACKETS 512u   /* how many 4 KiB chunks the mapped region holds */
 #define TB710FU_GRAPH_STEP_MS 250u          /* one packet's answer deadline */
+/* How many stream commands may be outstanding at once. The shared-memory endpoint only starts
+ * rendering once it holds a queue: the board's own client (caihong's OPD2404 PadAudio.cpp, kInFlight)
+ * keeps four periods queued and refills on every completion, and Linux's ALSA front end pre-fills the
+ * whole ring the same way. With one command in flight the sink had nothing to render, never consumed
+ * the period, and never answered a WRITE_DATA. */
+#define TB710FU_GRAPH_DATA_DEPTH 4u
 
 typedef struct {
     int (*send)(void *context, const uint8_t *packet, uint32_t bytes);
@@ -85,7 +92,16 @@ typedef struct {
     uint32_t last_error;
     uint32_t last_status;
     uint32_t answers, timeouts, retries, failures, foreign;
-    uint64_t data_address;
+    /* One entry per outstanding stream command. A slot is free when its token is 0. */
+    struct {
+        uint32_t token;
+        uint64_t address;
+        uint32_t bytes;
+        int completion;         /* Tb710fuArWriteDone or Tb710fuArReadDone */
+        uint64_t deadline_us;
+    } data[TB710FU_GRAPH_DATA_DEPTH];
+    uint32_t data_count;        /* commands in flight */
+    uint64_t data_address;      /* the oldest outstanding command, for the failure report */
     uint32_t data_bytes;
     int data_completion;
     uint32_t write_done, write_started, read_done, read_started;
@@ -105,10 +121,13 @@ int tb710fu_graph_packet(Tb710fuAudioGraph *graph, const uint8_t *data, uint32_t
  * DSP may still own the buffer. Return 1 when the graph has failed. */
 int tb710fu_graph_timeout(Tb710fuAudioGraph *graph, uint64_t now_us);
 
-/* Queue a chunk within the mapped region. Return 0 when sent, 1 while a previous transfer
- * owns its buffer, and -1 when the request is invalid or the graph is unavailable. */
+/* Queue a chunk within the mapped region. Return 0 when sent, 1 when the queue is full, and -1 when
+ * the request is invalid or the graph is unavailable. */
 int tb710fu_graph_write(Tb710fuAudioGraph *graph, uint64_t buffer_offset, uint32_t bytes, uint64_t now_us);
 int tb710fu_graph_read(Tb710fuAudioGraph *graph, uint64_t buffer_offset, uint32_t bytes, uint64_t now_us);
+
+/* How many stream commands are outstanding right now. */
+uint32_t tb710fu_graph_data_count(const Tb710fuAudioGraph *graph);
 
 #ifdef __cplusplus
 }

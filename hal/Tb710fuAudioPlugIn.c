@@ -28,9 +28,9 @@ enum {
 #define kModelUID       "Tb710fuSpeakersModel"
 #define kSampleRate     48000.0
 #define kChannels       2u
-#define kChunkFrames    (TB710FU_AUDIO_CHUNK_BYTES / (kChannels * sizeof(int16_t))) /* 1024 frames = 21.33 ms */
-#define kRingFrames     (kChunkFrames * TB710FU_AUDIO_CHUNKS)                      /* 4096 frames */
-#define kSafetyFrames   (kChunkFrames * 2u)                                        /* 2048 frames */
+#define kChunkFrames    (TB710FU_AUDIO_CHUNK_BYTES / (kChannels * sizeof(int16_t))) /* 480 frames = 10 ms */
+#define kRingFrames     (kChunkFrames * TB710FU_AUDIO_CHUNKS)                      /* 1920 frames */
+#define kSafetyFrames   (kChunkFrames * 2u)                                        /* 960 frames */
 
 static AudioServerPlugInHostRef gHost = NULL;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
@@ -46,6 +46,36 @@ static uint64_t gAnchorHost = 0;
 static uint64_t gZeroSeed = 1;
 static uint32_t gStagingChunk = 0;
 static uint32_t gStagingFrames = 0;
+
+/* What CoreAudio asked this bundle, written where the kernel can read it back. Tb710fuAudioSharedHeader
+ * has seven reserved words the service never touches, so a property query the plugin cannot answer
+ * reaches tb710fu_audio_report() instead of ending as a silent "no sound". Nothing here changes the
+ * header size or the ABI version. */
+enum {
+    kTraceHasProperty = 0,
+    kTraceGetSize = 1,
+    kTraceGetData = 2,
+    kTraceStartIO = 3,
+    kTraceStopIO = 4,
+    kTraceRefused = 5,
+    kTraceLastRefusedSelector = 6,
+};
+#define kTraceWords 7u
+_Static_assert(kTraceLastRefusedSelector < 7u, "the shared header has seven reserved words");
+
+static void traceCall(uint32_t slot)
+{
+    if (!gShared) return;
+    __atomic_fetch_add(&gShared->reserved[slot], 1, __ATOMIC_RELAXED);
+}
+
+/* A refused property is the one fact user space cannot see; record which selector it was. */
+static void traceRefused(uint32_t selector)
+{
+    if (!gShared) return;
+    __atomic_fetch_add(&gShared->reserved[kTraceRefused], 1, __ATOMIC_RELAXED);
+    gShared->reserved[kTraceLastRefusedSelector] = selector;
+}
 
 static void initTimebase(void)
 {
@@ -165,6 +195,7 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_
 {
     (void)d; (void)pid;
     if (!addr) return false;
+    traceCall(kTraceHasProperty);
     switch (obj) {
     case kObjPlugIn:
         switch (addr->mSelector) {
@@ -177,7 +208,7 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_
         case kAudioPlugInPropertyTranslateUIDToDevice:
         case kAudioPlugInPropertyResourceBundle:
             return true;
-        default: return false;
+        default: traceRefused(addr->mSelector); return false;
         }
     case kObjDevice:
         switch (addr->mSelector) {
@@ -207,13 +238,15 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_
         case kAudioDevicePropertyPreferredChannelsForStereo:
         case kAudioDevicePropertyPreferredChannelLayout:
             return true;
-        default: return false;
+        default: traceRefused(addr->mSelector); return false;
         }
     case kObjOutStream:
         switch (addr->mSelector) {
         case kAudioObjectPropertyBaseClass:
         case kAudioObjectPropertyClass:
         case kAudioObjectPropertyOwner:
+        case kAudioObjectPropertyOwnedObjects:
+        case kAudioObjectPropertyName:
         case kAudioStreamPropertyIsActive:
         case kAudioStreamPropertyDirection:
         case kAudioStreamPropertyTerminalType:
@@ -224,13 +257,15 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_
         case kAudioStreamPropertyAvailableVirtualFormats:
         case kAudioStreamPropertyAvailablePhysicalFormats:
             return true;
-        default: return false;
+        default: traceRefused(addr->mSelector); return false;
         }
     case kObjVolume:
         switch (addr->mSelector) {
         case kAudioObjectPropertyBaseClass:
         case kAudioObjectPropertyClass:
         case kAudioObjectPropertyOwner:
+        case kAudioObjectPropertyOwnedObjects:
+        case kAudioObjectPropertyName:
         case kAudioControlPropertyScope:
         case kAudioControlPropertyElement:
         case kAudioLevelControlPropertyScalarValue:
@@ -239,24 +274,29 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_
         case kAudioLevelControlPropertyConvertScalarToDecibels:
         case kAudioLevelControlPropertyConvertDecibelsToScalar:
             return true;
-        default: return false;
+        default: traceRefused(addr->mSelector); return false;
         }
     case kObjMute:
         switch (addr->mSelector) {
         case kAudioObjectPropertyBaseClass:
         case kAudioObjectPropertyClass:
         case kAudioObjectPropertyOwner:
+        case kAudioObjectPropertyOwnedObjects:
+        case kAudioObjectPropertyName:
         case kAudioControlPropertyScope:
         case kAudioControlPropertyElement:
         case kAudioBooleanControlPropertyValue:
             return true;
-        default: return false;
+        default: traceRefused(addr->mSelector); return false;
         }
     default:
         return false;
     }
 }
 
+/* The settable set matches Apple's NullAudio: CoreAudio probes whether it may write the nominal
+ * rate and the stream formats before it trusts the device. Reporting them as read-only here made
+ * every one of those probes a refusal. */
 static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid,
                                    const AudioObjectPropertyAddress *addr, Boolean *out)
 {
@@ -269,14 +309,20 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o
         *out = true;
     } else if (obj == kObjMute && addr->mSelector == kAudioBooleanControlPropertyValue) {
         *out = true;
+    } else if (obj == kObjDevice && addr->mSelector == kAudioDevicePropertyNominalSampleRate) {
+        *out = true;
+    } else if (obj == kObjOutStream &&
+               (addr->mSelector == kAudioStreamPropertyVirtualFormat ||
+                addr->mSelector == kAudioStreamPropertyPhysicalFormat)) {
+        *out = true;
     }
     return kAudioHardwareNoError;
 }
 
-static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid,
-                                    const AudioObjectPropertyAddress *addr, UInt32 qSize, const void *qData, UInt32 *outSize)
+/* The size table is shared by the size query and the data query: the data path uses it to refuse a
+ * caller buffer that is too small instead of writing past the end. */
+static OSStatus propertySizeFor(AudioObjectID obj, const AudioObjectPropertyAddress *addr, UInt32 *outSize)
 {
-    (void)d; (void)pid; (void)qSize; (void)qData;
     if (!addr || !outSize) return kAudioHardwareIllegalOperationError;
     switch (obj) {
     case kObjPlugIn:
@@ -289,7 +335,7 @@ static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID 
         case kAudioPlugInPropertyResourceBundle: *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
         case kAudioObjectPropertyOwnedObjects:
         case kAudioPlugInPropertyDeviceList: *outSize = sizeof(AudioObjectID); return kAudioHardwareNoError;
-        default: return kAudioHardwareUnknownPropertyError;
+        default: traceRefused(addr->mSelector); return kAudioHardwareUnknownPropertyError;
         }
     case kObjDevice:
         switch (addr->mSelector) {
@@ -326,7 +372,7 @@ static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID 
         case kAudioDevicePropertyPreferredChannelLayout:
             *outSize = offsetof(AudioChannelLayout, mChannelDescriptions) + kChannels * sizeof(AudioChannelDescription);
             return kAudioHardwareNoError;
-        default: return kAudioHardwareUnknownPropertyError;
+        default: traceRefused(addr->mSelector); return kAudioHardwareUnknownPropertyError;
         }
     case kObjOutStream:
         switch (addr->mSelector) {
@@ -338,11 +384,13 @@ static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID 
         case kAudioStreamPropertyTerminalType:
         case kAudioStreamPropertyStartingChannel:
         case kAudioStreamPropertyLatency: *outSize = sizeof(UInt32); return kAudioHardwareNoError;
+        case kAudioObjectPropertyName: *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
+        case kAudioObjectPropertyOwnedObjects: *outSize = 0; return kAudioHardwareNoError;
         case kAudioStreamPropertyVirtualFormat:
         case kAudioStreamPropertyPhysicalFormat: *outSize = sizeof(AudioStreamBasicDescription); return kAudioHardwareNoError;
         case kAudioStreamPropertyAvailableVirtualFormats:
         case kAudioStreamPropertyAvailablePhysicalFormats: *outSize = sizeof(AudioStreamRangedDescription); return kAudioHardwareNoError;
-        default: return kAudioHardwareUnknownPropertyError;
+        default: traceRefused(addr->mSelector); return kAudioHardwareUnknownPropertyError;
         }
     case kObjVolume:
         switch (addr->mSelector) {
@@ -351,12 +399,14 @@ static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID 
         case kAudioObjectPropertyOwner:
         case kAudioControlPropertyScope:
         case kAudioControlPropertyElement: *outSize = sizeof(UInt32); return kAudioHardwareNoError;
+        case kAudioObjectPropertyName: *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
+        case kAudioObjectPropertyOwnedObjects: *outSize = 0; return kAudioHardwareNoError;
         case kAudioLevelControlPropertyScalarValue:
         case kAudioLevelControlPropertyDecibelValue:
         case kAudioLevelControlPropertyConvertScalarToDecibels:
         case kAudioLevelControlPropertyConvertDecibelsToScalar: *outSize = sizeof(Float32); return kAudioHardwareNoError;
         case kAudioLevelControlPropertyDecibelRange: *outSize = sizeof(AudioValueRange); return kAudioHardwareNoError;
-        default: return kAudioHardwareUnknownPropertyError;
+        default: traceRefused(addr->mSelector); return kAudioHardwareUnknownPropertyError;
         }
     case kObjMute:
         switch (addr->mSelector) {
@@ -366,11 +416,21 @@ static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID 
         case kAudioControlPropertyScope:
         case kAudioControlPropertyElement:
         case kAudioBooleanControlPropertyValue: *outSize = sizeof(UInt32); return kAudioHardwareNoError;
-        default: return kAudioHardwareUnknownPropertyError;
+        case kAudioObjectPropertyName: *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
+        case kAudioObjectPropertyOwnedObjects: *outSize = 0; return kAudioHardwareNoError;
+        default: traceRefused(addr->mSelector); return kAudioHardwareUnknownPropertyError;
         }
     default:
         return kAudioHardwareBadObjectError;
     }
+}
+
+static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid,
+                                    const AudioObjectPropertyAddress *addr, UInt32 qSize, const void *qData, UInt32 *outSize)
+{
+    (void)d; (void)pid; (void)qSize; (void)qData;
+    traceCall(kTraceGetSize);
+    return propertySizeFor(obj, addr, outSize);
 }
 
 static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid,
@@ -379,6 +439,13 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
 {
     (void)d; (void)pid;
     if (!addr || !outSize || !outData) return kAudioHardwareIllegalOperationError;
+    traceCall(kTraceGetData);
+    {
+        UInt32 need = 0;
+        OSStatus sized = propertySizeFor(obj, addr, &need); /* also records a refused selector */
+        if (sized != kAudioHardwareNoError) return sized;
+        if (inSize < need) return kAudioHardwareBadPropertySizeError;
+    }
     switch (obj) {
     case kObjPlugIn:
         switch (addr->mSelector) {
@@ -471,6 +538,8 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
         case kAudioObjectPropertyBaseClass: *(AudioClassID *)outData = kAudioObjectClassID; *outSize = sizeof(AudioClassID); return kAudioHardwareNoError;
         case kAudioObjectPropertyClass: *(AudioClassID *)outData = kAudioStreamClassID; *outSize = sizeof(AudioClassID); return kAudioHardwareNoError;
         case kAudioObjectPropertyOwner: *(AudioObjectID *)outData = kObjDevice; *outSize = sizeof(AudioObjectID); return kAudioHardwareNoError;
+        case kAudioObjectPropertyName: *(CFStringRef *)outData = CFSTR("TB710FU Speakers Output"); *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
+        case kAudioObjectPropertyOwnedObjects: *outSize = 0; return kAudioHardwareNoError;
         case kAudioStreamPropertyIsActive: *(UInt32 *)outData = 1; *outSize = sizeof(UInt32); return kAudioHardwareNoError;
         case kAudioStreamPropertyDirection: *(UInt32 *)outData = 0; *outSize = sizeof(UInt32); return kAudioHardwareNoError;
         case kAudioStreamPropertyTerminalType: *(UInt32 *)outData = kAudioStreamTerminalTypeSpeaker; *outSize = sizeof(UInt32); return kAudioHardwareNoError;
@@ -498,6 +567,8 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
         case kAudioObjectPropertyBaseClass: *(AudioClassID *)outData = kAudioLevelControlClassID; *outSize = sizeof(AudioClassID); return kAudioHardwareNoError;
         case kAudioObjectPropertyClass: *(AudioClassID *)outData = kAudioVolumeControlClassID; *outSize = sizeof(AudioClassID); return kAudioHardwareNoError;
         case kAudioObjectPropertyOwner: *(AudioObjectID *)outData = kObjDevice; *outSize = sizeof(AudioObjectID); return kAudioHardwareNoError;
+        case kAudioObjectPropertyName: *(CFStringRef *)outData = CFSTR("TB710FU Speakers Volume"); *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
+        case kAudioObjectPropertyOwnedObjects: *outSize = 0; return kAudioHardwareNoError;
         case kAudioControlPropertyScope: *(AudioObjectPropertyScope *)outData = kAudioObjectPropertyScopeOutput; *outSize = sizeof(UInt32); return kAudioHardwareNoError;
         case kAudioControlPropertyElement: *(AudioObjectPropertyElement *)outData = kAudioObjectPropertyElementMain; *outSize = sizeof(UInt32); return kAudioHardwareNoError;
         case kAudioLevelControlPropertyScalarValue:
@@ -521,6 +592,8 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
         case kAudioObjectPropertyBaseClass: *(AudioClassID *)outData = kAudioBooleanControlClassID; *outSize = sizeof(AudioClassID); return kAudioHardwareNoError;
         case kAudioObjectPropertyClass: *(AudioClassID *)outData = kAudioMuteControlClassID; *outSize = sizeof(AudioClassID); return kAudioHardwareNoError;
         case kAudioObjectPropertyOwner: *(AudioObjectID *)outData = kObjDevice; *outSize = sizeof(AudioObjectID); return kAudioHardwareNoError;
+        case kAudioObjectPropertyName: *(CFStringRef *)outData = CFSTR("TB710FU Speakers Mute"); *outSize = sizeof(CFStringRef); return kAudioHardwareNoError;
+        case kAudioObjectPropertyOwnedObjects: *outSize = 0; return kAudioHardwareNoError;
         case kAudioControlPropertyScope: *(AudioObjectPropertyScope *)outData = kAudioObjectPropertyScopeOutput; *outSize = sizeof(UInt32); return kAudioHardwareNoError;
         case kAudioControlPropertyElement: *(AudioObjectPropertyElement *)outData = kAudioObjectPropertyElementMain; *outSize = sizeof(UInt32); return kAudioHardwareNoError;
         case kAudioBooleanControlPropertyValue:
@@ -539,6 +612,23 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
 {
     (void)d; (void)pid; (void)qSize; (void)qData;
     if (!addr || !inData) return kAudioHardwareIllegalOperationError;
+    /* IsPropertySettable advertises the nominal rate and the stream formats as writable, so the
+     * setter has to honour them. Only the one format this graph is built for is accepted; anything
+     * else is refused rather than silently ignored. */
+    if (obj == kObjDevice && addr->mSelector == kAudioDevicePropertyNominalSampleRate) {
+        if (inSize < sizeof(Float64)) return kAudioHardwareBadPropertySizeError;
+        const Float64 rate = *(const Float64 *)inData;
+        if (rate != kSampleRate) { traceRefused(addr->mSelector); return kAudioHardwareIllegalOperationError; }
+        return kAudioHardwareNoError;
+    }
+    if (obj == kObjOutStream &&
+        (addr->mSelector == kAudioStreamPropertyVirtualFormat ||
+         addr->mSelector == kAudioStreamPropertyPhysicalFormat)) {
+        if (inSize < sizeof(AudioStreamBasicDescription)) return kAudioHardwareBadPropertySizeError;
+        const AudioStreamBasicDescription want = makeStreamFormat();
+        if (memcmp(inData, &want, sizeof want) != 0) { traceRefused(addr->mSelector); return kAudioHardwareIllegalOperationError; }
+        return kAudioHardwareNoError;
+    }
     if (obj == kObjVolume && inSize == sizeof(Float32)) {
         Float32 val = *(const Float32 *)inData;
         pthread_mutex_lock(&gLock);
@@ -569,6 +659,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 
 {
     (void)d; (void)clientId;
     if (obj != kObjDevice) return kAudioHardwareBadObjectError;
+    traceCall(kTraceStartIO);
     pthread_mutex_lock(&gLock);
     initTimebase();
     (void)connectService();
@@ -588,6 +679,7 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 c
 {
     (void)d; (void)clientId;
     if (obj != kObjDevice) return kAudioHardwareBadObjectError;
+    traceCall(kTraceStopIO);
     pthread_mutex_lock(&gLock);
     if (gIoUsers > 0) {
         gIoUsers--;

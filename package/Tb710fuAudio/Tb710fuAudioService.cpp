@@ -22,6 +22,7 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/libkern.h>
+#include <kern/task.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
@@ -32,6 +33,33 @@
 OSDefineMetaClassAndStructors(Tb710fuAudioDevice, IOService)
 OSDefineMetaClassAndStructors(Tb710fuAudioUserClient, IOUserClient)
 
+/* Maps the ABI's selector order (Tb710fuAudioAbi.h) onto native_tb710fu_audio_client slots.
+ * kTb710fuAudioFetchCapture answers kIOReturnUnsupported, so it shares the unsupported slot. */
+static const uint8_t kClientSlot[kTb710fuAudioCount] = {4u, 9u, 10u, 5u, 6u, 7u, 12u, 11u};
+
+/* "open=2" cannot say who opened it. Record the last opener's pid so a probe that merely looked
+ * the device up and left is distinguishable from coreaudiod (pid 255 on this board). The pid is
+ * taken from the task rather than from <sys/proc.h>, whose bsd/sys/ucred.h the pinned local
+ * clang rejects; the name is read back from the CDC shell's ps. */
+static void noteOwner(task_t owningTask)
+{
+    const int pid = owningTask ? task_pid(owningTask) : 0;
+    /* Kernel builds have no <stdio.h>; render the pid by hand. */
+    char digits[12];
+    unsigned value = pid < 0 ? 0u : (unsigned)pid;
+    unsigned count = 0;
+    do {
+        digits[count++] = (char)('0' + value % 10u);
+        value /= 10u;
+    } while (value && count < sizeof digits);
+    char *out = native_tb710fu_audio_owner;
+    const char prefix[] = "pid ";
+    for (unsigned i = 0; i < sizeof prefix - 1; ++i) *out++ = prefix[i];
+    while (count) *out++ = digits[--count];
+    *out = 0;
+    printf("TB710FU audio: user client opened by pid %d\n", pid);
+}
+
 /* --------------------------------- the user client -------------------------------- */
 
 bool Tb710fuAudioUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type,
@@ -39,6 +67,8 @@ bool Tb710fuAudioUserClient::initWithTask(task_t owningTask, void *securityID, U
 {
     if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) return false;
     owner = owningTask;
+    noteOwner(owningTask);
+    __atomic_fetch_add(&native_tb710fu_audio_client[0], 1, __ATOMIC_RELAXED);
     return true;
 }
 
@@ -46,6 +76,7 @@ bool Tb710fuAudioUserClient::start(IOService *provider)
 {
     if (!IOUserClient::start(provider)) return false;
     device = OSDynamicCast(Tb710fuAudioDevice, provider);
+    if (device) __atomic_fetch_add(&native_tb710fu_audio_client[17], 1, __ATOMIC_RELAXED);
     return device != nullptr;
 }
 
@@ -58,17 +89,29 @@ void Tb710fuAudioUserClient::stop(IOService *provider)
 IOReturn Tb710fuAudioUserClient::clientClose()
 {
     device = nullptr;
+    __atomic_fetch_add(&native_tb710fu_audio_client[1], 1, __ATOMIC_RELAXED);
     return kIOReturnSuccess;
 }
 
-IOReturn Tb710fuAudioUserClient::clientDied() {return clientClose();}
+/* A client that dies without closing is not the same event as an orderly close; counting them
+ * together made "open=2 close=4" look like two extra closes. */
+IOReturn Tb710fuAudioUserClient::clientDied()
+{
+    device = nullptr;
+    __atomic_fetch_add(&native_tb710fu_audio_client[16], 1, __ATOMIC_RELAXED);
+    return kIOReturnSuccess;
+}
 
 IOReturn Tb710fuAudioUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
 {
-    if (type != 0 || !device || !device->shared || !memory) return kIOReturnNoResources;
+    if (type != 0 || !device || !device->shared || !memory) {
+        __atomic_fetch_add(&native_tb710fu_audio_client[3], 1, __ATOMIC_RELAXED);
+        return kIOReturnNoResources;
+    }
     device->shared->retain();
     *memory = device->shared;
     *options = kIOMapWriteCombineCache;
+    __atomic_fetch_add(&native_tb710fu_audio_client[2], 1, __ATOMIC_RELAXED);
     return kIOReturnSuccess;
 }
 
@@ -80,6 +123,10 @@ IOReturn Tb710fuAudioUserClient::externalMethod(uint32_t selector, IOExternalMet
     (void)reference;
     if (!device || !arguments) return kIOReturnNotReady;
     const uint32_t first = (arguments->scalarInputCount > 0) ? (uint32_t)arguments->scalarInput[0] : 0;
+    /* The HAL reports nothing about its own failures, so count what it asks for here: this is
+     * what tells a refused map, a missing StartIO and a silent client apart. */
+    const unsigned slot = selector < kTb710fuAudioCount ? kClientSlot[selector] : 12u;
+    __atomic_fetch_add(&native_tb710fu_audio_client[slot], 1, __ATOMIC_RELAXED);
 
     switch (selector) {
     case kTb710fuAudioGetStatus: {
@@ -99,8 +146,11 @@ IOReturn Tb710fuAudioUserClient::externalMethod(uint32_t selector, IOExternalMet
         return device->startStop(first ? first : 3u, 1) ? kIOReturnNotReady : kIOReturnSuccess;
     case kTb710fuAudioStop:
         return device->startStop(first ? first : 3u, 0) ? kIOReturnNotReady : kIOReturnSuccess;
-    case kTb710fuAudioCommitPlayback:
-        return device->commitPlayback(first) ? kIOReturnNotReady : kIOReturnSuccess;
+    case kTb710fuAudioCommitPlayback: {
+        const int rc = device->commitPlayback(first);
+        if (rc) __atomic_fetch_add(&native_tb710fu_audio_client[8], 1, __ATOMIC_RELAXED);
+        return rc ? kIOReturnNotReady : kIOReturnSuccess;
+    }
     case kTb710fuAudioFetchCapture:
         // Starting the diagnostic DSP graph does not publish microphone PCM.
         return kIOReturnUnsupported;
@@ -270,7 +320,10 @@ int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
     }
     sharedHeader->produced = produced + 1u;
     int rc = 0;
-    if (!graph.waiting) {
+    /* Hand the next period to the DSP while the queue has room. A full queue is not an error: the
+     * tick drains it as completions arrive, and the ring holds exactly as many chunks as the queue
+     * is deep, so a period is never rewritten while the endpoint still owns it. */
+    if (tb710fu_graph_data_count(&graph) < TB710FU_GRAPH_DATA_DEPTH) {
         const uint32_t nextChunk = consumed % TB710FU_AUDIO_CHUNKS;
         const uint64_t nextOffset = TB710FU_AUDIO_SHARED_HEADER + nextChunk * TB710FU_AUDIO_CHUNK_BYTES;
         if (!tb710fu_graph_write(&graph, nextOffset, TB710FU_AUDIO_CHUNK_BYTES, nowUs())) {

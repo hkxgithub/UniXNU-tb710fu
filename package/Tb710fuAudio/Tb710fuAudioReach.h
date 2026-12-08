@@ -4,24 +4,17 @@
  * graph that owns the shared-memory endpoint; the stream graph's modules connect into the device
  * graph's endpoint.
  *
- * TB710FU's endpoints, from sm8650-lenovo-tb710fu.dts:
- *  - speakers: the "Secondary TDM0 Playback" link, cpu sound-dai = q6apmbedai SECONDARY_TDM_RX_0,
- *    dai-tdm-slot-num 4, dai-tdm-slot-width 32, and four Awinic AW88461 codecs each taking one
- *    slot (dai-tdm-slot-rx-mask <1 1 1 1>). The APM side therefore opens the I2S/TDM sink module
- *    (0x0700100A) on the secondary interface with a four-slot, 32-bit frame, and the stream is
- *    four channels (the four amps are the four slots).
+ * TB710FU endpoints:
+ *  - speakers: the "Secondary TDM0 Playback" link, q6apmbedai SECONDARY_TDM_RX_0.
+ *    The hardware-tested ArmadaOS topology drives the AW88461 parts on slots 0..3
+ *    of an eight-slot, 32-bit DSP_B frame through the dedicated TDM sink.
  *  - microphones: the "WCD Capture" link, cpu sound-dai = q6apmbedai TX_CODEC_DMA_TX_3, codec =
  *    wcd939x 1 / swr2 / lpass_txmacro (the WCD9395's DMIC inputs on SWR2, per the board DTS's
  *    TX port map: "DMIC0,1,2,3 & MBHC <=> SWR2 Port 3"). The APM side opens the codec-DMA source
  *    module (0x07001024) on TX3, exactly as the sheng stack does for its TX3 capture.
  *
- * All ids below are the sheng stack's, which run against the same QDSP6 AudioReach firmware:
- * subgraph/container/module/parameter ids as UniXNU-sheng ShengAudioReach.c/.h
- * (BSD-2-Clause-Patent) verified on SM8550. The only TB710FU-specific values are the TDM frame
- * shape (4 slots of 32 bits, from the DTS), the codec-DMA channel mask, and the optional TDM
- * parameter packet, which is new here and is marked unverified: it is only sent when
- * cfg->send_tdm_parameter is set, because the stock file's frame shape alone normally decides
- * the TDM format on the APM side.
+ * The graph envelope follows UniXNU-sheng. TDM and MFC parameter layouts follow
+ * the Qualcomm AudioReach interface as used by Linux.
  *
  * Pure encoding: no I/O, no waits. Every builder patches the GPR size field itself and returns 0
  * when the packet does not fit. */
@@ -58,6 +51,8 @@ extern "C" {
 #define TB710FU_AR_MOD_PCM_ENC 0x07001004u
 #define TB710FU_AR_MOD_PCM_DEC 0x07001005u
 #define TB710FU_AR_MOD_I2S_SINK 0x0700100Au
+#define TB710FU_AR_MOD_TDM_SINK 0x0700100Eu
+#define TB710FU_AR_MOD_MFC 0x07001015u
 #define TB710FU_AR_MOD_CODEC_DMA_SOURCE 0x07001024u
 
 #define TB710FU_AR_SG_PLAY 0x4001u
@@ -79,19 +74,16 @@ typedef struct {
     uint16_t channels;
 } Tb710fuFormat;
 
-/* The speaker endpoint's format on the wire and the three interface selectors the APM's I2S
- * module takes. Defaults come from the DTS link (secondary TDM, 4 slots of 32 bits); the driver
- * lets boot arguments override them so a hardware run can correct the selectors without a
- * rebuild. */
+/* Speaker endpoint settings. The I2S fallback uses sd_line instead of the TDM frame fields. */
 typedef struct {
     uint32_t lpaif;         /* 0: LPAIF 0 (sheng's hardware-verified value) */
     uint32_t interface;     /* 1: secondary, for SECONDARY_TDM_RX_0 */
     uint32_t sd_line;       /* 0: TDM0's data line */
     uint32_t ws_source;     /* 1: internal */
-    uint32_t slots;         /* 4: dai-tdm-slot-num */
+    uint32_t slots;         /* 8: slots in the TDM frame */
     uint32_t slot_bits;     /* 32: dai-tdm-slot-width */
     uint32_t channels;      /* 4: one per AW88461 */
-    int send_tdm_parameter; /* 1: also send the (unverified) TDM parameter packet */
+    int use_tdm;            /* use the dedicated TDM endpoint */
 } Tb710fuTdmConfig;
 
 /* The capture endpoint: codec DMA TX3 (the board's WCD Capture link). codec_dma_index is the
@@ -103,15 +95,15 @@ typedef struct {
 } Tb710fuCaptureConfig;
 
 /* Speaker device graph: one I2S/TDM sink module. */
-uint32_t tb710fu_ar_open_speaker(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr, uint32_t token);
+uint32_t tb710fu_ar_open_speaker(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr, uint32_t token, int use_tdm);
 uint32_t tb710fu_ar_config_speaker(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr, uint32_t token,
                                    const Tb710fuFormat *format, const Tb710fuTdmConfig *tdm);
 
 /* Playback stream graph: shared-memory writer, PCM decoder, PCM converter; the converter
  * connects into the speaker device graph's sink. */
-uint32_t tb710fu_ar_open_playback(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr, uint32_t token);
+uint32_t tb710fu_ar_open_playback(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr, uint32_t token, int use_tdm);
 uint32_t tb710fu_ar_config_playback(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr, uint32_t token,
-                                    const Tb710fuFormat *client, const Tb710fuFormat *speaker);
+                                    const Tb710fuFormat *client, const Tb710fuFormat *speaker, int use_tdm);
 /* The shared-memory endpoint's input media format; the destination port is the module instance. */
 uint32_t tb710fu_ar_config_playback_shmem(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr,
                                           uint32_t token, const Tb710fuFormat *format);

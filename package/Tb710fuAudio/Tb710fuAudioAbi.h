@@ -32,20 +32,25 @@ extern "C" {
 #endif
 
 #define TB710FU_AUDIO_ABI_MAGIC 0x54413130u     /* "TA10" */
-#define TB710FU_AUDIO_ABI_VERSION 3u
+#define TB710FU_AUDIO_ABI_VERSION 4u
 #define TB710FU_AUDIO_PROPERTY "tb710fu-audio"
 #define TB710FU_AUDIO_PROVIDER_CLASS "Tb710fuAudioDevice"
 #define TB710FU_AUDIO_UC_CLASS "Tb710fuAudioUserClient"
 
-#define TB710FU_AUDIO_CHUNK_BYTES 4096u
-#define TB710FU_AUDIO_CHUNKS 4u
+/* One period is 480 frames: the AudioReach shared-memory endpoint only accepts period sizes that
+ * are whole multiples of 480 frames (10 ms at 48 kHz), which is why Linux constrains the period
+ * and buffer sizes to a 480-frame step (sound/soc/qcom/qdsp6/q6apm-dai.c). A 4096-byte chunk was
+ * 1024 frames and the endpoint never consumed it, so no write ever completed. */
+#define TB710FU_AUDIO_PERIOD_FRAMES 480u
 /* The client side of the shared buffer is the stereo 16-bit format the HAL writes (the same
  * format CoreAudio hands it); the PCM converter expands it into the speaker's four-slot TDM
- * frame. 4096 bytes / (2 channels x 2 bytes) = 1024 frames = 21.33 ms at 48 kHz. */
+ * frame. 480 frames x 2 channels x 2 bytes = 1920 bytes = 10 ms at 48 kHz. */
 #define TB710FU_AUDIO_CLIENT_PCM_BITS 16u
 #define TB710FU_AUDIO_CLIENT_PCM_CHANNELS 2u
-#define TB710FU_AUDIO_FRAMES_PER_CHUNK \
-    (TB710FU_AUDIO_CHUNK_BYTES / (TB710FU_AUDIO_CLIENT_PCM_CHANNELS * (TB710FU_AUDIO_CLIENT_PCM_BITS / 8u)))
+#define TB710FU_AUDIO_CHUNK_BYTES \
+    (TB710FU_AUDIO_PERIOD_FRAMES * TB710FU_AUDIO_CLIENT_PCM_CHANNELS * (TB710FU_AUDIO_CLIENT_PCM_BITS / 8u))
+#define TB710FU_AUDIO_CHUNKS 4u
+#define TB710FU_AUDIO_FRAMES_PER_CHUNK TB710FU_AUDIO_PERIOD_FRAMES
 #define TB710FU_AUDIO_SHARED_BYTES (TB710FU_AUDIO_CHUNK_BYTES * TB710FU_AUDIO_CHUNKS)
 #define TB710FU_AUDIO_TEXT_BYTES 256u
 
