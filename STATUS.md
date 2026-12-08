@@ -5,6 +5,10 @@
 
 ## Hardware-Verified Progress on `dev` · 2026-12-07
 
+- **`c5b4069` internal speakers (2026-12-09) — HARDWARE VERIFIED**: The PCM converter supplies deinterleaved unpacked PCM before the speaker upmix. Native ARM64e build and strict prelink `48112136970`, AVB verification, and signed B-slot readback passed. After macOS boot, Wi-Fi and persistent SSH recovered, CoreAudio selected TB710FU Speakers, ADSP playback completions advanced to at least 4,741, and amps `0x34`, `0x35`, and `0x37` enabled output (`SYSST=0x0211`). User confirmed audible music on the tablet.
+
+- **Speaker quality follow-up**: The user reports poor sound and possible channel imbalance. On `c5b4069`, amp `0x36` NACKed all four I2C reads. Preserve each amp's stock ACF attenuation when applying the system volume, matching the same-board Linux AW88461 driver. Host checks passed with the stock ACF. Acoustic verification is pending.
+
 - **`29ffc02` audio result (2026-12-09)**: Native ARM64e build and strict prelink `48099861660`, AVB verification, B-slot readback and macOS boot passed. DSP PRM accepted the secondary TDM bit clock at 12.288 MHz (`0x202`, status 0). Four PCM writes reached GLINK, then the graph timed out with zero `WRITE_DONE` and no speaker output enabled. Wi-Fi and persistent SSH recovered after the reboot.
 
 - **Latest COM5 observation**: `power` answered with ADSP stage 13 and `audio stage=0/4`, reporting the AW88461 ACF unreadable. One local `f378fff` pair used `awinic/aw88461_tb710fu.bin` in NGPUADD2, while its driver searched the Data path and `EFI/UniXNU/firmware/Adsp/` only. Both local `f378fff` pairs passed AVB payload checks. Exact flashed revision and the initial zero-byte capture's cause remain unverified.

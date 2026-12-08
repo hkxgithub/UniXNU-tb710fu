@@ -55,6 +55,7 @@ typedef struct {
     uint8_t muted;
     uint8_t output_enabled;
     uint16_t status_word;
+    uint16_t profile_attenuation;
     uint16_t probe[TB710FU_AMP_PROBE_REGISTERS];
     uint32_t identity;         /* the ACF profile's identity word */
     uint32_t reads, read_errors;
@@ -84,7 +85,7 @@ int tb710fu_amp_mute(Tb710fuAmp *amp, int mute);
 /* The 10-bit attenuation word for a level in dB (-96..0). */
 uint16_t tb710fu_amp_volume_word(int32_t db);
 
-/* Read-modify-writes the attenuation field of the volume word. Returns 0 on success. */
+/* Adds user attenuation to the loaded profile's attenuation. Returns 0 on success. */
 int tb710fu_amp_volume(Tb710fuAmp *amp, int32_t db);
 
 #ifdef __cplusplus

@@ -63,6 +63,8 @@ int tb710fu_amp_load(Tb710fuAmp *amp, const Tb710fuAcf *acf, const Tb710fuAcfRec
             continue;
         }
         consecutive = 0;
+        if (address == TB710FU_AMP_REG_VOLUME)
+            amp->profile_attenuation = value & TB710FU_AMP_VOLUME_MASK;
         if (verify_every && amp->bus.read && (i % verify_every) == 0) {
             uint16_t back = 0;
             amp->readback++;
@@ -114,7 +116,9 @@ int tb710fu_amp_volume(Tb710fuAmp *amp, int32_t db)
     if (!amp || !amp->present || !amp->bus.write) return -1;
     uint16_t word = 0;
     if (amp_read(amp, TB710FU_AMP_REG_VOLUME, &word)) return -1;
-    word = (uint16_t)((word & (uint16_t)~TB710FU_AMP_VOLUME_MASK) | tb710fu_amp_volume_word(db));
+    uint32_t attenuation = amp->profile_attenuation + tb710fu_amp_volume_word(db);
+    if (attenuation > TB710FU_AMP_VOLUME_MASK) attenuation = TB710FU_AMP_VOLUME_MASK;
+    word = (uint16_t)((word & (uint16_t)~TB710FU_AMP_VOLUME_MASK) | attenuation);
     if (amp_write(amp, TB710FU_AMP_REG_VOLUME, word)) return -1;
     amp->volume_db = db < TB710FU_AMP_VOLUME_MIN_DB ? TB710FU_AMP_VOLUME_MIN_DB
                                                     : (db > 0 ? 0 : db);

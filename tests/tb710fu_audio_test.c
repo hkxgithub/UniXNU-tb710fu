@@ -240,7 +240,9 @@ static void buildAcf(void)
         put32(p + Tb710fuAcfProfAtPairs, ACF_PAIRS);
         for (uint32_t k = 0; k < ACF_PAIRS; ++k) {
             put16(p + Tb710fuAcfProfAtBody + k * 4, (uint16_t)(0x3u + k));
-            put16(p + Tb710fuAcfProfAtBody + k * 4 + 2, (uint16_t)(0xFF00u + i));
+            const uint16_t value = k + 3u == TB710FU_AMP_REG_VOLUME
+                ? ((i & 1u) ? 0xC030u : 0xC00Bu) : (uint16_t)(0xFF00u + i);
+            put16(p + Tb710fuAcfProfAtBody + k * 4 + 2, value);
         }
     }
 }
@@ -438,9 +440,15 @@ static void testAmp(void)
     CHECK_EQ(tb710fu_amp_volume_word(-1), 11, "-1 dB rounds to eleven steps");
     CHECK_EQ(tb710fu_amp_volume_word(-48), 510, "-48 dB is approximately half the field");
     CHECK_EQ(tb710fu_amp_volume_word(-200), 0x03FF, "below the floor clamps");
-    bus.reg[TB710FU_AMP_REG_VOLUME] = 0xC00B;
+    CHECK_EQ(amp.profile_attenuation, 0x000B, "volume baseline comes from the profile");
     CHECK_EQ(tb710fu_amp_volume(&amp, -12), 0, "volume accepted");
-    CHECK_EQ(bus.reg[TB710FU_AMP_REG_VOLUME], 0xC080, "-12 dB changes only the attenuation field");
+    CHECK_EQ(bus.reg[TB710FU_AMP_REG_VOLUME], 0xC08B, "-12 dB adds to the profile attenuation");
+    CHECK_EQ(tb710fu_amp_volume(&amp, -12), 0, "repeating the volume is accepted");
+    CHECK_EQ(bus.reg[TB710FU_AMP_REG_VOLUME], 0xC08B, "repeating the volume does not accumulate attenuation");
+    CHECK_EQ(tb710fu_amp_volume(&amp, -96), 0, "minimum volume is accepted");
+    CHECK_EQ(bus.reg[TB710FU_AMP_REG_VOLUME], 0xC3FF, "attenuation saturates inside the field");
+    CHECK_EQ(tb710fu_amp_volume(&amp, 0), 0, "maximum volume is accepted");
+    CHECK_EQ(bus.reg[TB710FU_AMP_REG_VOLUME], 0xC00B, "maximum volume restores the profile attenuation");
     CHECK_EQ(bus.reg[TB710FU_AMP_REG_CONTROL], 0x7250, "volume leaves SYSCTRL unchanged");
     printf("ok   amp: probe, profile replay, clock-gated startup, mute and volume\n");
 }
