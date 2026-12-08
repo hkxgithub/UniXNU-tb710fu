@@ -649,7 +649,7 @@ static int apmAnswer(FakeApm *apm, const uint8_t *packet, uint32_t bytes)
     if (tb710fu_gpr_decode(packet, bytes, &request) != Tb710fuGprOk) return -1;
     CHECK_EQ(request.src_domain, apm->appsDomain, "command source is the configured APPS domain");
     CHECK_EQ(request.dst_domain, apm->dspDomain, "command destination is the configured DSP domain");
-    CHECK_EQ(request.src_port, TB710FU_GPR_PORT_APM, "command uses the host APM port");
+    CHECK_EQ(request.src_port, TB710FU_GPR_PORT_CLIENT, "command uses the APPS audio client port");
     if (request.opcode == TB710FU_AR_OP_GRAPH_PREPARE || request.opcode == TB710FU_AR_OP_GRAPH_START)
         CHECK_EQ(apm->graph.handle, apm->graph.config.map_buffer ? apm->mapHandle : 0,
                  "streaming registers the PCM region before preparing or starting any graph");

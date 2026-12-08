@@ -89,7 +89,7 @@ void tb710fu_graph_init(Tb710fuAudioGraph *graph, const Tb710fuAudioPort *port, 
     if (port) graph->port = *port;
     if (config) graph->config = *config;
     tb710fu_gpr_init(&graph->gpr, config ? config->gpr_src_domain : TB710FU_GPR_DOMAIN_APPS,
-                     config ? config->gpr_dst_domain : TB710FU_GPR_DOMAIN_ADSP, TB710FU_GPR_PORT_APM);
+                     config ? config->gpr_dst_domain : TB710FU_GPR_DOMAIN_ADSP, TB710FU_GPR_PORT_CLIENT);
     graph->step = Tb710fuGraphSpfProbe;
     graph->state = Tb710fuAudioGraphOpen;
     graph->buffer_address = graph->config.buffer_address;
