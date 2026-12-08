@@ -221,13 +221,16 @@ uint32_t tb710fu_ar_open_playback(uint8_t *out, uint32_t capacity, const Tb710fu
 {
     static const Sg sg = {TB710FU_AR_SG_PLAY, PERF_LOW_LATENCY, DIR_RX, SCENARIO_PLAYBACK};
     static const Container c = {TB710FU_AR_SG_PLAY, POS_STREAM};
-    const Module m[] = {{TB710FU_AR_MOD_WR_SHMEM, TB710FU_AR_IID_PLAY_SHMEM, 0, 1},
-                        {TB710FU_AR_MOD_PCM_DEC, TB710FU_AR_IID_PLAY_DEC, 1, 1},
-                        {use_tdm ? TB710FU_AR_MOD_MFC : TB710FU_AR_MOD_PCM_CNV, TB710FU_AR_IID_PLAY_CNV, 1, 1}};
-    static const Link l[] = {{TB710FU_AR_IID_PLAY_SHMEM, TB710FU_AR_IID_PLAY_DEC},
-                             {TB710FU_AR_IID_PLAY_DEC, TB710FU_AR_IID_PLAY_CNV},
-                             {TB710FU_AR_IID_PLAY_CNV, TB710FU_AR_IID_SPEAKER_I2S}};
-    return graph_open(out, capacity, gpr, token, &sg, &c, m, 3, l, 3);
+    static const Module m[] = {{TB710FU_AR_MOD_WR_SHMEM, TB710FU_AR_IID_PLAY_SHMEM, 0, 1},
+                               {TB710FU_AR_MOD_PCM_DEC, TB710FU_AR_IID_PLAY_DEC, 1, 1},
+                               {TB710FU_AR_MOD_PCM_CNV, TB710FU_AR_IID_PLAY_CNV, 1, 1},
+                               {TB710FU_AR_MOD_MFC, TB710FU_AR_IID_PLAY_MFC, 1, 1}};
+    const Link l[] = {{TB710FU_AR_IID_PLAY_SHMEM, TB710FU_AR_IID_PLAY_DEC},
+                      {TB710FU_AR_IID_PLAY_DEC, TB710FU_AR_IID_PLAY_CNV},
+                      {TB710FU_AR_IID_PLAY_CNV, use_tdm ? TB710FU_AR_IID_PLAY_MFC : TB710FU_AR_IID_SPEAKER_I2S},
+                      {TB710FU_AR_IID_PLAY_MFC, TB710FU_AR_IID_SPEAKER_I2S}};
+    const unsigned modules = use_tdm ? 4u : 3u;
+    return graph_open(out, capacity, gpr, token, &sg, &c, m, modules, l, modules);
 }
 
 uint32_t tb710fu_ar_open_microphone(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr, uint32_t token)
@@ -367,7 +370,9 @@ uint32_t tb710fu_ar_config_playback(uint8_t *out, uint32_t capacity, const Tb710
     const uint32_t cmd = cmd_payload_start(&w);
     pcm_output(&w, TB710FU_AR_IID_PLAY_DEC, client, INTERLEAVED);
     if (use_tdm) {
-        const uint32_t at = param_begin(&w, TB710FU_AR_IID_PLAY_CNV, PARAM_MFC_OUTPUT);
+        /* The TB710FU topology converts interleaved PCM to planar PCM before the MFC upmix. */
+        pcm_output(&w, TB710FU_AR_IID_PLAY_CNV, client, DEINTERLEAVED_UNPACKED);
+        const uint32_t at = param_begin(&w, TB710FU_AR_IID_PLAY_MFC, PARAM_MFC_OUTPUT);
         put32(&w, speaker->rate);
         put16(&w, speaker->bits);
         put16(&w, speaker->channels);

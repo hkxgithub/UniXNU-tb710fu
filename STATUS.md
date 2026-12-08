@@ -5,6 +5,8 @@
 
 ## Hardware-Verified Progress on `dev` · 2026-12-07
 
+- **`29ffc02` audio result (2026-12-09)**: Native ARM64e build and strict prelink `48099861660`, AVB verification, B-slot readback and macOS boot passed. DSP PRM accepted the secondary TDM bit clock at 12.288 MHz (`0x202`, status 0). Four PCM writes reached GLINK, then the graph timed out with zero `WRITE_DONE` and no speaker output enabled. Wi-Fi and persistent SSH recovered after the reboot.
+
 - **Latest COM5 observation**: `power` answered with ADSP stage 13 and `audio stage=0/4`, reporting the AW88461 ACF unreadable. One local `f378fff` pair used `awinic/aw88461_tb710fu.bin` in NGPUADD2, while its driver searched the Data path and `EFI/UniXNU/firmware/Adsp/` only. Both local `f378fff` pairs passed AVB payload checks. Exact flashed revision and the initial zero-byte capture's cause remain unverified.
 - **`250b94d` hardware result**: Native run `47781670077`, strict prelink `47783526843`, and signed B-slot partition readback passed. On a monitored reboot, the ACF loaded on three amplifiers. The streaming worker then panicked in XNU's cache-line zero path on low DRAM (`ESR=0x96000061`, `FAR=buffer+0x40`). Low DRAM outside XNU's DRAM aperture uses Device attributes for this mapping. The follow-up uses aligned scalar stores, preserving the Stage-1 identity routes.
 - **B-slot image**: `dev@0a75d66` (native `47785459039`, strict prelink `47786860610`). B-slot readback, `WindowServer`, and audio graph `4/4` passed. User reported silence while COM5 showed over 2,500 DSP replies. The stock ACF leaves `SYSCTRL.ULS_HMUTE` set. Release startup mute only after successful PCM transfer and amplifier clock/boost readiness. Audible output awaits verification.

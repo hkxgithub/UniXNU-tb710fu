@@ -528,6 +528,7 @@ static void testReach(void)
     CHECK(!containsWord(packet, size, TB710FU_AR_MOD_I2S_SINK), "TDM graph has no I2S sink");
     const uint32_t play = tb710fu_ar_open_playback(packet, (uint32_t)sizeof packet, &gpr, 8, 1);
     CHECK(containsWord(packet, play, TB710FU_AR_MOD_MFC), "TDM stream has an MFC module");
+    CHECK(containsWord(packet, play, TB710FU_AR_MOD_PCM_CNV), "TDM stream has a PCM converter before upmix");
 
     const uint32_t cfg = tb710fu_ar_config_speaker(packet, (uint32_t)sizeof packet, &gpr, 9, &speaker, &tdm);
     CHECK_EQ(tb710fu_gpr_decode(packet, cfg, &decoded), Tb710fuGprOk, "speaker config decodes");
@@ -574,14 +575,17 @@ static void testReach(void)
     CHECK(containsWord(packet, playbackCfg, 0x08001008u), "PCM output parameter is present");
     const uint8_t *decoderParam = packet + TB710FU_GPR_HEADER_BYTES + 16;
     const uint8_t *converterParam = decoderParam + 16 + le32(decoderParam + 8);
+    const uint8_t *mfcParam = converterParam + 16 + le32(converterParam + 8);
     CHECK_EQ(le32(decoderParam), TB710FU_AR_IID_PLAY_DEC, "decoder parameter");
     CHECK_EQ(le32(converterParam), TB710FU_AR_IID_PLAY_CNV, "converter parameter");
     CHECK_EQ(le32(decoderParam + 28) & 0xffffu, 16, "decoder keeps the client bit depth");
     CHECK_EQ(le32(decoderParam + 44) & 0xffffu, 0x0201u, "stereo decoder preserves FL and FR");
-    CHECK_EQ(le32(converterParam + 4), 0x08001024u, "MFC output configuration");
-    CHECK_EQ(le32(converterParam + 20), 0x00040020u, "converter outputs four 32-bit channels");
-    CHECK_EQ(le32(converterParam + 24), 0x00020001u, "first speaker pair is FL FR");
-    CHECK_EQ(le32(converterParam + 28), 0x00020001u, "second speaker pair repeats FL FR");
+    CHECK_EQ(le32(converterParam + 36) >> 16, 3u, "PCM converter outputs deinterleaved unpacked PCM");
+    CHECK_EQ(le32(mfcParam), TB710FU_AR_IID_PLAY_MFC, "upmix has its own module instance");
+    CHECK_EQ(le32(mfcParam + 4), 0x08001024u, "MFC output configuration");
+    CHECK_EQ(le32(mfcParam + 20), 0x00040020u, "MFC outputs four 32-bit channels");
+    CHECK_EQ(le32(mfcParam + 24), 0x00020001u, "first speaker pair is FL FR");
+    CHECK_EQ(le32(mfcParam + 28), 0x00020001u, "second speaker pair repeats FL FR");
 
     const uint32_t shmem = tb710fu_ar_config_playback_shmem(packet, (uint32_t)sizeof packet, &gpr, 12, &client);
     CHECK_EQ(tb710fu_gpr_decode(packet, shmem, &decoded), Tb710fuGprOk, "shared-memory config decodes");
