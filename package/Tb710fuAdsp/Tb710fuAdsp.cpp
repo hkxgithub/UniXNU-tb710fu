@@ -120,6 +120,7 @@ struct Tb710fuPowerLink {
     QcomGlinkChannel *glink;
     Message *queue;  // kQueue slots
     uint32_t head, count;
+    uint32_t tx_data, tx_done; // Snapshots for the report, protected by gClientLock.
 };
 
 namespace {
@@ -475,7 +476,15 @@ void serviceGlink() {
     qcom_glink_poll(&gGlink);
     pumpSends();
     uint32_t up = 0;
-    for (unsigned i = 0; i < gClientCount; ++i) if (gClients[i].glink && gClients[i].glink->up) up |= 1u << i;
+    IOLockLock(gClientLock);
+    for (unsigned i = 0; i < gClientCount; ++i) {
+        Tb710fuPowerLink &c = gClients[i];
+        if (!c.glink) continue;
+        if (c.glink->up) up |= 1u << i;
+        c.tx_data = c.glink->tx_data;
+        c.tx_done = c.glink->tx_done;
+    }
+    IOLockUnlock(gClientLock);
     native_tb710fu_adsp_stats[9] = (int32_t)gGlink.rx_messages;
     native_tb710fu_adsp_stats[10] = (int32_t)gGlink.tx_messages;
     native_tb710fu_adsp_stats[11] = (int32_t)(up | (uint32_t)gGlink.version_agreed << 14 | (uint32_t)gGlink.broken << 15);
@@ -722,12 +731,14 @@ void adspThread(void *, wait_result_t) {
     survey();
     stage(StSurveyed);
     if (mode < 2 || !start() || !startGlink()) return;
-    // From here on the thread only answers doorbells and client sends; with nothing pending it sleeps without a deadline, except while
-    // a send waits for an intent or FIFO room (then it looks again every second).
+    // Retry a queued send well within the audio client's 250 ms command deadline.
+    // Leave the worker idle when no client needs room or an intent.
     for (;;) {
         bool pending = false;
+        IOLockLock(gClientLock);
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
-        service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
+        IOLockUnlock(gClientLock);
+        service(waitEvents(pending ? 20u : 3600u * 1000u) | (pending ? kEvSend : 0));
     }
 }
 }  // namespace
@@ -776,6 +787,21 @@ extern "C" void tb710fu_adsp_report(void) {
            __atomic_load_n(&gRscIrqCount, __ATOMIC_RELAXED),
            __atomic_load_n(&gRscForeign, __ATOMIC_RELAXED),
            __atomic_load_n(&gIpccForeign, __ATOMIC_RELAXED));
+    if (!gClientLock) return;
+    uint32_t queued = 0, sent = 0, done = 0;
+    bool found = false;
+    IOLockLock(gClientLock);
+    for (unsigned i = 0; i < gClientCount; ++i) {
+        const Tb710fuPowerLink &c = gClients[i];
+        if (strcmp(c.name, "adsp_apps")) continue;
+        queued = c.count;
+        sent = c.tx_data;
+        done = c.tx_done;
+        found = true;
+        break;
+    }
+    IOLockUnlock(gClientLock);
+    if (found) printf("TB710FU ADSP: adsp_apps queued=%u sent=%u rx_done=%u\n", queued, sent, done);
 }
 
 extern "C" void tb710fu_adsp_probe(void) {

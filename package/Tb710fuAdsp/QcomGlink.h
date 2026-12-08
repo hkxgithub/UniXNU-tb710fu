@@ -57,6 +57,7 @@ struct QcomGlinkChannel {
     /* Our receive intents: count buffers of size bytes in storage (count * size). */
     uint8_t *storage;
     uint32_t intent_size, intent_count;
+    uint32_t tx_data, tx_done;
     struct {uint32_t fill; uint8_t advertised, busy;} local[QCOM_GLINK_MAX_LOCAL_INTENTS];
     /* The remote's intents we may send into. */
     struct {uint32_t id, size; uint8_t valid, busy;} remote[QCOM_GLINK_MAX_REMOTE_INTENTS];
