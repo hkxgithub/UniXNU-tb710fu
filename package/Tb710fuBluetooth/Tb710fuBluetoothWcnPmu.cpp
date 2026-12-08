@@ -19,6 +19,7 @@
  *    timing out later inside the QCA loader.
  */
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <string.h>
 
@@ -28,6 +29,8 @@
 
 /* The two devices below are the apps RSC and the command database, both already mapped by the
  * USB CDC transport on this board (CdcHardware.h: 0x17a20000 and 0x81c60000). */
+extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void) __attribute__((weak_import));
+
 namespace {
 
 constexpr uint64_t kWcnCmdDbBase = TB_WCN_CMD_DB_BASE;
@@ -119,15 +122,15 @@ bool wcnSetPower(void *, bool on)
     if (!on) {
         /* The module is powered down through BT_EN/SW_CTRL by the caller; the PMIC rails are
          * owned by the bootloaders' vote and are deliberately left alone on the way down. */
-        gWcn.railsOn = false;
+        __atomic_store_n(&gWcn.railsOn, false, __ATOMIC_RELEASE);
         return true;
     }
-    if (gWcn.railsOn) return true;
+    if (__atomic_load_n(&gWcn.railsOn, __ATOMIC_ACQUIRE)) return true;
     /* Serialize concurrent WiFi + BT worker bring-up so both do not race on TCS slot 2. */
     while (__atomic_exchange_n(&gWcn.busy, 1, __ATOMIC_ACQ_REL) != 0) {
         IOSleep(1);
     }
-    if (gWcn.railsOn) {
+    if (__atomic_load_n(&gWcn.railsOn, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&gWcn.busy, 0, __ATOMIC_RELEASE);
         return true;
     }
@@ -146,12 +149,19 @@ bool wcnSetPower(void *, bool on)
     volatile uint8_t *rsc =
         reinterpret_cast<volatile uint8_t *>(gWcn.rscMap->getVirtualAddress());
     const struct tb710fu_cdc_rsc_layout layout = tb710fu_cdc_rsc_layout(rscWord(rsc, 0));
+    IOLock *const setLock = tb710fu_rpmh_tcs2_lock ? tb710fu_rpmh_tcs2_lock() : nullptr;
+    if (tb710fu_rpmh_tcs2_lock && !setLock) {
+        __atomic_store_n(&gWcn.busy, 0, __ATOMIC_RELEASE);
+        return false;
+    }
+    if (setLock) IOLockLock(setLock);
     for (unsigned i = 0; i < TB_WCN_RAIL_COUNT; ++i) {
         struct tb710fu_cdc_rpmh_write writes[24];
         unsigned n = tb_wcn_rail_writes(&gWcn.state, i, &layout, kWcnTcs, writes,
                                         sizeof writes / sizeof writes[0]);
         if (!n) {
             printf("TB710FU WcnPmu: rail %u produced no request\n", i);
+            if (setLock) IOLockUnlock(setLock);
             __atomic_store_n(&gWcn.busy, 0, __ATOMIC_RELEASE);
             return false;
         }
@@ -163,7 +173,8 @@ bool wcnSetPower(void *, bool on)
         for (unsigned w = 0; w < n; ++w) rscWrite(rsc, 0xd00u + writes[w].offset, writes[w].value);
         gWcn.state.rail[i].enabled = static_cast<uint32_t>(1u);
     }
-    gWcn.railsOn = true;
+    if (setLock) IOLockUnlock(setLock);
+    __atomic_store_n(&gWcn.railsOn, true, __ATOMIC_RELEASE);
     __atomic_store_n(&gWcn.busy, 0, __ATOMIC_RELEASE);
     printf("TB710FU WcnPmu: %u rails enabled\n", static_cast<unsigned>(TB_WCN_RAIL_COUNT));
     return true;
