@@ -308,10 +308,18 @@ static void configureI2cHub4PinsAndResetAmps()
            sdaBefore, sdaAfter, sclBefore, sclAfter);
 
     /* Release AW88461 RSTN: drive output LOW for 2ms, then HIGH for 3ms. */
+    constexpr uint32_t kGpioMuxMask = 0xfu << 2;
+    constexpr uint32_t kGpioOutputEnable = 1u << 9;
+    constexpr uint32_t kExtendedGpioPresent = 1u << 11;
+    constexpr uint32_t kExtendedGpioEnable = 1u << 12;
     for (uint32_t i = 0; i < kAmpCount; ++i) {
         const uint32_t off = kResetPin[i] * kTlmmPinStride;
+        auto *cfg = reinterpret_cast<volatile uint32_t *>(base + off);
+        uint32_t control = *cfg;
+        // Like Linux pinctrl, claim eGPIO-capable pads before driving them from TLMM.
+        if (control & kExtendedGpioPresent) control |= kExtendedGpioEnable;
         *(volatile uint32_t *)(base + off + 4u) = 0u; /* GPIO_IN_OUT: OUT=0 */
-        *(volatile uint32_t *)(base + off) = 0x00000200u; /* GPIO_CFG: OE=1, func=0, no-pull */
+        *cfg = (control & ~kGpioMuxMask) | kGpioOutputEnable;
     }
     IODelay(2000);
     for (uint32_t i = 0; i < kAmpCount; ++i) {
