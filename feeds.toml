@@ -12,7 +12,7 @@ local = "package"
 name = "ShengUfsPort"
 kind = "refer"
 git = "https://github.com/UniXNU/ShengUfs.git"
-commit = "99d8bcd3e43dd24fc3c8437c67b5d4cc71ab94d0"
+commit = "8f7ea0f20edef952a62233275c2e1ac659f281e2"
 
 # The framework's actual gitlink includes macOS fileset symbol-name matching.
 # Its component catalog still names an older revision; do not fall back to it.

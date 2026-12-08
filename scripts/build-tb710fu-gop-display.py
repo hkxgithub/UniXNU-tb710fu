@@ -179,6 +179,7 @@ def generate_traits(path, abi, owned_slots, ioservice_slots):
         lines.append(f'#define TB710FU_GOP_{name}_WIDTH {width}u')
     for name, slot in sorted(ioservice_slots.items()):
         lines.append(f'#define TB710FU_GOP_SLOT_{name.upper()} {slot}u')
+    lines.append(f'#define TB710FU_GOP_SLOT_SWAP_SUBMIT {abi["methods"]["swap_submit"]}u')
     lines += [
         f'#define TB710FU_GOP_OWNED_COUNT {len(owned_slots)}u',
         'extern "C" const unsigned tb710fu_gop_owned_slots[TB710FU_GOP_OWNED_COUNT];',
@@ -228,10 +229,12 @@ def generate_abi_header(path, abi):
 #include <IOKit/IOService.h>
 #include <libkern/libkern.h>
 struct OriginalLegacySwapRequest;
+struct IOMFBSwapRec;
 struct OriginalLegacyStateRequest {{uint32_t skipRequested,requested,skipPowered,powered;uint8_t changed;uint8_t pad[11];}};
 static constexpr unsigned kLegacyVsyncClients={display['vsync_clients']};
-static constexpr unsigned kRequestRect0={request['rect0']},kRequestRect1={request['rect1']},kRequestMasks={request['masks']},kRequestOptions={request['options']},kRequestDims={request['dims']},kRequestSurfaces={request['surfaces']};
+static constexpr unsigned kRequestRect0={request['rect0']},kRequestRect1={request['rect1']},kRequestMasks={request['masks']},kRequestOptions={request['options']},kRequestDims={request['dims']},kRequestSurfaces={request['surfaces']},kRequestNext={request['next']};
 static constexpr unsigned kLegacyCurrentSwap={display['current']};
+static constexpr unsigned kSwapBrightnessFlag={request['brightness_flag']},kSwapBrightnessNits={request['brightness_nits']};
 static constexpr unsigned kRequestDropReasons={request.get('drop_reasons', 0)},kRequestSwapInfoA={request.get('swap_info_a', 0)},kRequestSwapInfoB={request.get('swap_info_b', 0)};
 static constexpr unsigned kLegacySwapInfoTime={display.get('swap_info_time', 0)},kLegacySwapInfoHeld={display.get('swap_info_held', 0)};
 static constexpr unsigned kNotifyAsyncReference={notify.get('async_reference', 0)},kNotifyMask={notify.get('mask', 0)},kNotifyLastTime={notify.get('last_time', 0)};
@@ -242,6 +245,11 @@ static constexpr unsigned kLegacyDefaultSurface={display['default_surface']};
 #define NATIVE_LEGACY_DEFAULT_SURFACE 0
 #define NATIVE_LEGACY_LEAVES(LEAF) {' '.join(f'LEAF({slot})' for slot in leaf_slots)}
 extern "C" void native_tb710fu_gop_adopt(void *);
+extern "C" void tb710fu_gop_blank_now(void);
+extern "C" void native_legacy_blank_power(bool off);
+extern "C" IOReturn native_legacy_parent_swap_submit(void *,IOMFBSwapRec *,IOUserClient *,uint32_t *);
+extern "C" bool native_legacy_publish_brightness(IOService *);
+extern "C" void tb710fu_backlight_submit_native(uint64_t);
 extern "C" void native_legacy_parent_free(void *);
 extern "C" bool native_legacy_parent_start(void *,IOService *);
 extern "C" void native_legacy_parent_stop(void *,IOService *);
@@ -252,7 +260,16 @@ extern "C" void native_legacy_parent_complete_current_swap(void *);
 extern "C" void native_legacy_parent_display_dimensions(void *,uint32_t *,uint32_t *);
 extern "C" int native_legacy_parent_apply_state_request(void *,OriginalLegacyStateRequest *,bool);
 extern "C" void native_legacy_parent_create_default_surface(void *);
+extern "C" void native_legacy_api_power_observed(uint32_t,uint32_t,int);
 extern "C" void native_legacy_power_transition(bool);
+extern "C" IOReturn native_legacy_relbufinfo_notify_dispatch(void *,uint32_t,uint64_t,uint64_t);
+extern "C" bool native_legacy_pages_uncached(const uint64_t *,unsigned);
+extern "C" void native_legacy_clean_direct_descriptor(class IOMemoryDescriptor *,uint64_t,uint64_t);
+struct NativeAdrenoSurfaceFenceInfo {{uint32_t global_submitted,global_retired,ring_done[2],surf_target[2],recovery_epoch,detail_state,flags;}};
+extern "C" bool native_adreno_surface_fence(uint64_t,uint64_t,uint64_t,NativeAdrenoSurfaceFenceInfo *) __attribute__((weak_import));
+extern "C" void native_adreno_register_display_wake(void (*)(void *),void *) __attribute__((weak_import));
+extern "C" void native_adreno_arm_display_watch(uint32_t,uint32_t,uint32_t,bool) __attribute__((weak_import));
+extern "C" void native_adreno_disarm_display_watch(void) __attribute__((weak_import));
 '''
     for slot, base in renames:
         header += f'#define {base} {abi["names"][base][0]}\n'
@@ -268,6 +285,11 @@ public:
  const OriginalLegacySwapRequest *pendingSwapRequest() const {{
   const OriginalLegacySwapRequest *request=nullptr;
   memcpy(&request,reinterpret_cast<const unsigned char *>(this)+{display['head']},sizeof(request));return request;
+ }}
+ const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *request) const {{
+  if(!request)return nullptr;
+  const OriginalLegacySwapRequest *next=nullptr;
+  memcpy(&next,reinterpret_cast<const unsigned char *>(request)+kRequestNext,sizeof(next));return next;
  }}
  // Tail queue: head {display['head']}, tail pointer {display['tail']}, each request's next {request['next']} and previous link {request['prev']};
  // the head moves to the current-swap slot {display['current']} for the original completion body.
@@ -305,7 +327,7 @@ def transform_display(source):
     if text.count(request_include) != 1:
         raise SystemExit('NativeLegacyDisplay.cpp request include changed')
     text = text.replace(request_include,
-                        request_include + '#include "GopDisplayLayout.h"\n', 1)
+                        request_include + '#include "GopDisplayLayout.h"\n#include "GopDisplayTiming.h"\n', 1)
     macro = 'OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)'
     if text.count(macro) != 1:
         raise SystemExit('NativeLegacyDisplay.cpp metaclass macro changed')
@@ -359,11 +381,33 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
                   '    void completeCurrentSwap() override {native_legacy_parent_complete_current_swap(this);}\n'
                   '    int applyStateRequest(OriginalLegacyStateRequest *request,bool powered) override {\n'
                   '        const int rc=native_legacy_parent_apply_state_request(this,request,powered);\n'
+                  '        if(request)native_legacy_api_power_observed(request->skipPowered,request->powered,rc);\n'
                   '        if(rc==0 && request && !request->skipPowered)native_legacy_power_transition(request->powered!=0);\n'
                   '        return rc;\n'
                   '    }\n'
                   '    void create_default_fb_surface() override {native_legacy_parent_create_default_surface(this);}\n')
     text = text.replace(anchor, forwarders + anchor, 1)
+
+    # macOS 27.3 WindowServer puts optional luminance in the swap record.
+    # UniXNU-xiaomipad8pro@223b22cc documents the two packed fields.
+    # Decode only the snapshot here. The backlight worker owns I2C.
+    register = '        IOService::registerService(options);native_legacy_registration_observed(this);'
+    if text.count(register) != 1:
+        raise SystemExit('NativeLegacyDisplay brightness registration anchor changed')
+    text = text.replace(register,
+        '        if(primary)nativeBrightness=native_legacy_publish_brightness(this);\n' + register)
+    text = text.replace(anchor, """    bool nativeBrightness=false;
+    IOReturn swap_submit(IOMFBSwapRec *record,IOUserClient *client,uint32_t *result) override {
+        uint64_t nits=0;
+        if(nativeBrightness && record) {
+            auto bytes=reinterpret_cast<const uint8_t *>(record);
+            if(bytes[kSwapBrightnessFlag]&1)memcpy(&nits,bytes+kSwapBrightnessNits,sizeof(nits));
+        }
+        IOReturn status=native_legacy_parent_swap_submit(this,record,client,result);
+        if(status==kIOReturnSuccess && nits)tb710fu_backlight_submit_native(nits);
+        return status;
+    }
+""" + anchor, 1)
 
     # pl43: IOMobileFramebufferLegacy::start() only runs IOService::start(); the
     # platform subclass that normally supplies the panel is the sole caller of
@@ -512,10 +556,210 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
             raise SystemExit('NativeLegacyDisplay.cpp start patch anchor changed: ' + before.split('\n')[0])
         text = text.replace(before, after, 1)
 
+    # pl70: the display macOS actually reads is the 256-byte EDID that publishDisplayContainer()
+    # publishes as NativeDisplayEDID (and attachDisplayObject() copies to the IODisplay as
+    # IODisplayEDID); the 128-byte block GopDisplayStart.cpp sets on the provider is overwritten
+    # before CoreDisplay looks at it. That block described a derived CVT reduced-blanking timing
+    # (blanking 160 x 23) with the clock clamped to 0xffff once the boot-arg rate made it
+    # overflow, and it carried no range-limits descriptor at all, so macOS had no refresh span
+    # to offer and the size it reported was not the panel's.
+    #
+    # The panel's own Linux driver (SpendyYT/tb710fu-linux @ 4d04410,
+    # panel-nt36532-wqhd-dual-dsi-dsc.c) defines the only real mode: 3200x2000 at 120 Hz with
+    # htotal 3524 (front 276, sync 16, back 32) and vtotal 2260 (front 26, sync 2, back 232).
+    # The base block keeps the 60 Hz variant of those totals because 120 Hz needs 955.71 MHz,
+    # which the 16-bit clock field cannot hold; the high-refresh modes belong in the DisplayID
+    # section, which carries a 24-bit clock in kHz.
+    panel_patches = (
+        ('        // Detailed timing: the derived reduced-blanking timing of publishDisplayAttributes (blanking 160 x 23, sync 32 x 6, front 48 x 3).\n'
+         '        unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;\n'
+         '        const uint32_t hBlank=160,vBlank=23,hFront=48,hSync=32,vFront=3,vSync=6;\n'
+         '        uint64_t clock=(uint64_t)(width+hBlank)*(height+vBlank)*hz/10000;if(clock>0xffff)clock=0xffff;\n',
+         '        // Detailed timing: the panel\'s real totals. The 120 Hz variant needs a 955.71 MHz\n'
+         '        // pixel clock, which does not fit this 16-bit field, and the DPU is not driving 120 Hz\n'
+         '        // yet, so the base block names the 60 Hz variant of the same totals and the boot\n'
+         '        // argument is deliberately not consulted here.\n'
+         '        const uint32_t hFront=276,hSync=16,hBack=32,vFront=26,vSync=2,vBack=232;\n'
+         '        const uint32_t hBlank=hFront+hSync+hBack,vBlank=vFront+vSync+vBack;\n'
+         '        const unsigned baseHz=60;\n'
+         '        uint64_t clock=(uint64_t)(width+hBlank)*(height+vBlank)*baseHz/10000;if(clock>0xffff)clock=0xffff;\n'
+         '        // tb710fu-edid-120hz=1 additionally names the panel\'s real 120 Hz mode in the\n'
+         '        // DisplayID section and widens the range descriptor to cover it. It is off by\n'
+         '        // default because nothing reprograms the DSI link clock or the DPU timing engine\n'
+         '        // for 120 Hz, so an advertised fast mode would be one the scanout cannot switch\n'
+         '        // to. v68 published 144/120 Hz the same way and was reverted (0947822) after the\n'
+         '        // IOMFB client received a mode change it never completed a swap on.\n'
+         '        unsigned advertise120=0;PE_parse_boot_argn("tb710fu-edid-120hz",&advertise120,sizeof(advertise120));\n'),
+        ('        d[8]=(uint8_t)hFront;d[9]=(uint8_t)hSync;d[10]=(uint8_t)((vFront&0xf)<<4|(vSync&0xf));d[11]=0;\n',
+         '        // Byte 11 carries the high bits: horizontal front porch 9-8 in 7-6, horizontal sync\n'
+         '        // 9-8 in 5-4, vertical front porch 5-4 in 3-2, vertical sync 5-4 in 1-0. The vertical\n'
+         '        // fields are only six bits wide (a four-bit low nibble above plus these two), so their\n'
+         '        // high part is value >> 4; shifting them by 8 as the horizontal fields are would drop\n'
+         '        // the top bit and report a front porch of 10 instead of 26.\n'
+         '        d[8]=(uint8_t)hFront;d[9]=(uint8_t)hSync;d[10]=(uint8_t)(((vFront&0xf)<<4)|(vSync&0xf));\n'
+         '        d[11]=(uint8_t)((((hFront>>8)&0x3)<<6)|(((hSync>>8)&0x3)<<4)|(((vFront>>4)&0x3)<<2)|((vSync>>4)&0x3));\n'),
+        ('        for(unsigned at=90;at<126;at+=18)edid[at+3]=0x10;   // dummy descriptors\n',
+         '        // Range limits (tag 0xfd). macOS reads the vertical span here to decide which refresh\n'
+         '        // rates it may offer; the original block had no range descriptor at all, only dummy\n'
+         '        // ones, so Display Settings had nothing to show but the single base timing.\n'
+         '        // Layout: tag, offset flags, min/max vertical, min/max horizontal, max clock / 10 MHz,\n'
+         '        // extended timing type, then padding.\n'
+         '        // The span is 48-60 Hz on purpose. The DPU really does scan at 120 Hz, so the\n'
+         '        // 60 Hz here is not the panel\'s rate but the rate this descriptor can carry: the\n'
+         '        // max vertical field is one byte and the max horizontal one tops out at 255 kHz,\n'
+         '        // while the 120 Hz variant of this timing runs 271.2 kHz. Widening the span\n'
+         '        // alone changes what macOS offers without changing what the scanout produces,\n'
+         '        // which is exactly what v68 did and had reverted. With tb710fu-edid-120hz=1 the\n'
+         '        // span widens together with the DisplayID timing below, and the horizontal\n'
+         '        // maximum is clamped to the 255 kHz the field holds.\n'
+         '        edid[90]=0;edid[91]=0;edid[92]=0;edid[93]=0xfd;edid[94]=0;\n'
+         '        edid[95]=48;edid[96]=advertise120==1?120:60;edid[97]=30;\n'
+         '        edid[98]=advertise120==1?255:90;edid[99]=advertise120==1?100:48;\n'
+         '        edid[100]=0x00;   // default GTF\n'
+         '        edid[101]=0x0a;\n'
+         '        for(unsigned i=102;i<108;++i)edid[i]=0x20;\n'
+         '        edid[108+3]=0x10;   // one dummy descriptor closes the block\n'),
+        # The timing element and the EDID must name the mode the DPU actually scans, not the rate the
+        # refresh tick was asked for. vsync= paces the tick; it does not reprogram the panel. v68's
+        # selector reported the boot-arg rate above an unchanged 60 Hz scanout and was reverted for
+        # that. native_legacy_scanout_hz() measures the real rate from the INTF frame counters, the
+        # same way breezeczz/UniXNU-caihong's padSelectRefresh() verifies its own mode switch.
+        ('    bool publishDisplayAttributes(uint32_t width,uint32_t height) {\n'
+         '        unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;\n',
+         '    bool publishDisplayAttributes(uint32_t width,uint32_t height) {\n'
+         '        // Measured, so this follows the panel if the scanout is ever reprogrammed.\n'
+         '        unsigned hz=native_legacy_scanout_hz();if(!hz || hz>240)hz=60;\n'),
+        ('        uint32_t hTotal=width+160,vTotal=height+23;\n',
+         '        uint32_t hTotal=width+324,vTotal=height+260;\n'),
+        ('        word(4,hTotal);word(8,width);word(12,32);word(16,80);word(20,48);word(28,1);\n',
+         '        word(4,hTotal);word(8,width);word(12,16);word(16,32);word(20,276);word(28,1);\n'),
+        ('        word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,hz<<16);\n',
+         '        word(36,vTotal);word(40,height);word(44,2);word(48,232);word(52,26);word(56,hz<<16);\n'),
+        # The DisplayID section carries the container ID block, and with tb710fu-edid-120hz=1 a
+        # Type VII detailed timing for the panel's real 120 Hz mode. That block is where the
+        # 120 Hz pixel clock fits: it is a 24-bit count of kHz rather than the base block's
+        # 16-bit count of 10 kHz units, so 955.71 MHz is representable. The timing is not marked
+        # preferred, so the base 60 Hz descriptor stays the mode macOS picks by default. v68
+        # wrote a Type VII timing here and was reverted because nothing had reprogrammed the
+        # panel; the boot argument keeps that ordering instead of breaking it.
+        ('        x[0]=0x70;x[1]=0x20;x[2]=19;x[3]=0;x[4]=0;   // DisplayID 2.0 section: 19 bytes of data blocks\n'
+         '        x[5]=0x29;x[6]=0;x[7]=16;containerID(x+8);\n'
+         '        unsigned sum=0;for(unsigned i=1;i<24;++i)sum+=x[i];x[24]=(uint8_t)(0x100-(sum&0xff));\n',
+         '        x[0]=0x70;x[1]=0x20;x[2]=19;x[3]=0;x[4]=0;   // DisplayID 2.0 section: 19 bytes of data blocks\n'
+         '        x[5]=0x29;x[6]=0;x[7]=16;containerID(x+8);\n'
+         '        // Type VII detailed timing (tag 0x22, 20 bytes): a 24-bit pixel clock in kHz, a\n'
+         '        // flags byte, then horizontal active, blank, front porch and sync and vertical\n'
+         '        // active, blank, front porch and sync as 16-bit values minus one. The top bit of\n'
+         '        // each front porch is that axis\' sync polarity: positive for v and negative for\n'
+         '        // h, matching the separate-sync flags of the base descriptor.\n'
+         '        if(advertise120==1) {\n'
+         '            uint8_t *t=x+24;\n'
+         '            const uint64_t totalPixels=(uint64_t)(width+hBlank)*(height+vBlank);\n'
+         '            const uint32_t khz=(uint32_t)((totalPixels*120u+500u)/1000u-1u);\n'
+         '            unsigned aspect=8;   // undefined\n'
+         '            if((uint64_t)width*10u==(uint64_t)height*16u)aspect=5;        // 16:10\n'
+         '            else if((uint64_t)width*9u==(uint64_t)height*16u)aspect=4;    // 16:9\n'
+         '            else if((uint64_t)width*3u==(uint64_t)height*4u)aspect=2;     // 4:3\n'
+         '            else if((uint64_t)width*5u==(uint64_t)height*4u)aspect=1;     // 5:4\n'
+         '            else if(width==height)aspect=0;                               // 1:1\n'
+         '            t[0]=0x22;t[1]=0;t[2]=20;\n'
+         '            t[3]=(uint8_t)khz;t[4]=(uint8_t)(khz>>8);t[5]=(uint8_t)(khz>>16);\n'
+         '            t[6]=(uint8_t)(0x80u|aspect);   // preferred 120 Hz timing (matches caihong build_pad_display.py)\n'
+         '            const unsigned fields[8]={width-1u,hBlank-1u,hFront-1u,hSync-1u,\n'
+         '                                      height-1u,vBlank-1u,(vFront-1u)|0x8000u,vSync-1u};\n'
+         '            for(unsigned i=0;i<8;++i){t[7+i*2]=(uint8_t)fields[i];t[8+i*2]=(uint8_t)(fields[i]>>8);}\n'
+         '            x[2]=(uint8_t)(19+23);\n'
+         '        }\n'
+         '        unsigned sum=0;for(unsigned i=1;i<5u+x[2];++i)sum+=x[i];x[5+x[2]]=(uint8_t)(0x100-(sum&0xff));\n'),
+    )
+    for before, after in panel_patches:
+        if text.count(before) != 1:
+            raise SystemExit('NativeLegacyDisplay.cpp panel patch anchor changed: ' + before.split('\n')[0])
+        text = text.replace(before, after, 1)
+
     layout_patches = (
         ('extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);\n',
          'extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);\n'
-         'extern "C" uint64_t native_legacy_surface_base_offset(OSObject *);\n'),
+         'extern "C" uint64_t native_legacy_surface_base_offset(OSObject *);\n'
+         'extern "C" unsigned native_legacy_scanout_hz(void);\n'
+         'extern "C" bool native_legacy_vblank_start(void);\n'
+         'extern "C" void native_legacy_vblank_stop(void);\n'
+         'extern "C" unsigned native_legacy_vblank_hz(void);\n'
+         'extern "C" uint64_t native_legacy_vblank_edge(void);\n'
+         'extern "C" bool native_legacy_vblank_active(void);\n'),
+        # The tick must run while the panel is raising vblanks, whether or not a client has
+        # registered. The original platform subclass called the family's vsync sender directly from
+        # the panel's vblank for exactly this reason: the render server needs to receive a vblank
+        # before it decides it wants them, so gating the first one on a registration that only the
+        # first one can trigger is a deadlock the port inherited when it lost that caller.
+        ('    void armVsync() {\n'
+         '        if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;\n',
+         '    void armVsync() {\n'
+         '        // A live hardware vblank is reason enough on its own: the sender below walks its own\n'
+         '        // client list, so an empty list costs nothing and the compositor gets the first one.\n'
+         '        if(!vsyncTimer || vsyncArmed || (!vsyncWanted() && !native_legacy_vblank_active()))return;\n'),
+        ('        vsyncArmed=false;\n'
+         '        if(!vsyncTimer)return;\n'
+         '        if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}\n',
+         '        vsyncArmed=false;\n'
+         '        if(!vsyncTimer)return;\n'
+         '        // Keep ticking while the hardware raises vblanks even with no registered client, so a\n'
+         '        // compositor that needs a vblank to learn it wants them is not starved of the first.\n'
+         '        const bool live=native_legacy_vblank_active();\n'
+         '        if(!vsyncWanted() && !live){native_legacy_vsync_observed(2,vsyncHz);return;}\n'),
+        # The vblank subscription outlives no display object: stop it with the tick that consumes it.
+        # Leaving the interrupt enabled after stopVsync() would keep firing into a torn-down handler
+        # for as long as the DPU scans, which is exactly the window in which the object is freed.
+        ('    void stopVsync() {\n'
+         '        if(!vsyncTimer)return;\n'
+         '        vsyncTimer->cancelTimeout();\n'
+         '        if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vsyncTimer);\n'
+         '        OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;\n'
+         '    }\n',
+         '    void stopVsync() {\n'
+         '        // Unsubscribe first: the handler writes only through the mapped DPU window, but it must\n'
+         '        // not be left enabled once the object that owns the counters is going away.\n'
+         '        native_legacy_vblank_stop();\n'
+         '        if(!vsyncTimer)return;\n'
+         '        vsyncTimer->cancelTimeout();\n'
+         '        if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vsyncTimer);\n'
+         '        OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;\n'
+         '    }\n'),
+        # Retain the boot rate until the multi-frame INTF measurement is available.
+        ('    uint64_t vsyncInterval=0,vsyncNext=0;\n',
+         '    uint64_t vsyncInterval=0,vsyncNext=0,lastVsync=0;\n'),
+        ('        vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);\n',
+         '        vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);\n'
+         '        lastVsync=0;native_legacy_vblank_start();\n'),
+        ("""        const uint64_t now=mach_absolute_time();
+        native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
+        native_legacy_vsync_observed(1,vsyncHz);
+        vsyncNext+=vsyncInterval;
+        if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}
+        vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
+""",
+         """        const unsigned measured=native_legacy_vblank_hz();
+        if(measured && measured!=vsyncHz) {
+            nanoseconds_to_absolutetime(1000000000ull/measured,&vsyncInterval);
+            vsyncHz=measured;
+        }
+        const uint64_t edge=live?native_legacy_vblank_edge():0;
+        const uint64_t now=mach_absolute_time(),continuous=mach_continuous_time();
+        if(now>=vsyncNext && now-vsyncNext>=vsyncInterval)native_legacy_vsync_observed(3,vsyncHz);
+        const uint64_t stamp=tb710fu_vsync_tick(now,edge,vsyncInterval,lastVsync,&vsyncNext);
+        vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
+        if(stamp) {
+            lastVsync=stamp;
+            native_legacy_vsync_notify(this,stamp,continuous-(now-stamp),vsyncInterval);
+            native_legacy_vsync_observed(1,vsyncHz);
+            // Retire an already latched flip on this work-loop pass. Do it
+            // after notifying: completion may start another swap synchronously.
+            if(latchRequest && latchTimer && mdp && tbDirectLatchReady()) {
+                latchTimer->cancelTimeout();
+                latchTick();
+            }
+        }
+"""),
         ('        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
          '        uint64_t allocation=native_legacy_surface_allocation(surface);\n',
          '        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
@@ -529,13 +773,34 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         ('                if(descriptor && offset+8<=descriptor->getLength() && descriptor->readBytes(offset,pixel,8)==8) {\n',
          '                if(descriptor && sourceBaseOffset<=descriptor->getLength() && offset+8<=descriptor->getLength()-sourceBaseOffset &&\n'
          '                   descriptor->readBytes(sourceBaseOffset+offset,pixel,8)==8) {\n'),
+        ('        if(!gpuBypass) {\n'
+         '            if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
+         '        }\n'
+         '        noteSurface(surface,memory);\n'
+         '        const bool half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));\n',
+         '        const bool half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));\n'
+         '        const bool directScanout=directOn && !half && !gpuBypass && !latchRequest;\n'
+         '        if(!gpuBypass && !directScanout && !native_legacy_prepare_scanout()) {\n'
+         '            native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
+         '        }\n'
+         '        noteSurface(surface,memory);\n'),
+        ('        if(directOn && !half && !gpuBypass && !latchRequest) {\n'
+         '            if(!gpuWrote(request)) {transferred=true;return;}\n'
+         '            const int slot=directSlot(surface,memory);\n',
+         '        if(directScanout) {\n'
+         '            // Direct DPU scanout double-buffers SSPP + CTL flush and latches at vblank;\n'
+         '            // resolve the direct slot first so OPT-E1 per-surface fence waits only on\n'
+         '            // GPU jobs that actually wrote this swapchain surface.\n'
+         '            const int slot=directSlot(surface,memory);\n'
+         '            if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr)) {transferred=true;return;}\n'),
         ('            if(slot>=0) {\n'
          '                native_legacy_swap_stage(1);\n'
          '                flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;\n',
          '            uint32_t planeIova=0;\n'
          '            if(slot>=0 && tb710fu_gop_plane_iova(directSlots[slot].iova,sourceBaseOffset,memory->getLength(),&planeIova)) {\n'
          '                native_legacy_swap_stage(1);\n'
-         '                flip(planeIova,uint32_t(sourceStride));directBoot=false;\n'),
+         '                flip(planeIova,uint32_t(sourceStride));directBoot=false;\n'
+         '                native_legacy_blank_power(false);\n'),
         ('        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);\n'
          '        if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {\n'
          '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;\n'
@@ -761,6 +1026,9 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '    unsigned tbDirectCtlCount=1;\n'
          '    uint32_t tbDirectBootIova=kBootIova;\n'
          '    uint32_t tbDirectBootStride=kBootStride;\n'
+         '    uint32_t tbFlipFrame[2]={0,0};\n'
+         '    bool tbFlipHaveFrames=false;\n'
+         '    bool tbSlotUncached[kDirectSlots];\n'
          '    void tbProbeDirectPipes() {\n'
          '        PE_Video video={};\n'
          '        uint32_t bootBase=kBootIova, bootEnd=kBootIova+0x2b00000u, bootStride=kBootStride;\n'
@@ -829,9 +1097,32 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        directOn=true;gDirectDisplay=this;\n',
          '        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n'
          '        tbProbeDirectPipes();\n'
+         '        unsigned pipeMode=1;PE_parse_boot_argn("gop-direct-pipeline",&pipeMode,sizeof(pipeMode));\n'
+         '        gopDirectPipeline=(pipeMode!=0);\n'
+         '        unsigned irqMode=1;PE_parse_boot_argn("gop-fence-irq",&irqMode,sizeof(irqMode));\n'
+         '        gopFenceIrq=(irqMode!=0);\n'
+         '        unsigned surfMode=1;PE_parse_boot_argn("gop-surface-fence",&surfMode,sizeof(surfMode));\n'
+         '        gopSurfaceFence=(surfMode!=0);\n'
+         '        unsigned timedMode=0;PE_parse_boot_argn("gop-timed-present",&timedMode,sizeof(timedMode));\n'
+         '        gopTimedPresent=(timedMode!=0);\n'
+         '        if(gopFenceIrq && &native_adreno_register_display_wake) {\n'
+         '            fenceWakeSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::fenceWakeFired);\n'
+         '            if(fenceWakeSource) {\n'
+         '                if(loop->addEventSource(fenceWakeSource)==kIOReturnSuccess) {\n'
+         '                    fenceWakeSource->enable();\n'
+         '                    native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);\n'
+         '                } else {\n'
+         '                    OSSafeReleaseNULL(fenceWakeSource);\n'
+         '                }\n'
+         '            }\n'
+         '        }\n'
+         '        for(auto &tk:takenSwaps)tk={};\n'
+         '        takeSeq=0;resetScanReturn();clearStaged();\n'
+         '        tb710fu_period_reset(&periodEst);measuredPeriod=0;lastConfirmedLatchAbs=0;\n'
          '        directOn=true;gDirectDisplay=this;\n'
-         '        printf("TB710FU GopDisplay: direct live mdp=%p pages=%p pipes=%u mask=%08x ctls=%u\\n",\n'
-         '               (void *)mdp,(void *)directPages,tbDirectPipeCount,tbDirectFlushMask,tbDirectCtlCount);\n'),
+         '        printf("TB710FU GopDisplay: direct live mdp=%p pages=%p pipes=%u mask=%08x ctls=%u pipe=%u irq=%u surf=%u timed=%u\\n",\n'
+         '               (void *)mdp,(void *)directPages,tbDirectPipeCount,tbDirectFlushMask,tbDirectCtlCount,\n'
+         '               gopDirectPipeline?1u:0u,(gopFenceIrq && fenceWakeSource)?1u:0u,gopSurfaceFence?1u:0u,gopTimedPresent?1u:0u);\n'),
         ('        if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {\n',
          '        if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {\n'
          '            printf("TB710FU GopDisplay: direct setup failed mdp=%d pages=%d latch=%d fence=%d\\n",\n'
@@ -843,7 +1134,33 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        mdp[kCtlFlush/4]=0x3;\n'
          '        __asm__ volatile("dsb sy" ::: "memory");\n'
          '    }\n',
+         '    bool tbDirectLatchReady() const {\n'
+         '        for(unsigned c=0;c<tbDirectCtlCount;++c)\n'
+         '            if(mdp[tbDirectCtlFlush[c]/4u]&tbDirectFlushMask)return false;\n'
+         '        if(tbDirectCtlCount==0)return false;\n'
+         '        if(tbFlipHaveFrames) {\n'
+         '            if(mdp[0x350acu/4u]==tbFlipFrame[0] || mdp[0x360acu/4u]==tbFlipFrame[1]) {\n'
+         '                native_legacy_pipe_stats[6]=native_legacy_pipe_stats[6]+1;\n'
+         '                return false;\n'
+         '            }\n'
+         '        }\n'
+         '        return true;\n'
+         '    }\n'
+         '    void tbEnsureDirectCoherent(int slot,uint64_t offset,uint64_t bytes) {\n'
+         '        if(slot<0 || slot>=int(kDirectSlots) || !directSlots[slot].memory)return;\n'
+         '        if(tbSlotUncached[slot]) {\n'
+         '            native_legacy_pipe_stats[4]=native_legacy_pipe_stats[4]+1;\n'
+         '            return;\n'
+         '        }\n'
+         '        native_legacy_clean_direct_descriptor(directSlots[slot].memory,offset,bytes);\n'
+         '        native_legacy_pipe_stats[5]=native_legacy_pipe_stats[5]+1;\n'
+         '    }\n'
          '    void flip(uint32_t iova,uint32_t stride) {\n'
+         '        // Snapshot both dual-DSI INTF frame counters before CTL_FLUSH so latch\n'
+         '        // completion proves both DSI0 (left) and DSI1 (right) stepped past this flip.\n'
+         '        tbFlipFrame[0]=mdp[0x350acu/4u];\n'
+         '        tbFlipFrame[1]=mdp[0x360acu/4u];\n'
+         '        tbFlipHaveFrames=(tbFlipFrame[0]!=0 && tbFlipFrame[1]!=0);\n'
          '        shownStride=stride;\n'
          '        for(unsigned i=0;i<tbDirectPipeCount;++i) {\n'
          '            const TbDirectPipe &p=tbDirectPipes[i];\n'
@@ -855,9 +1172,16 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        __asm__ volatile("dsb sy" ::: "memory");\n'
          '    }\n'),
         ('        if((mdp[kCtlFlush/4]&0x3) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}\n',
-         '        if((mdp[tbDirectCtlFlush[0]/4u]&tbDirectFlushMask) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}\n'),
+         '        if(!tbDirectLatchReady() && ns<50000000ull){latchTimer->setTimeoutUS(150);return;}\n'),
         ('        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;\n',
-         '        flip(tbDirectBootIova,tbDirectBootStride);directBoot=true;shownSlot=-1;\n'),
+         '        tb710fu_gop_blank_now();\n'
+         '        flip(tbDirectBootIova,tbDirectBootStride);directBoot=true;shownSlot=-1;\n'
+         '        native_legacy_blank_power(true);\n'),
+        # Upstream UniXNU/GopFramebuffer@d0848aa9: advertise SupportRelbufInfoCb so WindowServer
+        # registers its buffer-release callback at display+0x2098 (eliminating relbuf=0 stalls).
+        ('                if(valid)native_legacy_hotplug_notify(this,1);\n',
+         '                if(valid && legacyRelbufInfoEnabled())setProperty("SupportRelbufInfoCb",1ULL,32);\n'
+         '                if(valid)native_legacy_hotplug_notify(this,1);\n'),
     )
     for before, after in direct_patches:
         if text.count(before) != 1:
@@ -920,11 +1244,6 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        tbSources[pick]={memory,view,tbSourceClock};\n'
          '        return view;\n'
          '    }\n'),
-        ('        const bool known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):\n'
-         '            (&native_adreno_fences && native_adreno_fences(&submitted,&retired));\n',
-         '        const bool known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):\n'
-         '            (&native_adreno_fences && native_adreno_fences(&submitted,&retired));\n'
-         '        if(!known && detail[2]==0 && !fenceCaptured){fenceFor=nullptr;return true;}\n'),
         ('    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);native_legacy_parent_free(this);}\n',
          '    void free() override {stopVsync();tbClearSources();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);native_legacy_parent_free(this);}\n'),
         ('    void stop(IOService *provider) override {\n'
@@ -1003,6 +1322,783 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
     for before, after in perf_patches:
         if text.count(before) != 1:
             raise SystemExit('NativeLegacyDisplay.cpp perf patch anchor changed: ' + before.split('\n')[0])
+        text = text.replace(before, after, 1)
+
+    # Port upstream UniXNU/GopFramebuffer C2 FrameInfo contract (68777bb9, a5bb76c1, d0848aa9),
+    # 3-stage direct-scanout pipeline overlap + ScanReturn zero-tearing verifier (558108cd),
+    # and GPU primary-IRQ display fence wake so WindowServer runs full 120 Hz pipelined swaps
+    # instead of serializing render -> poll -> latch -> retire at ~34 FPS.
+    c2_pipeline_patches = (
+        ('#include <IOKit/IOTimerEventSource.h>\n',
+         '#include <IOKit/IOTimerEventSource.h>\n'
+         '#include <IOKit/IOInterruptEventSource.h>\n'),
+        ('extern "C" {volatile uint32_t native_legacy_direct[14];}\n',
+         'extern "C" {volatile uint32_t native_legacy_direct[14];}\n'
+         'extern "C" {\n'
+         'volatile uint64_t native_legacy_c2_stats[8];\n'
+         'volatile uint32_t native_legacy_scan_return[3];\n'
+         'volatile uint32_t native_legacy_frame_lag[8];\n'
+         'volatile uint64_t native_legacy_pipe_stats[8];\n'
+         'volatile uint64_t native_legacy_e1_stats[8];\n'
+         '}\n'),
+        ('    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical;};\n',
+         '    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical;};\n'),
+        ('    void removeValidated(const OriginalLegacySwapRequest *request) {for(unsigned i=0;i<8;++i)if(validated[i]==request){validated[i]=nullptr;validatedAt[i]=0;traceRequestIds[i]=0;}}\n',
+         '    void removeValidated(const OriginalLegacySwapRequest *request) {for(unsigned i=0;i<8;++i)if(validated[i]==request){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}}\n'),
+        ('    uint64_t validatedAt[8];   // no initializer: IOKit objects are allocated zeroed, and a member memset would push the constructor\'s call to the original C2 out of the binding check\'s window\n',
+         '    uint64_t validatedAt[8];   // no initializer: IOKit objects are allocated zeroed, and a member memset would push the constructor\'s call to the original C2 out of the binding check\'s window\n'
+         '    uint64_t validatedAtMach[8];\n'
+         '    uint64_t validatedMachAt(const OriginalLegacySwapRequest *request) const {\n'
+         '        for(unsigned i=0;i<8;++i)if(validated[i]==request)return validatedAtMach[i];\n'
+         '        return 0;\n'
+         '    }\n'),
+        ('    void addValidated(const OriginalLegacySwapRequest *request) {\n'
+         '        if(isValidated(request))return;\n'
+         '        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=nowUs();return;}\n'
+         '        validated[0]=request;validatedAt[0]=nowUs();\n'
+         '    }\n',
+         '    void addValidated(const OriginalLegacySwapRequest *request) {\n'
+         '        if(isValidated(request))return;\n'
+         '        const uint64_t nowMach=mach_absolute_time();\n'
+         '        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=nowUs();validatedAtMach[i]=nowMach;return;}\n'
+         '        validated[0]=request;validatedAt[0]=nowUs();validatedAtMach[0]=nowMach;\n'
+         '    }\n'),
+        ('    uint64_t vsyncInterval=0,vsyncNext=0,lastVsync=0;\n',
+         '    uint64_t vsyncInterval=0,vsyncNext=0,lastVsync=0;\n'
+         '    uint64_t measuredPeriod=0,lastConfirmedLatchAbs=0;\n'
+         '    Tb710fuPeriodEstimator periodEst;\n'
+         '    bool gopTimedPresent=false,timedKickDeferred=false;\n'),
+        ('    int shownSlot=-1,pendingSlot=-1;\n'
+         '    uint32_t shownStride=0;\n',
+         '    int shownSlot=-1,pendingSlot=-1,stagedSlot=-1;\n'
+         '    uint32_t shownStride=0,stagedStride=0,stagedPlaneIova=0;\n'
+         '    uint64_t stagedOffset=0,stagedBytes=0;\n'
+         '    const OriginalLegacySwapRequest *stagedRequest=nullptr;\n'
+         '    bool stagedReady=false;\n'
+         '    bool gopDirectPipeline=false,gopFenceIrq=false,gopSurfaceFence=false,fenceWatchArmed=false;\n'
+         '    bool e1HaveSurf=false;\n'
+         '    uint32_t e1SurfTarget[2]={0,0},e1SurfEpoch=0;\n'
+         '    uint16_t e1Flags=0;\n'
+         '    uint64_t e1StartUs=0,e1SurfReadyUs=0;\n'
+         '    IOInterruptEventSource *fenceWakeSource=nullptr;\n'
+         '    struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };\n'
+         '    Taken takenSwaps[8];\n'
+         '    uint64_t takeSeq=0;\n'
+         '    struct ScanSlot { uint64_t seq; const void *page; };\n'
+         '    ScanSlot scanTaken[8];\n'
+         '    const void *scanLastPage=nullptr;\n'
+         '    unsigned scanNextTaken=0;\n'
+         '    static const void *scanBlankPtr() { static const char b=0; return &b; }\n'
+         '    uint64_t take(const OriginalLegacySwapRequest *request) {\n'
+         '        for(const Taken &t:takenSwaps)if(t.request==request)return t.seq;\n'
+         '        for(Taken &t:takenSwaps)if(!t.request){t={request,++takeSeq};return t.seq;}\n'
+         '        takenSwaps[0]={request,++takeSeq};return takenSwaps[0].seq;\n'
+         '    }\n'
+         '    void untake(const OriginalLegacySwapRequest *request) {\n'
+         '        for(Taken &t:takenSwaps)if(t.request==request)t={};\n'
+         '    }\n'
+         '    uint64_t seqOf(const OriginalLegacySwapRequest *request) const {\n'
+         '        for(const Taken &t:takenSwaps)if(request && t.request==request)return t.seq;\n'
+         '        return 0;\n'
+         '    }\n'
+         '    const OriginalLegacySwapRequest *firstUntaken() const {\n'
+         '        for(const OriginalLegacySwapRequest *r=pendingSwapRequest();r;r=queuedAfter(r)) {\n'
+         '            if(!seqOf(r))return r;\n'
+         '        }\n'
+         '        return nullptr;\n'
+         '    }\n'
+         '    void resetScanReturn() {\n'
+         '        for(ScanSlot &s:scanTaken)s={0,nullptr};\n'
+         '        scanLastPage=nullptr;scanNextTaken=0;\n'
+         '    }\n'
+         '    void noteScanTaken(const OriginalLegacySwapRequest *request,const void *page) {\n'
+         '        if(!request || seqOf(request))return;\n'
+         '        const uint64_t seq=take(request);\n'
+         '        scanTaken[scanNextTaken++&7u]={seq,page};\n'
+         '    }\n'
+         '    int scanSlotOf(const void *page) const {\n'
+         '        if(!page || page==scanBlankPtr())return -1;\n'
+         '        for(unsigned k=0;k<kDirectSlots;++k)if(directSlots[k].memory==page)return int(k);\n'
+         '        return -1;\n'
+         '    }\n'
+         '    void scanReturnRetired(const OriginalLegacySwapRequest *request) {\n'
+         '        const uint64_t seq=seqOf(request);\n'
+         '        if(!seq)return;\n'
+         '        const void *page=nullptr;\n'
+         '        for(ScanSlot &s:scanTaken) {\n'
+         '            if(s.seq==seq){page=s.page;s={0,nullptr};}\n'
+         '        }\n'
+         '        untake(request);\n'
+         '        const void *back=(scanLastPage && page && scanLastPage!=page)?scanLastPage:nullptr;\n'
+         '        scanLastPage=page;\n'
+         '        if(!back || back==scanBlankPtr())return;\n'
+         '        __atomic_fetch_add(&native_legacy_scan_return[1],1u,__ATOMIC_RELAXED);\n'
+         '        __atomic_fetch_add(&native_legacy_scan_return[0],1u,__ATOMIC_RELAXED);\n'
+         '        const int entry=scanSlotOf(back);\n'
+         '        if(entry>=0 && (entry==shownSlot || entry==pendingSlot || entry==stagedSlot)) {\n'
+         '            const uint32_t ovl=__atomic_fetch_add(&native_legacy_scan_return[2],1u,__ATOMIC_RELAXED);\n'
+         '            if(ovl<16u) {\n'
+         '                IOLog("TB710FU GopDisplay: scan return overlap #%u slot=%d seq=%llu shown=%d pending=%d staged=%d\\n",\n'
+         '                      ovl+1,entry,(unsigned long long)seq,shownSlot,pendingSlot,stagedSlot);\n'
+         '            }\n'
+         '        }\n'
+         '    }\n'
+         '    void clearStaged() {\n'
+         '        stagedRequest=nullptr;stagedSlot=-1;stagedStride=0;stagedPlaneIova=0;\n'
+         '        stagedOffset=0;stagedBytes=0;stagedReady=false;\n'
+         '    }\n'
+         '    void disarmFenceWatch() {\n'
+         '        if(fenceWatchArmed) {\n'
+         '            fenceWatchArmed=false;\n'
+         '            if(&native_adreno_disarm_display_watch)native_adreno_disarm_display_watch();\n'
+         '        }\n'
+         '    }\n'
+         '    static void fenceWakeCallback(void *ctx) {\n'
+         '        auto *d=static_cast<NativeLegacyDisplay *>(ctx);\n'
+         '        if(d && d->fenceWakeSource)d->fenceWakeSource->interruptOccurred(nullptr,nullptr,0);\n'
+         '    }\n'
+         '    static void fenceWakeFired(OSObject *owner,IOInterruptEventSource *,int) {\n'
+         '        static_cast<NativeLegacyDisplay *>(owner)->fenceTick(true);\n'
+         '    }\n'
+         '    bool presentNotDue(const OriginalLegacySwapRequest *request) {\n'
+         '        if(!gopTimedPresent || !request || !vsyncInterval || (!vsyncArmed && !latchRequest))return false;\n'
+         '#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS\n'
+         '        uint64_t requested=0;\n'
+         '        memcpy(&requested,reinterpret_cast<const unsigned char *>(request)+kRequestSwapInfoA,sizeof(requested));\n'
+         '        if(!requested)return false;\n'
+         '        uint64_t horizon=0;nanoseconds_to_absolutetime(1000000000ull,&horizon);\n'
+         '        const uint64_t nowCont=mach_continuous_time();\n'
+         '        const uint64_t nowAbs=mach_absolute_time();\n'
+         '        const uint64_t effPeriod=measuredPeriod?measuredPeriod:vsyncInterval;\n'
+         '        const uint64_t anchor=lastConfirmedLatchAbs?lastConfirmedLatchAbs:lastVsync;\n'
+         '        if(tb710fu_timed_present_due(requested,nowAbs,nowCont,anchor,effPeriod,horizon,validatedMachAt(request),measuredPeriod!=0))return false;\n'
+         '        timedKickDeferred=true;\n'
+         '        native_legacy_pipe_stats[7]=native_legacy_pipe_stats[7]+1;\n'
+         '        return true;\n'
+         '#else\n'
+         '        (void)request;\n'
+         '        return false;\n'
+         '#endif\n'
+         '    }\n'),
+        ('            if(int(k)==shownSlot || int(k)==pendingSlot)continue;\n',
+         '            if(int(k)==shownSlot || int(k)==pendingSlot || int(k)==stagedSlot)continue;\n'),
+        ('        slot={surface,memory,iova,directClock,directPages[0]};\n'
+         '        native_legacy_direct[1]=native_legacy_direct[1]+1;\n',
+         '        const uint64_t firstPa=count?directPages[0]:0;\n'
+         '        const uint64_t midPa=count?directPages[count/2]:0;\n'
+         '        const uint64_t lastPa=count?directPages[count-1]:0;\n'
+         '        slot={surface,memory,iova,directClock,firstPa,midPa,lastPa};\n'
+         '        tbSlotUncached[pick]=native_legacy_pages_uncached(directPages,count);\n'
+         '        native_legacy_direct[1]=native_legacy_direct[1]+1;\n'),
+        ('    bool gpuWrote(const OriginalLegacySwapRequest *request) {\n'
+         '        traceGpuComplete=false;\n'
+         '        if(fenceFor!=request) {\n'
+         '            fenceFor=request;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;\n'
+         '        }\n'
+         '        uint32_t submitted=0,retired=0,detail[3]={0,0,4};\n'
+         '        // Preserve the CPU-only backend when no GPU fence interface is linked.\n'
+         '        if(!&native_adreno_fences_detail && !&native_adreno_fences) {\n'
+         '            gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),0,0,0,0,0,0,0,4);return true;\n'
+         '        }\n'
+         '        const bool known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):\n'
+         '            (&native_adreno_fences && native_adreno_fences(&submitted,&retired));\n'
+         '        if(known && !fenceCaptured) {\n'
+         '            fenceTarget=submitted;fenceCaptured=true;\n'
+         '        }\n'
+         '        if(known && int32_t(retired-fenceTarget)>=0) {\n'
+         '            traceGpuComplete=true;\n'
+         '            gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),1,fenceTarget,submitted,retired,0,detail[0],detail[1],detail[2]);\n'
+         '            if(fenceSince)note(3,-1,request);\n'
+         '            if(fenceSince) {\n'
+         '                uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);\n'
+         '                const uint32_t us=uint32_t(ns/1000);\n'
+         '                native_legacy_direct[10]=native_legacy_direct[10]+us;\n'
+         '                if(us>native_legacy_direct[11])native_legacy_direct[11]=us;\n'
+         '                if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;\n'
+         '            }\n'
+         '            fenceFor=nullptr;return true;\n'
+         '        }\n'
+         '        if(!fenceSince) {fenceSince=mach_absolute_time();native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);}\n'
+         '        uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);\n'
+         '        if(ns>=250000000ull && !fenceSlow) {\n'
+         '            gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),2,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);\n'
+         '            native_legacy_direct[12]=native_legacy_direct[12]+1;\n'
+         '            fenceSlow=true;\n'
+         '        }\n'
+         '        gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),known?3:4,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);\n'
+         '        fenceTimer->setTimeoutUS(200);\n'
+         '        return false;\n'
+         '    }\n'
+         '    static void fenceFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->fenceTick();}\n'
+         '    void fenceTick() {transferred=false;kickSwapQueue();}\n',
+         '    bool gpuWrote(const OriginalLegacySwapRequest *request,const DirectSlot *slot=nullptr) {\n'
+         '        traceGpuComplete=false;\n'
+         '        if(fenceFor!=request) {\n'
+         '            disarmFenceWatch();\n'
+         '            fenceFor=request;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;\n'
+         '            e1HaveSurf=false;e1SurfTarget[0]=e1SurfTarget[1]=0;e1SurfEpoch=0;\n'
+         '            e1Flags=0;e1StartUs=0;e1SurfReadyUs=0;\n'
+         '        }\n'
+         '        uint32_t submitted=0,retired=0,detail[3]={0,0,4};\n'
+         '        // Preserve the CPU-only backend when no GPU fence interface is linked.\n'
+         '        if(!&native_adreno_surface_fence && !&native_adreno_fences_detail && !&native_adreno_fences) {\n'
+         '            gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),0,0,0,0,0,0,0,4);return true;\n'
+         '        }\n'
+         '        NativeAdrenoSurfaceFenceInfo sfi={};\n'
+         '        bool known=false;\n'
+         '        const bool useE1Query=(&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);\n'
+         '        if(useE1Query) {\n'
+         '            known=native_adreno_surface_fence(slot->physical,slot->midPhysical,slot->lastPhysical,&sfi);\n'
+         '            submitted=sfi.global_submitted;retired=sfi.global_retired;\n'
+         '            detail[0]=sfi.ring_done[0];detail[1]=sfi.ring_done[1];detail[2]=sfi.detail_state;\n'
+         '        } else {\n'
+         '            known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):\n'
+         '                (&native_adreno_fences && native_adreno_fences(&submitted,&retired));\n'
+         '        }\n'
+         '        if(!known && detail[2]==0 && !fenceCaptured){fenceFor=nullptr;return true;}\n'
+         '        if(known && !fenceCaptured) {\n'
+         '            fenceTarget=submitted;fenceCaptured=true;\n'
+         '            if(useE1Query) {\n'
+         '                e1StartUs=nowUs();\n'
+         '                e1SurfTarget[0]=sfi.surf_target[0];e1SurfTarget[1]=sfi.surf_target[1];\n'
+         '                e1SurfEpoch=sfi.recovery_epoch;\n'
+         '                e1Flags=uint16_t(sfi.flags&0xFu);\n'
+         '                e1HaveSurf=true;\n'
+         '                native_legacy_e1_stats[0]=native_legacy_e1_stats[0]+1;\n'
+         '                if(sfi.flags&1u)native_legacy_e1_stats[4]=native_legacy_e1_stats[4]+1;\n'
+         '                else {\n'
+         '                    if(sfi.flags&2u)native_legacy_e1_stats[1]=native_legacy_e1_stats[1]+1;\n'
+         '                    if(sfi.flags&4u)native_legacy_e1_stats[2]=native_legacy_e1_stats[2]+1;\n'
+         '                    if(!(sfi.flags&6u))native_legacy_e1_stats[3]=native_legacy_e1_stats[3]+1;\n'
+         '                }\n'
+         '            }\n'
+         '        }\n'
+         '        const bool globalDone=known && fenceCaptured && int32_t(retired-fenceTarget)>=0;\n'
+         '        bool surfDone=globalDone;\n'
+         '        if(useE1Query && known && e1HaveSurf) {\n'
+         '            if(sfi.recovery_epoch!=e1SurfEpoch) {\n'
+         '                e1Flags|=uint16_t(1u<<4);\n'
+         '                surfDone=globalDone;\n'
+         '            } else if(e1Flags&1u) {\n'
+         '                surfDone=globalDone;\n'
+         '            } else {\n'
+         '                const bool r0=(e1SurfTarget[0]==0) || (int32_t(sfi.ring_done[0]-e1SurfTarget[0])>=0);\n'
+         '                const bool r1=(e1SurfTarget[1]==0) || (int32_t(sfi.ring_done[1]-e1SurfTarget[1])>=0);\n'
+         '                surfDone=r0 && r1;\n'
+         '            }\n'
+         '            if(surfDone && !e1SurfReadyUs)e1SurfReadyUs=nowUs();\n'
+         '        }\n'
+         '        const bool done=(gopSurfaceFence && e1HaveSurf)?surfDone:globalDone;\n'
+         '        if(done) {\n'
+         '            disarmFenceWatch();\n'
+         '            if(fenceTimer)fenceTimer->cancelTimeout();\n'
+         '            traceGpuComplete=true;\n'
+         '            gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),1,fenceTarget,submitted,retired,0,detail[0],detail[1],detail[2]);\n'
+         '            if(fenceSince)note(3,-1,request);\n'
+         '            if(fenceSince) {\n'
+         '                uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);\n'
+         '                const uint32_t us=uint32_t(ns/1000);\n'
+         '                native_legacy_direct[10]=native_legacy_direct[10]+us;\n'
+         '                if(us>native_legacy_direct[11])native_legacy_direct[11]=us;\n'
+         '                if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;\n'
+         '            }\n'
+         '            if(gopSurfaceFence && e1HaveSurf && !globalDone) {\n'
+         '                native_legacy_e1_stats[5]=native_legacy_e1_stats[5]+1;\n'
+         '                const uint64_t now=nowUs();\n'
+         '                const uint64_t saved=(now>=e1SurfReadyUs && e1SurfReadyUs)?(now-e1SurfReadyUs):0;\n'
+         '                if(saved) {\n'
+         '                    native_legacy_e1_stats[6]=native_legacy_e1_stats[6]+saved;\n'
+         '                    if(saved>native_legacy_e1_stats[7])native_legacy_e1_stats[7]=saved;\n'
+         '                }\n'
+         '            }\n'
+         '            fenceFor=nullptr;return true;\n'
+         '        }\n'
+         '        if(!fenceSince) {fenceSince=mach_absolute_time();native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);}\n'
+         '        uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);\n'
+         '        if(ns>=250000000ull && !fenceSlow) {\n'
+         '            gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),2,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);\n'
+         '            native_legacy_direct[12]=native_legacy_direct[12]+1;\n'
+         '            fenceSlow=true;\n'
+         '        }\n'
+         '        gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),known?3:4,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);\n'
+         '        const bool useIrq=gopFenceIrq && known && fenceCaptured && fenceWakeSource && &native_adreno_arm_display_watch;\n'
+         '        if(useIrq) {\n'
+         '            const bool useSurf=gopSurfaceFence && e1HaveSurf && !(e1Flags&((1u<<0)|(1u<<4)));\n'
+         '            fenceWatchArmed=true;\n'
+         '            fenceTimer->setTimeoutUS(8000);\n'
+         '            native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf);\n'
+         '        } else {\n'
+         '            fenceTimer->setTimeoutUS(200);\n'
+         '        }\n'
+         '        return false;\n'
+         '    }\n'
+         '    static void fenceFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->fenceTick(false);}\n'
+         '    void fenceTick(bool fromIrq=false) {\n'
+         '        if(!fenceFor && !stagedRequest && !transferred)return;\n'
+         '        if(fromIrq) {\n'
+         '            if(fenceTimer)fenceTimer->cancelTimeout();\n'
+         '            fenceWatchArmed=false;\n'
+         '            if(fenceFor)native_legacy_pipe_stats[2]=native_legacy_pipe_stats[2]+1;\n'
+         '        } else if(fenceWatchArmed) {\n'
+         '            fenceWatchArmed=false;\n'
+         '            if(&native_adreno_disarm_display_watch)native_adreno_disarm_display_watch();\n'
+         '            if(fenceFor)native_legacy_pipe_stats[3]=native_legacy_pipe_stats[3]+1;\n'
+         '        }\n'
+         '        if(stagedRequest && !stagedReady) {\n'
+         '            advanceStagedFence();\n'
+         '            return;\n'
+         '        }\n'
+         '        if(!latchRequest && !stagedRequest) {\n'
+         '            transferred=false;\n'
+         '            kickSwapQueue();\n'
+         '        }\n'
+         '    }\n'
+         '    void flipStagedNow() {\n'
+         '        if(!stagedRequest || stagedSlot<0)return;\n'
+         '        if(stagedRequest!=pendingSwapRequest()) {\n'
+         '            untake(stagedRequest);\n'
+         '            clearStaged();\n'
+         '            transferred=false;\n'
+         '            kickSwapQueue();\n'
+         '            return;\n'
+         '        }\n'
+         '        const OriginalLegacySwapRequest *request=stagedRequest;\n'
+         '        const int slot=stagedSlot;\n'
+         '        const uint32_t stride=stagedStride;\n'
+         '        const uint32_t planeIova=stagedPlaneIova;\n'
+         '        const uint64_t planeOffset=stagedOffset;\n'
+         '        const uint64_t planeBytes=stagedBytes;\n'
+         '        clearStaged();\n'
+         '        tbEnsureDirectCoherent(slot,planeOffset,planeBytes);\n'
+         '        native_legacy_swap_stage(1);\n'
+         '        flip(planeIova,stride);directBoot=false;\n'
+         '        native_legacy_blank_power(false);\n'
+         '        native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);\n'
+         '        native_legacy_pipe_stats[1]=native_legacy_pipe_stats[1]+1;\n'
+         '        stat(9);note(4,slot,request);noteFlipDelay(request);\n'
+         '        shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;\n'
+         '        latchStart=mach_absolute_time();latchTimer->setTimeoutUS(150);\n'
+         '        if(gopDirectPipeline)tryStageNext();\n'
+         '    }\n'
+         '    void advanceStagedFence() {\n'
+         '        if(!stagedRequest || stagedSlot<0 || stagedReady)return;\n'
+         '        if(!gpuWrote(stagedRequest,&directSlots[stagedSlot]))return;\n'
+         '        stagedReady=true;\n'
+         '        if(!latchRequest)flipStagedNow();\n'
+         '    }\n'
+         '    void tryStageNext() {\n'
+         '        if(!gopDirectPipeline || !directOn || !latchRequest || stagedRequest || gpuBypass)return;\n'
+         '        if(!logicalPM || !bootMapping || !primary)return;\n'
+         '        const OriginalLegacySwapRequest *next=firstUntaken();\n'
+         '        if(!next || !isValidated(next))return;\n'
+         '        if(presentNotDue(next))return;\n'
+         '        OSObject *surface=nullptr;\n'
+         '        memcpy(&surface,reinterpret_cast<const unsigned char *>(next)+kRequestSurfaces,sizeof(surface));\n'
+         '        if(!surface || !surface->metaCast("IOSurface"))return;\n'
+         '        IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);\n'
+         '        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
+         '        const uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
+         '        const uint64_t sourceBaseOffset=native_legacy_surface_base_offset(surface);\n'
+         '        const uint64_t allocation=native_legacy_surface_allocation(surface);\n'
+         '        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n'
+         '        uint64_t planeOffset=0,planeBytes=0;\n'
+         '        if(!memory || !memory->metaCast("IOMemoryDescriptor") ||\n'
+         '           !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||\n'
+         '           !tb710fu_gop_plane_span(sourceBaseOffset,sourceStride,height,memory->getLength(),&planeOffset,&planeBytes) ||\n'
+         '           native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||\n'
+         '           !nativeBgra(format,planes))return;\n'
+         '        const int slot=directSlot(surface,memory);\n'
+         '        uint32_t planeIova=0;\n'
+         '        if(slot<0 || slot==shownSlot || slot==pendingSlot ||\n'
+         '           !tb710fu_gop_plane_iova(directSlots[slot].iova,sourceBaseOffset,memory->getLength(),&planeIova))return;\n'
+         '        noteSurface(surface,memory);\n'
+         '        stagedRequest=next;stagedSlot=slot;stagedStride=uint32_t(sourceStride);\n'
+         '        stagedPlaneIova=planeIova;stagedOffset=planeOffset;stagedBytes=planeBytes;stagedReady=false;\n'
+         '        native_legacy_pipe_stats[0]=native_legacy_pipe_stats[0]+1;\n'
+         '        noteScanTaken(next,directSlots[slot].memory);\n'
+         '        advanceStagedFence();\n'
+         '    }\n'),
+        ('    void latchTick() {\n'
+         '        if(!latchRequest)return;\n'
+         '        uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-latchStart,&ns);\n'
+         '        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),mdp[kCtlFlush/4],ns,shownSlot,pendingSlot);\n'
+         '        if(!tbDirectLatchReady() && ns<50000000ull){latchTimer->setTimeoutUS(150);return;}\n'
+         '        if(ns>=50000000ull)native_legacy_direct[3]=native_legacy_direct[3]+1;\n'
+         '        const uint32_t us=uint32_t(ns/1000);\n'
+         '        if(us>native_legacy_direct[4])native_legacy_direct[4]=us;\n'
+         '        native_legacy_direct[5]=native_legacy_direct[5]+us;\n'
+         '        shownSlot=pendingSlot;pendingSlot=-1;\n'
+         '        stat(10);note(5,shownSlot,latchRequest);\n'
+         '        const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;\n'
+         '        finishTransfer(request,true);\n'
+         '    }\n',
+         '    void latchTick() {\n'
+         '        if(!latchRequest)return;\n'
+         '        const uint64_t latchNow=mach_absolute_time();\n'
+         '        uint64_t ns=0;absolutetime_to_nanoseconds(latchNow-latchStart,&ns);\n'
+         '        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),mdp[kCtlFlush/4],ns,shownSlot,pendingSlot);\n'
+         '        const bool pending=!tbDirectLatchReady(), late=ns>=50000000ull;\n'
+         '        if(pending && !late){latchTimer->setTimeoutUS(150);return;}\n'
+         '        if(late)native_legacy_direct[3]=native_legacy_direct[3]+1;\n'
+         '#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS\n'
+         '        if(!pending) {\n'
+         '            if(!late && vsyncInterval) {\n'
+         '                if(tb710fu_period_observe(&periodEst,latchNow,lastConfirmedLatchAbs,vsyncInterval)) {\n'
+         '                    measuredPeriod=periodEst.measured;\n'
+         '                }\n'
+         '                lastConfirmedLatchAbs=latchNow;\n'
+         '            } else {\n'
+         '                periodEst.span_count=0;\n'
+         '                lastConfirmedLatchAbs=0;\n'
+         '            }\n'
+         '            uint64_t requested=0;\n'
+         '            memcpy(&requested,reinterpret_cast<const unsigned char *>(latchRequest)+kRequestSwapInfoA,sizeof(requested));\n'
+         '            const uint64_t nowCont=mach_continuous_time();\n'
+         '            const uint64_t nowAbs=mach_absolute_time();\n'
+         '            const uint64_t shownCont=tb710fu_continuous_time(latchNow,nowAbs,nowCont);\n'
+         '            const unsigned bin=tb710fu_lag_bin(requested,shownCont,vsyncInterval);\n'
+         '            __atomic_fetch_add(&native_legacy_frame_lag[bin],1u,__ATOMIC_RELAXED);\n'
+         '        } else {\n'
+         '            periodEst.span_count=0;\n'
+         '            lastConfirmedLatchAbs=0;\n'
+         '        }\n'
+         '#endif\n'
+         '        const uint32_t us=uint32_t(ns/1000);\n'
+         '        if(us>native_legacy_direct[4])native_legacy_direct[4]=us;\n'
+         '        native_legacy_direct[5]=native_legacy_direct[5]+us;\n'
+         '        shownSlot=pendingSlot;pendingSlot=-1;\n'
+         '        stat(10);note(5,shownSlot,latchRequest);\n'
+         '        const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;\n'
+         '        const uint64_t confirmedTime=pending?0:latchNow;\n'
+         '        if(!retireSwap(request,true,confirmedTime))return;\n'
+         '        if(stagedRequest) {\n'
+         '            if(stagedReady)flipStagedNow();\n'
+         '            return;\n'
+         '        }\n'
+         '        transferred=false;\n'
+         '        timedKickDeferred=false;\n'
+         '        kickSwapQueue();\n'
+         '    }\n'),
+        ('            if(latchRequest && latchTimer && mdp && tbDirectLatchReady()) {\n'
+         '                latchTimer->cancelTimeout();\n'
+         '                latchTick();\n'
+         '            }\n'
+         '        }\n',
+         '            if(latchRequest && latchTimer && mdp && tbDirectLatchReady()) {\n'
+         '                latchTimer->cancelTimeout();\n'
+         '                latchTick();\n'
+         '            }\n'
+         '            if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}\n'
+         '        }\n'),
+        ('        stopVsync();tbClearSources();\n'
+         '        transferred=false;for(auto &entry: validated)entry=nullptr;gpuRequest=nullptr;gpuRetired=false;\n'
+         '        directToBoot();latchRequest=nullptr;pendingSlot=-1;\n'
+         '        if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}\n',
+         '        stopVsync();tbClearSources();\n'
+         '        disarmFenceWatch();\n'
+         '        if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);\n'
+         '        if(fenceWakeSource){fenceWakeSource->disable();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceWakeSource);OSSafeReleaseNULL(fenceWakeSource);}\n'
+         '        clearStaged();for(auto &tk:takenSwaps)tk={};resetScanReturn();\n'
+         '        tb710fu_period_reset(&periodEst);measuredPeriod=0;lastConfirmedLatchAbs=0;\n'
+         '        pendingSwapTime=0;pendingSwapAbsTime=0;timedKickDeferred=false;\n'
+         '        transferred=false;for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}gpuRequest=nullptr;gpuRetired=false;\n'
+         '        directToBoot();latchRequest=nullptr;pendingSlot=-1;\n'
+         '        if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}\n'),
+        ('        if(transferred){stat(2);return;}\n'
+         '        const OriginalLegacySwapRequest *request=pendingSwapRequest();\n'
+         '        if(!request || !isValidated(request)){stat(4);return;}\n',
+         '        if(transferred) {\n'
+         '            if(gopDirectPipeline && directOn && latchRequest && !stagedRequest) {\n'
+         '                tryStageNext();\n'
+         '                return;\n'
+         '            }\n'
+         '            stat(2);return;\n'
+         '        }\n'
+         '        const OriginalLegacySwapRequest *request=pendingSwapRequest();\n'
+         '        if(!request || !isValidated(request)){stat(4);return;}\n'
+         '        if(presentNotDue(request))return;\n'),
+        ('            directToBoot();\n'
+         '            if(!native_legacy_fill_pixels(',
+         '            directToBoot();\n'
+         '            noteScanTaken(request,scanBlankPtr());\n'
+         '            if(!native_legacy_fill_pixels('),
+        ('            native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);\n'
+         '            finishTransfer(request);\n',
+         '            native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);\n'
+         '            finishTransfer(request,false,mach_absolute_time());\n'),
+        ('            uint32_t planeIova=0;\n'
+         '            if(slot>=0 && tb710fu_gop_plane_iova(directSlots[slot].iova,sourceBaseOffset,memory->getLength(),&planeIova)) {\n'
+         '                native_legacy_swap_stage(1);\n'
+         '                flip(planeIova,uint32_t(sourceStride));directBoot=false;\n'
+         '                native_legacy_blank_power(false);\n'
+         '                native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);\n'
+         '                stat(9);note(4,slot,request);noteFlipDelay(request);\n'
+         '                shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;\n'
+         '                latchStart=mach_absolute_time();latchTimer->setTimeoutUS(500);\n'
+         '                return;\n'
+         '            }\n',
+         '            uint32_t planeIova=0;\n'
+         '            uint64_t planeOffset=0,planeBytes=0;\n'
+         '            if(slot>=0 && tb710fu_gop_plane_iova(directSlots[slot].iova,sourceBaseOffset,memory->getLength(),&planeIova) &&\n'
+         '               tb710fu_gop_plane_span(sourceBaseOffset,sourceStride,height,memory->getLength(),&planeOffset,&planeBytes)) {\n'
+         '                tbEnsureDirectCoherent(slot,planeOffset,planeBytes);\n'
+         '                noteScanTaken(request,directSlots[slot].memory);\n'
+         '                native_legacy_swap_stage(1);\n'
+         '                flip(planeIova,uint32_t(sourceStride));directBoot=false;\n'
+         '                native_legacy_blank_power(false);\n'
+         '                native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);\n'
+         '                stat(9);note(4,slot,request);noteFlipDelay(request);\n'
+         '                shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;\n'
+         '                latchStart=mach_absolute_time();latchTimer->setTimeoutUS(150);\n'
+         '                if(gopDirectPipeline)tryStageNext();\n'
+         '                return;\n'
+         '            }\n'),
+        ('        directToBoot();\n'
+         '        stat(7);note(7,-1,request);\n',
+         '        directToBoot();\n'
+         '        noteScanTaken(request,scanBlankPtr());\n'
+         '        stat(7);note(7,-1,request);\n'),
+        ('            shadowValid=false;transferred=true;countFormat(9);\n'
+         '            native_legacy_transfer_observed(kIOReturnSuccess,request,length);\n'
+         '            finishTransfer(request);\n',
+         '            shadowValid=false;transferred=true;countFormat(9);\n'
+         '            native_legacy_transfer_observed(kIOReturnSuccess,request,length);\n'
+         '            finishTransfer(request,false,mach_absolute_time());\n'),
+        ('        transferred=true;countFormat(8);\n'
+         '        native_legacy_transfer_observed(kIOReturnSuccess,request,length);\n'
+         '        finishTransfer(request);\n',
+         '        transferred=true;countFormat(8);\n'
+         '        native_legacy_transfer_observed(kIOReturnSuccess,request,length);\n'
+         '        finishTransfer(request,false,mach_absolute_time());\n'),
+        ('    bool retireSwap(const OriginalLegacySwapRequest *request,bool force) {\n'
+         '        unsigned retire=0,cpuPresent=0;\n'
+         '        PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));\n'
+         '        PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));\n'
+         '        if(!(retire==1 || cpuPresent==1 || force))return false;\n'
+         '        if(!activateOnlyPendingSwap(request))return false;\n'
+         '        stat(11);note(6,-1,request);\n'
+         '        removeValidated(request);\n'
+         '        native_legacy_parent_complete_current_swap(this);\n'
+         '        native_legacy_retirement_observed(this);\n'
+         '        return true;\n'
+         '    }\n'
+         '    // Separately gated retirement after a real scanout store, shared by copied and blank frames.\n'
+         '    void finishTransfer(const OriginalLegacySwapRequest *request,bool force=false) {\n'
+         '        // Only after the real copy and store barrier: select the actual pending head and let the unchanged family release it and wake\n'
+         '        // waiters. This reports memory scanout completion, not a panel vblank or hardware fence.\n'
+         '        if(!retireSwap(request,force))return;\n',
+         '    uint64_t pendingSwapTime;\n'
+         '    uint64_t pendingSwapAbsTime;\n'
+         '    bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0) {\n'
+         '        unsigned retire=0,cpuPresent=0;\n'
+         '        PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));\n'
+         '        PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));\n'
+         '        if(!(retire==1 || cpuPresent==1 || force))return false;\n'
+         '        if(!activateOnlyPendingSwap(request))return false;\n'
+         '        scanReturnRetired(request);\n'
+         '        stat(11);note(6,-1,request);\n'
+         '        removeValidated(request);\n'
+         '#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS\n'
+         '        const uint64_t nowAbs=mach_absolute_time();\n'
+         '        pendingSwapAbsTime=confirmedTime?confirmedTime:nowAbs;\n'
+         '        if(confirmedTime) {\n'
+         '            const uint64_t nowCont=mach_continuous_time();\n'
+         '            pendingSwapTime=tb710fu_continuous_time(confirmedTime,nowAbs,nowCont);\n'
+         '        } else {\n'
+         '            pendingSwapTime=0;\n'
+         '        }\n'
+         '#else\n'
+         '        pendingSwapTime=confirmedTime;\n'
+         '#endif\n'
+         '        native_legacy_parent_complete_current_swap(this);\n'
+         '        pendingSwapTime=0;\n'
+         '        pendingSwapAbsTime=0;\n'
+         '        native_legacy_retirement_observed(this);\n'
+         '        return true;\n'
+         '    }\n'
+         '    // Separately gated retirement after a real scanout store, shared by copied and blank frames.\n'
+         '    void finishTransfer(const OriginalLegacySwapRequest *request,bool force=false,uint64_t confirmedTime=0) {\n'
+         '        // Only after the real copy and store barrier: select the actual pending head and let the unchanged family release it and wake\n'
+         '        // waiters. This reports memory scanout completion, not a panel vblank or hardware fence.\n'
+         '        if(!retireSwap(request,force,confirmedTime))return;\n'),
+        ('    bool cancelSwapsAfterTimeout() override {\n'
+         '        native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;\n'
+         '        if(fenceTimer)fenceTimer->cancelTimeout();\n'
+         '        fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;\n'
+         '        for(auto &entry: validated)entry=nullptr;\n'
+         '        gpuRequest=nullptr;gpuRetired=false;transferred=false;\n',
+         '    bool cancelSwapsAfterTimeout() override {\n'
+         '        native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;\n'
+         '        disarmFenceWatch();\n'
+         '        if(fenceTimer)fenceTimer->cancelTimeout();\n'
+         '        if(latchTimer)latchTimer->cancelTimeout();\n'
+         '        latchRequest=nullptr;pendingSlot=-1;\n'
+         '        tb710fu_period_reset(&periodEst);measuredPeriod=0;lastConfirmedLatchAbs=0;\n'
+         '        clearStaged();for(auto &tk:takenSwaps)tk={};resetScanReturn();\n'
+         '        fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;\n'
+         '        for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}\n'
+         '        gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;pendingSwapAbsTime=0;timedKickDeferred=false;\n'),
+        ('    IOReturn collectCompletionReports(uint32_t swapID,void *,uint32_t *,uint32_t) override {\n'
+         '        auto self=reinterpret_cast<unsigned char *>(this);\n'
+         '        const unsigned char *swap=nullptr;memcpy(&swap,self+kLegacyCurrentSwap,sizeof(swap));\n'
+         '        uint32_t dropped=0;\n'
+         '        if(swap)memcpy(&dropped,swap+kRequestDropReasons,4);\n'
+         '        if(!swap || dropped)return kIOReturnUnsupported;\n'
+         '        SwapInfo &info=swapInfo[swapInfoWrite];\n'
+         '        info={};info.swapID=swapID;\n'
+         '        memcpy(&info.words[0],self+kLegacySwapInfoTime,8);\n'
+         '        memcpy(&info.words[2],swap+kRequestSwapInfoA,8);\n'
+         '        uint32_t second=0;memcpy(&second,swap+kRequestSwapInfoB,4);info.words[3]=second;\n'
+         '        uint16_t held=0;memcpy(&held,self+kLegacySwapInfoHeld,2);\n'
+         '        if(held){swapInfoWrite=(swapInfoWrite+1)%kSwapInfoRing;return kIOReturnSuccess;}\n'
+         '        for(;swapInfoRead!=swapInfoWrite;swapInfoRead=(swapInfoRead+1)%kSwapInfoRing)native_legacy_swap_info_dispatch(this,&swapInfo[swapInfoRead]);\n'
+         '        native_legacy_swap_info_dispatch(this,&info);\n'
+         '        return kIOReturnSuccess;\n'
+         '    }\n'
+         '    // The client\'s async result: the mask, the swap ID and each word the mask asks for (word 1 is the time since its previous\n'
+         '    // notification), as 64-bit values or, with mask bit 31, 32-bit halves; at most 12 values.\n'
+         '    IOReturn doSwapInfoNotify(void *request,const void *blob) override {\n'
+         '        auto r=static_cast<unsigned char *>(request);\n'
+         '        auto info=static_cast<const SwapInfo *>(blob);\n'
+         '        uint32_t mask=0;memcpy(&mask,r+kNotifyMask,4);\n'
+         '        uint64_t last=0;memcpy(&last,r+kNotifyLastTime,8);\n'
+         '        io_user_reference_t args[12]={mask,info->swapID};\n'
+         '        unsigned count=2;\n'
+         '        for(unsigned word=0;word<5;++word) {\n'
+         '            if(!(mask>>word&1))continue;\n'
+         '            const uint64_t value=word==1?info->words[0]-last:info->words[word];\n'
+         '            const unsigned need=mask>>31?2:1;\n'
+         '            if(count+need>12){IOLog("IOMFB Packer put: ran out of space\\n");continue;}\n'
+         '            if(need==2){args[count++]=uint32_t(value);args[count++]=value>>32;}\n'
+         '            else args[count++]=value;\n'
+         '        }\n'
+         '        memcpy(r+kNotifyLastTime,&info->words[0],8);\n'
+         '        return nativeSendAsyncResult(reinterpret_cast<io_user_reference_t *>(r+kNotifyAsyncReference),kIOReturnSuccess,args,count,\n'
+         '                                     kIOUserNotifyOptionCanDrop);\n'
+         '    }\n'
+         '    // Swap info notifications (type 3) keep their word mask in the request; the display has no other notification type.\n'
+         '    IOReturn setNotifyTagMaskGated(uint32_t type,void *request,uint32_t mask) override {\n'
+         '        if(type!=3)return kIOReturnBadArgument;\n'
+         '        memcpy(static_cast<unsigned char *>(request)+kNotifyMask,&mask,4);return kIOReturnSuccess;\n'
+         '    }\n'
+         '    // No factory calibration, frame-info trace or CRC on a GOP scanout.\n'
+         '    IOReturn factoryPortal(void *,task_t) override {return kIOReturnUnsupported;}\n'
+         '    IOReturn executeFactoryConfigurations() override {return kIOReturnUnsupported;}\n'
+         '    IOReturn setFrameInfoNotificationState(void *,bool) override {return kIOReturnSuccess;}\n',
+         '    static bool legacySwapTimeEnabled() {\n'
+         '        static int cached=-1;\n'
+         '        if(cached<0){unsigned v=1;PE_parse_boot_argn("legacy-swap-time",&v,sizeof v);cached=(v!=0)?1:0;}\n'
+         '        return cached!=0;\n'
+         '    }\n'
+         '    static bool legacyRelbufInfoEnabled() {\n'
+         '        static int cached=-1;\n'
+         '        if(cached<0){unsigned v=1;PE_parse_boot_argn("legacy-relbuf-info",&v,sizeof v);cached=(v!=0)?1:0;}\n'
+         '        return cached!=0;\n'
+         '    }\n'
+         '    static bool legacyFrameInfoEnabled() {\n'
+         '        static int cached=-1;\n'
+         '        if(cached<0){unsigned v=1;PE_parse_boot_argn("legacy-frame-info",&v,sizeof v);cached=(v!=0)?1:0;}\n'
+         '        return cached!=0;\n'
+         '    }\n'
+         '    IOReturn collectCompletionReports(uint32_t swapID,void *,uint32_t *,uint32_t) override {\n'
+         '        auto self=reinterpret_cast<unsigned char *>(this);\n'
+         '        const unsigned char *swap=nullptr;memcpy(&swap,self+kLegacyCurrentSwap,sizeof(swap));\n'
+         '        uint32_t dropped=0;\n'
+         '        if(swap)memcpy(&dropped,swap+kRequestDropReasons,4);\n'
+         '        if(!swap || dropped)return kIOReturnUnsupported;\n'
+         '        if(swapID && legacyRelbufInfoEnabled()) {\n'
+         '            const uint64_t absTs=pendingSwapAbsTime?pendingSwapAbsTime:mach_absolute_time();\n'
+         '            (void)native_legacy_relbufinfo_notify_dispatch(this,swapID,absTs,absTs);\n'
+         '        }\n'
+         '        SwapInfo &info=swapInfo[swapInfoWrite];\n'
+         '        info={};info.swapID=swapID;\n'
+         '        if(legacySwapTimeEnabled()) info.words[0]=pendingSwapTime;\n'
+         '        else memcpy(&info.words[0],self+kLegacySwapInfoTime,8);\n'
+         '        native_legacy_c2_stats[3]=native_legacy_c2_stats[3]+1;\n'
+         '        if(info.words[0])native_legacy_c2_stats[4]=native_legacy_c2_stats[4]+1;\n'
+         '        memcpy(&info.words[2],swap+kRequestSwapInfoA,8);\n'
+         '        uint32_t second=0;memcpy(&second,swap+kRequestSwapInfoB,4);info.words[3]=second;\n'
+         '        uint16_t held=0;memcpy(&held,self+kLegacySwapInfoHeld,2);\n'
+         '        if(held) {\n'
+         '            const unsigned next=(swapInfoWrite+1)%kSwapInfoRing;\n'
+         '            if(next==swapInfoRead)swapInfoRead=(swapInfoRead+1)%kSwapInfoRing;\n'
+         '            swapInfoWrite=next;\n'
+         '            return kIOReturnSuccess;\n'
+         '        }\n'
+         '        for(;swapInfoRead!=swapInfoWrite;swapInfoRead=(swapInfoRead+1)%kSwapInfoRing)native_legacy_swap_info_dispatch(this,&swapInfo[swapInfoRead]);\n'
+         '        native_legacy_swap_info_dispatch(this,&info);\n'
+         '        return kIOReturnSuccess;\n'
+         '    }\n'
+         '    // The client\'s async result: the mask, the swap ID and each word the mask asks for (word 1 is the time since its previous\n'
+         '    // notification), as 64-bit values or, with mask bit 31, 32-bit halves; at most 12 values.\n'
+         '    IOReturn doSwapInfoNotify(void *request,const void *blob) override {\n'
+         '        auto r=static_cast<unsigned char *>(request);\n'
+         '        auto info=static_cast<const SwapInfo *>(blob);\n'
+         '        uint32_t mask=0;memcpy(&mask,r+kNotifyMask,4);\n'
+         '        uint64_t last=0;memcpy(&last,r+kNotifyLastTime,8);\n'
+         '        io_user_reference_t args[12]={mask,info->swapID};\n'
+         '        unsigned count=2;\n'
+         '        for(unsigned word=0;word<5;++word) {\n'
+         '            if(!(mask>>word&1))continue;\n'
+         '            const uint64_t value=word==1?((last && info->words[0]>=last)?(info->words[0]-last):0):info->words[word];\n'
+         '            const unsigned need=mask>>31?2:1;\n'
+         '            if(count+need>12){IOLog("IOMFB Packer put: ran out of space\\n");continue;}\n'
+         '            if(need==2){args[count++]=uint32_t(value);args[count++]=value>>32;}\n'
+         '            else args[count++]=value;\n'
+         '        }\n'
+         '        native_legacy_c2_stats[5]=native_legacy_c2_stats[5]+1;\n'
+         '        if(info->words[0]){native_legacy_c2_stats[7]=native_legacy_c2_stats[7]+1;memcpy(r+kNotifyLastTime,&info->words[0],8);}\n'
+         '        const IOReturn sendErr=nativeSendAsyncResult(reinterpret_cast<io_user_reference_t *>(r+kNotifyAsyncReference),kIOReturnSuccess,args,count,\n'
+         '                                                     kIOUserNotifyOptionCanDrop);\n'
+         '        if(sendErr)native_legacy_c2_stats[6]=(uint32_t)sendErr;\n'
+         '        return sendErr;\n'
+         '    }\n'
+         '    // Swap info notifications (type 3) keep their word mask in the request; the display has no other notification type.\n'
+         '    IOReturn setNotifyTagMaskGated(uint32_t type,void *request,uint32_t mask) override {\n'
+         '        native_legacy_c2_stats[1]=native_legacy_c2_stats[1]+1;\n'
+         '        native_legacy_c2_stats[2]=((uint64_t)type<<32)|mask;\n'
+         '        if(type!=3)return kIOReturnBadArgument;\n'
+         '        memcpy(static_cast<unsigned char *>(request)+kNotifyMask,&mask,4);return kIOReturnSuccess;\n'
+         '    }\n'
+         '    // Classic OSAsyncReference64 is the only type-3 transport NativeLegacyDisplay implements;\n'
+         '    // base slot 461 returns true and skips setAsyncReference64(), leaving kNotifyAsyncReference zeroed.\n'
+         '    bool finfoSupportIOSharedQueue() override {return false;}\n'
+         '    // No factory calibration or CRC on a GOP scanout; reset notify state on unsubscribe.\n'
+         '    IOReturn factoryPortal(void *,task_t) override {return kIOReturnUnsupported;}\n'
+         '    IOReturn executeFactoryConfigurations() override {return kIOReturnUnsupported;}\n'
+         '    IOReturn setFrameInfoNotificationState(void *request,bool enable) override {\n'
+         '        if(!enable && request) {\n'
+         '            auto r=static_cast<unsigned char *>(request);\n'
+         '            uint32_t zeroMask=0;uint64_t zeroTime=0;\n'
+         '            memcpy(r+kNotifyMask,&zeroMask,4);\n'
+         '            memcpy(r+kNotifyLastTime,&zeroTime,8);\n'
+         '        }\n'
+         '        return kIOReturnSuccess;\n'
+         '    }\n'),
+        ('    IOReturn supportedFrameInfo(uint32_t,uint32_t *count,char *key,uint32_t *mask) override {\n'
+         '        if(!count || !key || !mask)return kIOReturnBadArgument;\n'
+         '        *count=0;*mask=0;bzero(key,64);return kIOReturnUnsupported;\n'
+         '    }\n',
+         '    IOReturn supportedFrameInfo(uint32_t index,uint32_t *count,char *key,uint32_t *mask) override {\n'
+         '        native_legacy_c2_stats[0]=native_legacy_c2_stats[0]+1;\n'
+         '        if(!count || !key || !mask)return kIOReturnBadArgument;\n'
+         '        *count=0;*mask=0;bzero(key,64);\n'
+         '#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS\n'
+         '        if(!legacyFrameInfoEnabled())return kIOReturnUnsupported;\n'
+         '        static const char kKeys[3][24]={"Presentation_time","Presentation_delta","Requested_presentation"};\n'
+         '        *count=3;\n'
+         '        if(index>=3)return kIOReturnBadArgument;\n'
+         '        memcpy(key,kKeys[index],sizeof(kKeys[index]));\n'
+         '        return kIOReturnSuccess;\n'
+         '#else\n'
+         '        (void)index;\n'
+         '        return kIOReturnUnsupported;\n'
+         '#endif\n'
+         '    }\n'),
+    )
+    for before, after in c2_pipeline_patches:
+        if text.count(before) != 1:
+            raise SystemExit('NativeLegacyDisplay.cpp c2/pipeline patch anchor changed: ' + before.split('\n')[0])
         text = text.replace(before, after, 1)
     return text
 
@@ -1165,6 +2261,7 @@ def main():
         'archive': str(archive),
         'archive_sha256': digest,
         'layout_header_sha256': sha(device / 'package/GopDisplayLayout.h'),
+        'timing_header_sha256': sha(device / 'package/GopDisplayTiming.h'),
         'gop_revision': expected_gop,
         'fixture_sha256': report.get('fixture_sha256', sha(fixture_path)),
         'instance_size': report.get('instance_size', abi['instance_size']),

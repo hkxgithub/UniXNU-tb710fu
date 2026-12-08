@@ -44,7 +44,7 @@ extern kmod_info_t g_kernel_kmod_info;
  * IODisplay only when this node publishes "NativeDisplayEDID"; the board had no
  * EDID at all, so every pl47/pl48/pl49 boot logged "display object not attached
  * (kext 0)" and no display ever appeared. Build a 128-byte EDID 1.4 block for
- * the 3200x2000 internal panel (398.32 MHz, CVT reduced blanking) instead of
+ * the 3200x2000 internal panel (3524x2260 totals at 60 Hz, 477.85 MHz) instead of
  * depending on a firmware-provided block that this UEFI handoff does not carry. */
 static OSData *tb710fu_display_edid(void)
 {
@@ -59,28 +59,64 @@ static OSData *tb710fu_display_edid(void)
     e[16] = 0x01; e[17] = 0x1E;            /* week 1, 2026 */
     e[18] = 0x01; e[19] = 0x04;            /* EDID 1.4 */
     e[20] = 0xA5;                          /* digital, 8 bpc, DisplayPort */
-    e[21] = 30; e[22] = 19;                /* 30 x 19 cm */
+    e[21] = 24; e[22] = 15;                /* 24 x 15 cm: 3200x2000 at 340 dpi, 11.1" diagonal */
     e[23] = 120;                           /* gamma 2.2 */
     e[24] = 0x06;                          /* RGB 4:4:4, standard sRGB default (0x04), preferred timing (0x02) */
     e[25] = 0xEE; e[26] = 0x91; e[27] = 0xA3; e[28] = 0x54; e[29] = 0x4C;
     e[30] = 0x99; e[31] = 0x26; e[32] = 0x0F; e[33] = 0x50; e[34] = 0x54;
     /* no established or standard timings */
     for (int i = 38; i < 54; i += 2) { e[i] = 0x01; e[i + 1] = 0x01; }
-    /* detailed timing: 3200x2000@60, 3280x2024 total, 398.32 MHz */
-    e[54] = 0x98; e[55] = 0x9B;
-    e[56] = 0x80; e[57] = 0x50; e[58] = 0xC0;
-    e[59] = 0xD0; e[60] = 0x18; e[61] = 0x71;
-    e[62] = 0x20; e[63] = 0x08; e[64] = 0x22; e[65] = 0x00;
-    e[66] = 0x2C; e[67] = 0xBE; e[68] = 0x10;
+    /* Detailed timing: the panel's own mode, 3200x2000 with the NT36532 dual-DSI
+     * totals (htotal 3524, vtotal 2260) at 60 Hz. The base DTD cannot carry the
+     * panel's 120 Hz rate: 3524*2260*120 needs 955.71 MHz, and this field is a
+     * 16-bit count of 10 kHz units (655.35 MHz ceiling). 60 Hz needs 477.85 MHz
+     * and fits, so the base block describes 60 Hz; 120 Hz needs the DSI link clock
+     * and DPU timing engine reprogrammed first, and until then nothing here or in
+     * publishDisplayContainer() advertises it.
+     * Source: SpendyYT/tb710fu-linux panel-nt36532-wqhd-dual-dsi-dsc.c @ 4d04410,
+     * .clock = (3200+276+16+32)*(2000+26+2+232)*120/1000. The panel's own
+     * width_mm of 185 there is inconsistent with its height_mm 150 and with the
+     * device's 11.1" diagonal; 3200x2000 at 11.1" is 239.1 x 149.4 mm, which is
+     * what the 340 dpi dot-pitch yields and what is encoded below. */
+    e[54] = 0xA9; e[55] = 0xBA;            /* 47785 -> 477.85 MHz */
+    e[56] = 0x80; e[57] = 0x44; e[58] = 0xC1;   /* hactive 3200, hblank 324 */
+    e[59] = 0xD0; e[60] = 0x04; e[61] = 0x71;   /* vactive 2000, vblank 260 */
+    e[62] = 0x14; e[63] = 0x10; e[64] = 0xA2; e[65] = 0x44;  /* hfront 276, hsync 16, vfront 26, vsync 2 */
+    e[66] = 0xF0; e[67] = 0x96; e[68] = 0x00;   /* 240 x 150 mm */
     e[69] = 0x00; e[70] = 0x00; e[71] = 0x1E;
     /* monitor name descriptor */
     e[72] = 0x00; e[73] = 0x00; e[74] = 0x00; e[75] = 0xFC; e[76] = 0x00;
     const char *name = "TB710FU";
     for (int i = 0; i < 13; i++) { e[77 + i] = (i < 7) ? (uint8_t)name[i] : ' '; }
     e[89] = 0x0A;
-    /* range limits: 50-61 Hz, 30-90 kHz, 400 MHz */
+    /* Range limits: 48-60 Hz, 30-90 kHz, 480 MHz.
+     * The panel is actually scanning at 120 Hz. Two independent measurements agree: the INTF
+     * frame counters (8 complete intervals, errorNs < ns/16) and the hardware vblank interrupt
+     * period of 8.33175 ms both give 120 Hz, and "disp" prints panel measured_hz=120
+     * boot_vsync=120. This block's 477.85 MHz pixel clock is exactly the 60 Hz clock for this
+     * timing (477850000 / (3524 * 2260) = 60.00 Hz), so the EDID describes a mode at half the
+     * rate the DPU is running; 955.70 MHz is the matching 120 Hz clock
+     * (955700000 / (3524 * 2260) = 120.00 Hz).
+     * An earlier revision of this comment justified the 48-60 Hz span as "measured at 60.14 Hz
+     * from the INTF frame counters". That reading is wrong and is the reason this note is being
+     * rewritten: the counters measure 120 Hz, not 60.
+     * The 120 Hz clock cannot be encoded here. A detailed timing descriptor carries the pixel
+     * clock as a 16-bit count of 10 kHz units, which tops out at 655.35 MHz, below 955.70 MHz.
+     * Advertising 120 Hz therefore needs a mechanism this descriptor cannot provide - a second
+     * detailed timing, or a CTA-861 extension block - and that must land together with the
+     * DSI/DPU reprogram, not before. v68 widened this range to 48-144 Hz while nothing had been
+     * reprogrammed and was reverted for that reason (0947822), which remains correct. The old
+     * 50-61 Hz / 30-90 kHz / 400 MHz block was a third defect: it described a 60 Hz panel and
+     * left Display Settings nothing to offer above 60.
+     * This 128-byte image is not the one macOS reads. publishDisplayContainer() in
+     * NativeLegacyDisplay.cpp publishes a 256-byte container EDID over this property, and the
+     * extension block it carries is where a 120 Hz timing can actually be described: DisplayID
+     * 2.0 Type VII stores the pixel clock as 24 bits of kHz, which holds the 955.71 MHz this
+     * mode needs at 120 Hz. That block is generated behind tb710fu-edid-120hz=1 and is off by
+     * default, so with the stock boot arguments this EDID and the one that reaches IODisplay
+     * both still report 48-60 Hz. See scratch/reports/display-refresh.md. */
     e[90] = 0x00; e[91] = 0x00; e[92] = 0x00; e[93] = 0xFD; e[94] = 0x00;
-    e[95] = 50; e[96] = 61; e[97] = 30; e[98] = 90; e[99] = 40;
+    e[95] = 48; e[96] = 60; e[97] = 30; e[98] = 90; e[99] = 48;
     e[100] = 0x00; e[101] = 0x0A;
     for (int i = 102; i < 108; i++) { e[i] = 0x20; }
     /* dummy descriptor */
@@ -291,6 +327,13 @@ extern "C" void native_legacy_parent_display_dimensions(void *display, uint32_t 
     legacyEntry<Fn>(365)(display, width, height);
 }
 
+extern "C" IOReturn native_legacy_parent_swap_submit(void *display, struct IOMFBSwapRec *record,
+                                                       IOUserClient *client, uint32_t *result)
+{
+    using Fn = IOReturn (*)(void *, IOMFBSwapRec *, IOUserClient *, uint32_t *);
+    return legacyEntry<Fn>(TB710FU_GOP_SLOT_SWAP_SUBMIT)(display, record, client, result);
+}
+
 extern "C" int native_legacy_parent_apply_state_request(void *display, OriginalLegacyStateRequest *request, bool powered)
 {
     typedef int (*Fn)(void *, OriginalLegacyStateRequest *, bool);
@@ -401,9 +444,10 @@ static IOService *publish_gop_memory(IOService *resources)
     }
     provider->setName("TB710FUGopProvider");
     /* getDotPitch() reads "dot-pitch" from fAppleARMIODevice as OSData holding
-     * one uint32 dots-per-inch value. 294 dpi is the density the 3200x2000 panel
-     * reports; tb710fu-gop-dpi overrides it for a different panel. */
-    uint32_t dotPitch = 294;
+     * one uint32 dots-per-inch value. The 3200x2000 panel is 24.0 x 15.0 cm, so
+     * 3200 / (240 mm / 25.4) = 338.7 dpi; 340 rounds it to the value the panel
+     * geometry implies. tb710fu-gop-dpi overrides it for a different panel. */
+    uint32_t dotPitch = 340;
     PE_parse_boot_argn("tb710fu-gop-dpi", &dotPitch, sizeof(dotPitch));
     if (dotPitch) {
         OSData *pitch = OSData::withBytes(&dotPitch, sizeof(dotPitch));

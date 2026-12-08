@@ -13,3 +13,10 @@
 0013-tb710fu-macos-desiredvnodes.patch
 0014-tb710fu-panic-cdc-persist.patch
 0015-tb710fu-watchdogd-critical-exit.patch
+0016-tb710fu-kev-post-large-mbuf.patch
+0017-tb710fu-vmm-present-proc-filter.patch
+0018-tb710fu-macos-pageout-balance.patch
+0019-tb710fu-macos-idle-compressor.patch
+0020-tb710fu-memorystatus-clean-warn.patch
+0021-tb710fu-adhoc-library-validation.patch
+0022-tb710fu-audio-hal-mount.patch

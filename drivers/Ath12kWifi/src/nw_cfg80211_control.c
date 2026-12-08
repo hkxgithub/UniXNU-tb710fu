@@ -385,11 +385,30 @@ static void closed(void *unused, uint64_t session) {
     dev_close(primary); rtnl_unlock();
   }
 }
+/* A stopped interface completes a scan in flight through net/wireless/core.c
+ * NETDEV_DOWN -> ___cfg80211_scan_done(rdev, false), which parks the completion
+ * message in rdev->scan_msg instead of sending it.  Only the scan worker
+ * flushes that slot (net/wireless/scan.c:1126-1128), and it does so when some
+ * later scan finishes - but a later scan can never start, because the request
+ * path rejects it with -EBUSY while rdev->scan_req or rdev->scan_msg is set.
+ * Dropping the parked message here breaks that deadlock.  It costs no event:
+ * every caller bumps generation before or around the dev_close that parked the
+ * message, so nl80211_send_scan_msg would discard it as stale anyway.  Takes the
+ * wiphy mutex, like the worker's own flush. */
+static void drop_scan_msg(void) {
+  if (!primary) return;
+  struct cfg80211_registered_device *rdev = wiphy_to_rdev(primary->ieee80211_ptr->wiphy);
+  wiphy_lock(&rdev->wiphy);
+  struct sk_buff *message = rdev->scan_msg;
+  if (message) { rdev->scan_msg = NULL; kfree_skb(message); }
+  wiphy_unlock(&rdev->wiphy);
+}
 int nw_cfg80211_begin_attempt(void) {
   if (!owner || !primary) return -ENOTCONN;
   if (!radio_enabled) return -ERFKILL;
   rtnl_lock(); dev_close(primary); generation++; snapshot_free();
   int result = dev_open(primary, NULL); rtnl_unlock();
+  if (!result) drop_scan_msg();
   return result;
 }
 int nw_cfg80211_set_power(int enabled) {
@@ -400,7 +419,9 @@ int nw_cfg80211_set_power(int enabled) {
   generation++; snapshot_free();
   int result = enabled ? dev_open(primary, NULL) : 0;
   if (enabled) radio_enabled = result == 0;
-  rtnl_unlock(); return result;
+  rtnl_unlock();
+  if (enabled && !result) drop_scan_msg();
+  return result;
 }
 static void ready(struct work_struct *work) {
   (void)work;

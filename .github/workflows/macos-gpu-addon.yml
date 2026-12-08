@@ -74,7 +74,7 @@ jobs:
           path: |
             .work/mesa-src
             .work/mesa-compiler-macos27
-          key: mesa-compiler-arm64e-macos27-${{ env.MESA_COMMIT }}-v1
+          key: mesa-compiler-arm64e-macos27-${{ env.MESA_COMMIT }}-a7xx-quirks-v2
 
       - name: Build & audit arm64e NativeAdrenoMetalV2.bundle and NGPUADD2 addon
         run: |

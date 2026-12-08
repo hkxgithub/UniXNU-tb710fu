@@ -40,6 +40,7 @@
 #ifndef TB710FU_BACKLIGHT_CORE_H
 #define TB710FU_BACKLIGHT_CORE_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /* I2C identity, from sm8650-lenovo-tb710fu.dts backlight@2e of &i2c6. */
@@ -92,5 +93,30 @@ int tb710fu_backlight_mode_12bit(uint8_t dev_ctl);
  * overshoot, and a level never leaves the range between from and to. */
 unsigned tb710fu_backlight_fade_level(unsigned from, unsigned to,
                                       uint64_t elapsed_ns, uint64_t period_ns);
+
+/* Decode the packed binary64 luminance without executing kernel FP code.
+ * Nonpositive and nonfinite inputs are skipped; display PM owns power. */
+unsigned tb710fu_backlight_level_for_swap_nits(uint64_t bits);
+
+unsigned tb710fu_backlight_level_for_percent(unsigned percent);
+unsigned tb710fu_backlight_percent_for_level(unsigned level);
+
+enum tb710fu_backlight_pair_result {
+    TB710FU_BACKLIGHT_APPLIED,
+    TB710FU_BACKLIGHT_FAILED,
+    TB710FU_BACKLIGHT_ROLLBACK_FAILED,
+};
+
+struct tb710fu_backlight_pair_io {
+    void *context;
+    bool (*read)(void *context, unsigned endpoint, unsigned *level);
+    bool (*write)(void *context, unsigned endpoint, unsigned level);
+};
+
+/* Snapshot both registers before attempting either write. Verify the two new
+ * values and restore all attempted endpoints on failure, including a chip that
+ * may have accepted only the first byte of its new level. */
+enum tb710fu_backlight_pair_result tb710fu_backlight_apply_pair(
+    const struct tb710fu_backlight_pair_io *io, unsigned level);
 
 #endif

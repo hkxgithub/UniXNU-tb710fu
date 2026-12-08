@@ -10,7 +10,7 @@ domain numbers) are below.
 | SM8650 GENI I2C master on `i2c_hub_4` | implemented (polled, aligned 32-bit MMIO), host framing tests pass |
 | Awinic AW88461 control: probe, ACF replay, mute/volume | implemented, host tests replay the real 3,504-byte ACF |
 | GPR codec over the existing `adsp_apps` GLINK client | implemented, host tests cover header, routing, refusals |
-| AudioReach APM graph (speaker TDM playback + codec-DMA capture) | implemented, host tests cover every builder and the 19-step sequence |
+| AudioReach APM graph (speaker TDM playback + codec-DMA capture) | implemented, host tests cover playback-only and optional capture sequences |
 | macOS service (`IOService` + `IOUserClient`) | implemented, **no IOAudioFamily link symbol** (static audit + link assertion) |
 | CoreAudio HAL plugin | **not in this repository**; the ABI it would speak is `Tb710fuAudioAbi.h` |
 | Sound on the device | stage `audio=4` on hardware, after the ADSP and the ACF file are in place |
@@ -38,7 +38,8 @@ SM8550/sheng address is carried over.
 
 Two consequences worth stating plainly:
 
-- The board DTS has **no WSA (smart-amp speaker) node and no LPASS VA-macro node**. Speaker audio leaves the SoC
+- The board DTS has no WSA (smart-amp speaker) node. The included SM8650 DTS defines an LPASS VA macro
+  and uses its clock for the TX macro. Speaker audio leaves the SoC
   on the LPASS I2S/TDM bus to the four AW88461s. The capture graph opens the DSP endpoint `TX_CODEC_DMA_TX_3`.
   The WCD9395 codec driver owns the analog inputs, bias and codec routing (reset line 107, supplies
   `vreg_l15b_1p8`/`vreg_bob1`).
@@ -65,6 +66,36 @@ q6apm (APM) ── SECONDARY_TDM_RX_0 ── I2S/TDM, 4 slots × 32 bit ──�
   link name "Secondary TDM0".
 - All four amplifiers share one I2C controller, one ACF file and one `awinic,sync-flag` group. There is no per-amp
   TDM slot property in the DTS: slot order follows `awinic,audio-channel`.
+
+### What the amplifiers gate their unmute on
+
+The AW88461 `SYSST` register (0x01) reports `NOCLKS` in bit 5, `CLKS` in bit 4, `BSTS` in bit 9 and `PLLS` in
+bit 0. `tb710fu_amp_enable()` requires `BSTS | CLKS | PLLS` and treats `NOCLKS` as a fault, so a part that has not
+seen a bit clock stays muted no matter what the DSP does. On hardware the parts reported `SYSST=0x0020` — `NOCLKS`
+alone — which is the board saying "no bclk", not a broken amplifier.
+
+Three things on this side have to be true for the clock to exist, and none of them were:
+
+1. **The pads must be muxed to the I2S function.** `tdm1_default` in `sm8650-lenovo-tb710fu.dts` is applied
+   through the sndcard node's `pinctrl-0`, which macOS has no driver for, so `gpio121` (i2s1_sck), `gpio123`
+   (i2s1_ws), `gpio122` (i2s1_data0) and `gpio124` (i2s1_data1) stayed in GPIO mode. `configureTdmPins()` in
+   `Tb710fuAudio.cpp` writes the mux now. The value written is the **index inside the pin's `funcs` array**, not
+   the `msm_mux_*` enum: `pinctrl-sm8650.c` lists `gpio` first and `i2s1_*` second, so it is 1. `mux_bit` is 2,
+   `drv_bit` is 6, `msm_regval_to_drive(v)` is `(v + 1) * 2` (so 8 mA is 3), and `bias-disable` leaves pull at 0.
+   The DTS sets no `output-high`/`output-low`, so OE (bit 9) stays clear and the LPASS block owns direction.
+2. **The bit clock must be voted for.** `sm8650.dtsi`'s `dai@40` carries
+   `clocks = <&q6prmcc LPASS_CLK_ID_SEC_TDM_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>`; Linux gets it from `q6prm`,
+   which is a GPR client on PRM port 2. Nothing here ever voted, so `requestTdmClock()` now sends
+   `tb710fu_ar_prm_clock()` for `TB710FU_AR_CLK_SEC_TDM_IBIT` (37, from `qcom,q6dsp-lpass-ports.h`) at
+   `rate × slots × slot_width` Hz. The reply is not awaited: it would land in the ring as a foreign completion.
+3. **The endpoint must be the four-slot frame.** A 2-channel/16-bit backend makes the DSP feed a stereo stream
+   into a four-slot TDM frame, which plays as silence. Defaults are now 4 channels of 32 bits, matching the DTS
+   link, and `channel_map()` repeats `FL, FR` for the four slots instead of the default `FL, FR, LS, RS` — the
+   board's amplifiers are wired left, right, left, right, so slots 2 and 3 would otherwise be silent.
+
+The stream side of the shared buffer stays stereo 16-bit (the format the HAL writes); the PCM converter expands
+it. `TB710FU_AUDIO_FRAMES_PER_CHUNK` follows the client format, not the speaker format: 4096 B at 2ch/16-bit is
+1024 frames, 21.33 ms at 48 kHz.
 
 ## Capture topology
 
@@ -113,26 +144,15 @@ profile offset, `+0x28` u32 constant `0x34`.
 Profile (364 bytes): `+0x00` u32 identity word, `+0x18` char model[8] `"AW88461"`, `+0x3C` u32 pair count `75`,
 `+0x40` 75 × (u16 register, u16 value) little endian; `0x40 + 4 × 75 = 0x16C` is exactly the stride. The eight
 identities are channel 0 `0x4A38`/`0x47B5`, channel 1 `0x4A4A`/`0x47C7`, channel 2 `0x4A68`/`0x47E5`, channel 3
-`0x4A7A`/`0x47F7` (rate tag `0` then `10`). The replay starts `0x0003 <- 0xFFFF` and continues through
-`0x0004..0x0056`.
+`0x4A7A`/`0x47F7` (rate tag `0` then `10`). The replay starts with the interrupt mask `0x03 = 0xffff`.
+The file stores pairs as little-endian words. The amplifier uses an 8-bit register address followed by a
+big-endian 16-bit value on I2C.
 
-What is **verified**: the container layout, the pair count and the exact byte values of all eight profiles (host
-test parses the shipped file). What is **not**: the three semantics below, which need a data sheet or a hardware
-probe:
-
-1. **Wire byte order.** The file stores 16-bit values little endian. The driver puts *most-significant byte first*
-   on I2C for both the register address and the value (the AW88xx family convention). If `audio=1` reads garbage
-   from all four parts, this is the first thing to flip.
-2. **Amplifier mute word.** `0x0003` bit 15 is treated as HIZ/standby: `0x7FFF` = muted, `0xFFFF` = active. The
-   ACF itself writes `0x0003 <- 0xFFFF` first, so the bit's meaning is an inference from that and from the AW88xx
-   family shape.
-3. **Amplifier volume field.** `0x0004` bits 13:8 are treated as a 6-bit attenuation, `0x3F` = 0 dB, 1.5 dB per
-   step down, with bits 15:14 and 7:0 preserved.
-
-Because all three are inferences, **the amplifier's own mute and volume registers are off by default**. Mute and
-volume are applied where the arithmetic is provable: the service's fader on the copy into the DSP buffer
-(`Tb710fuAudioGain.c`, a dB→ppm table plus saturating 16-bit scaling). `audio-amp-mute=1` and
-`audio-amp-volume=1` opt into the register paths once a hardware run has confirmed them.
+The stock 48 kHz profiles set `SYSCTRL` (`0x04`) to `0xf250`, which leaves `ULS_HMUTE` asserted. After the first
+successful DSP playback completion, the driver checks `SYSST` for PLL lock, stable clock and boost readiness
+before clearing `ULS_HMUTE`. Software mute and gain remain the defaults for volume control. `audio-amp-mute=1`
+changes the separate `HMUTE` bit in `SYSCTRL`. `audio-amp-volume=1` uses the 10-bit `SYSCTRL2` attenuation field.
+[0x2308 register definitions](https://github.com/ArmadaOS-Freedom/armadaos-freedom/blob/11be5577ca295528807d747cce9903dbabe0d1a7/packages/kernel/out-of-tree/aw882xx/aw882xx_pid_2308_reg.h)
 
 ## GPR and AudioReach
 
@@ -161,33 +181,34 @@ word2  src port      word3  dst port
 word4  token         word5  opcode
 ```
 
-Defaults: `src = APPS (3)`, `dst = ADSP (2)`, `src port = 1`, APM port `1`, PRM port `2`. Each command's token
-increments; the engine accepts an answer only when its token matches the command in flight, and treats anything
-else as foreign traffic (a data completion with a stale token bumps `write_done`/`read_done`, nothing else).
+Defaults are APPS domain 3, ADSP domain 2, source port 1, APM port 1, and PRM port 2. The engine tracks one
+command in flight. A stale token or a data completion for a different command, address, or mapping leaves the
+active transfer in flight. A GLINK disconnect invalidates the active graph and keeps its DMA buffer reserved.
 
-The graph the driver builds, in the order the engine sends it (19 steps with the buffer mapped, 18 without):
+The engine waits for the remote GLINK channel to open. Playback takes 10 steps, plus one to map the buffer at stage 4.
+With `audio-capture=1`, steps 11–18 open the diagnostic capture graph before the optional buffer map:
 
 | # | Step | Opcode | Target |
 |---|---|---|---|
-| 1 | `SpfProbe` | `GPR_OP_APM_GET_SPF_STATE` (0x01000006) | APM |
-| 2 | `SpeakerOpen` | `AR_OP_GRAPH_OPEN` (0x01000002) | APM, subgraph 0x4005 + container + I2S sink module |
+| 1 | `SpfProbe` | `GPR_OP_APM_GET_SPF_STATE` (0x01001021) | APM |
+| 2 | `SpeakerOpen` | `AR_OP_GRAPH_OPEN` (0x01001000) | APM, subgraph 0x4005 + container + I2S sink module |
 | 3 | `PlaybackOpen` | `AR_OP_GRAPH_OPEN` | APM, subgraph 0x4001 + shmem→PCM dec→converter chain |
 | 4 | `SpeakerCfg` | `AR_OP_SET_CFG` | subgraph 0x4005: PCM output format, I2S interface 0x08001019, hw-endpoint media format, (optional TDM parameter) |
 | 5 | `PlaybackCfg` | `AR_OP_SET_CFG` | subgraph 0x4001: PCM output format |
 | 6 | `ShmemCfg` | `AR_OP_SET_CFG` | instance 0x6001 (playback shmem endpoint): media format |
-| 7-8 | `SpeakerPrepare`, `PlaybackPrepare` | `AR_OP_GRAPH_PREPARE` (0x01000005) | subgraphs 0x4005, 0x4001 |
-| 9-10 | `SpeakerStart`, `PlaybackStart` | `AR_OP_GRAPH_START` (0x01000006) | subgraphs 0x4005, 0x4001 |
+| 7-8 | `SpeakerPrepare`, `PlaybackPrepare` | `AR_OP_GRAPH_PREPARE` (0x01001001) | subgraphs 0x4005, 0x4001 |
+| 9-10 | `SpeakerStart`, `PlaybackStart` | `AR_OP_GRAPH_START` (0x01001002) | subgraphs 0x4005, 0x4001 |
 | 11 | `MicOpen` | `AR_OP_GRAPH_OPEN` | APM, subgraph 0x4007 + codec-DMA source module |
 | 12 | `CaptureOpen` | `AR_OP_GRAPH_OPEN` | APM, subgraph 0x4003 + shmem writer chain |
 | 13 | `MicCfg` | `AR_OP_SET_CFG` | subgraph 0x4007: codec-DMA interface 0x08001063, channel mask |
 | 14 | `CaptureCfg` | `AR_OP_SET_CFG` | subgraph 0x4003 |
 | 15-16 | `MicPrepare`, `CapturePrepare` | `AR_OP_GRAPH_PREPARE` | subgraphs 0x4007, 0x4003 |
 | 17-18 | `MicStart`, `CaptureStart` | `AR_OP_GRAPH_START` | subgraphs 0x4007, 0x4003 |
-| 19 | `Map` | `AR_OP_MEM_MAP` (0x01000007) | APM: shared region, one 4 KiB-aligned region |
+| 11 or 19 | `Map` | `AR_OP_MEM_MAP` (0x0100100C) | APM: shared region, one 4 KiB-aligned region |
 
-Each step has a 250 ms deadline and two retries; the third deadline fails the sequence and records
-`Tb710fuAudioErrorTimeout`. A refusal (status ≠ 0 in the basic result) fails at that step and keeps the DSP's status
-in `native_tb710fu_audio_stats[10]`, so `audio=3` bisects by step number alone.
+Graph commands have a 250 ms deadline and up to two retries per step. SPF and the buffer map require their
+dedicated replies. A streaming timeout stops the graph because the DSP may still own the buffer. Refusals
+preserve the DSP status in `native_tb710fu_audio_stats[10]`.
 
 The map command is the shape the DSP's own client builds: the GPR header, then a bare region description
 (`u16 3` shared/8-byte-aligned/4 KiB pool, `u16 1` region, `u32 0` flags, `u64 address`, `u32 bytes`) and the
@@ -211,11 +232,12 @@ The ABI (`Tb710fuAudioAbi.h`):
 - `clientMemoryForType(0)` returns one physically contiguous region of
   `64 (header) + 4 × 4096` bytes; the header (`Tb710fuAudioSharedHeader`, exactly 64 bytes, asserted) carries
   magic/version/sizes and four counters (`produced`, `consumed`, `captured`, `fetched`).
-- Chunks are 4,096 bytes = 512 frames of 4 channels × 16 bit; the DSP side is 32-bit TDM, so the service's fader
-  and the DSP's converter are what bridge 16-bit client audio to the 32-bit slots.
+- Chunks are 4,096 bytes = 1024 frames of 2 channels × 16 bit (21.33 ms at 48 kHz); the DSP side is 32-bit TDM,
+  so the service's fader and the DSP's converter are what bridge 16-bit stereo client audio to the four 32-bit
+  slots. `TB710FU_AUDIO_FRAMES_PER_CHUNK` derives from the client format for exactly this reason.
 - Selectors: 0 `GetStatus` (`Tb710fuAudioStatus` out), 1 `SetVolume` (dB, 0..-96), 2 `SetMute`, 3 `Start`
   (1 playback, 2 capture, 3 both), 4 `Stop`, 5 `CommitPlayback` (chunk index: applies gain, copies into the DSP
-  buffer, sends a WRITE), 6 `FetchCapture`, 7 `GetText` (the last bring-up line, 256 bytes).
+  buffer, sends a WRITE), 6 `FetchCapture` (reserved, returns unsupported), 7 `GetText` (the last bring-up line, 256 bytes).
 
 A CoreAudio HAL plugin is not part of this repository. It would match on the provider class, open the user client,
 `IOConnectCallStructMethod` selectors 0/5/6, and map the shared region through `IOConnectMapMemory64`. The ABI is
@@ -231,17 +253,19 @@ Default `audio=0`: nothing is mapped, nothing is written, no GLINK client is tak
 | `audio-rate` | `48000` | sample rate for both endpoints (8000..192000) |
 | `audio-speaker-bits` | `32` | TDM slot width (16 or 32) |
 | `audio-speaker-channels` | `4` | slots used = amplifiers driven |
+| `audio-capture` | `0` | 1 = open the diagnostic WCD9395 capture graph |
 | `audio-capture-bits` | `16` | capture sample width |
-| `audio-capture-channels` | `2` | DSP capture channels requested (`channel_mask` 0x3 for 2) |
-| `audio-amp-mute` | `0` | 1 = also use the amplifier's own `0x0003` mute word (unverified) |
-| `audio-amp-volume` | `0` | 1 = also use the amplifier's own `0x0004` attenuation field (unverified) |
+| `audio-capture-channels` | `2` | 1 or 2 DSP channels, using mask `0x1` or `0x3` |
+| `audio-amp-mute` | `0` | 1 = also use the amplifier's `SYSCTRL.HMUTE` bit |
+| `audio-amp-volume` | `0` | 1 = also use the amplifier's `SYSCTRL2` attenuation field |
 | `audio-tdm-intf` / `-sd` / `-ws` | `1` / `0` / `1` | I2S interface selectors: secondary / SD0 / internal WS |
 | `audio-tdm-param` | `0` | 1 = also send the unverified TDM parameter `0x0800101A` |
 | `audio-gpr-src` / `audio-gpr-dst` | `3` / `2` | GPR domains (APPS / ADSP) |
 | `audio-acf` | `/private/var/firmware/awinic/aw88461_tb710fu.bin` | ACF path on the Data volume |
+| `audio-pa` | `0xd0000000` | Page-aligned DSP buffer base within the 64 KiB low-DRAM reservation in `board.toml` |
 
-The ACF file must be staged on the Data volume (the firmware is never committed): copy
-`awinic/aw88461_tb710fu.bin` from the stock firmware set to that path, or point `audio-acf=` at it.
+The driver reads the stock ACF from the Data volume first. The boot addon also accepts
+`EFI/UniXNU/firmware/Adsp/aw88461_tb710fu.bin` and `awinic/aw88461_tb710fu.bin`.
 
 ## Bring-up stages and what each proves
 
@@ -257,24 +281,27 @@ addon), validates the container, and replays each channel's 75 pairs in order wi
 **Proves**: the parts accept the vendor tuning. **Does not prove**: audible output — nothing is unmuted, no graph
 exists.
 
-`audio=3` — acquires the `adsp_apps` GLINK client and runs the 19-step sequence. **Proves**: the ADSP's APM accepts
-this board's graph description and starts both endpoints. **Does not prove**: that the DSP's TDM frame matches the
-four amplifiers' expectations, or that the codec and SoundWire host carry microphone samples.
+`audio=3` opens the playback graphs after `adsp_apps` is ready. With `audio-capture=1`, it also attempts the
+DSP capture graphs. A successful sequence establishes that APM accepted the requested graph configuration.
+Playback still requires an audible test. Microphone capture requires the native WCD9395 and SoundWire route,
+a PCM read path, and a recording test.
 
-`audio=4` — maps the contiguous region, sends it to the DSP, and accepts chunks from the user client. **Proves**:
-the path from a HAL-style client to the DSP buffer. Audible playback also needs the TDM output and unmuted
-AW88461 amplifiers. Acoustic capture needs the WCD9395 input route and a SoundWire host port carrying samples.
+`audio=4` starts streaming on a worker after CDC has finished its SMMU takeover. It reuses a verified Stage-1
+identity context for the ADSP stream mappings, then sends the low-DRAM buffer to the DSP. If the routes fail
+verification, audio stays at graph-only stage 3. A successful DMA transfer establishes the path from the HAL
+client to the DSP. Audible playback also needs the TDM output and unmuted amplifiers.
 
 ## What is not verified, and how to settle it
 
 | Open item | How it is settled |
 |---|---|
 | AW88461 wire byte order (address and value MSB-first) | `audio=1`: if all four probes read `0000`/`FFFF` nonsense, flip to LSB-first |
-| `0x0003` bit 15 = HIZ/standby | `audio=2` + `audio-amp-mute=1`: does the speaker go silent and come back |
-| `0x0004` bits 13:8 = 6-bit attenuation, 1.5 dB/step | `audio=2` + `audio-amp-volume=1`: audible level change across `-0..-96 dB` |
+| Amplifier clocks and startup mute | `audio=4`: check the `output enabled` or `remains muted` line for each amplifier after playback starts. `SYSST=0x0020` means `NOCLKS`: the part is fine and the bit clock is missing, so look at the TDM pin mux and the PRM vote before touching the amplifier |
+| TDM pin mux | `audio=1`: each of `gpio121/122/123/124` prints its `GPIO_CFG` before and after; the new value must have function bits 1 and drive bits 3, with bit 9 clear |
 | GPR domains 3→2 | `audio=3`: a wrong domain shows up as `gpr_answers == 0` and every step timing out; override with `audio-gpr-src`/`-dst` |
 | TDM selectors (interface 1, SD 0, WS internal) | `audio=3` answers, but silence means the DSP's I2S module wants different selectors; override with `audio-tdm-intf/-sd/-ws` |
 | The TDM parameter `0x0800101A` | off by default; `audio-tdm-param=1` only after the selectors are confirmed |
+| The PRM clock vote | `audio=3`: `prm bclk request ... rc=0` means it left; a refusal shows up as a PRM completion with a non-zero status. There is no retry, so check the ring's foreign count if playback is still silent |
 | Native microphone routing | With the default two DSP channels, check the codec and SoundWire host port, then record a reference tone on each channel |
 
 `native_tb710fu_audio_stats[]` is the bisect surface: `[0]` stage, `[1]` requested stage, `[2]` amps present,

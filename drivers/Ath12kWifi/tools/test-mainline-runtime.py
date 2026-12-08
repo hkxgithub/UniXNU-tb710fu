@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import shlex
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 root = Path(__file__).resolve().parents[1]
 out = root / "out/mainline-runtime-test"
@@ -53,7 +54,8 @@ def compile(job):
     identity.write_text(json.dumps({'command': command, 'object_sha256': hashlib.sha256(destination.read_bytes()).hexdigest(),
         'dependencies': {str(Path(name).absolute()): hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in names}}) + '\n')
 with ThreadPoolExecutor(8) as pool: list(pool.map(compile, jobs))
-result = subprocess.run([compiler, "-fsanitize=address,undefined", "-Wl,-dead_strip", *[str(p) for _, p, _ in jobs], "-o", str(out / "runtime-test")], capture_output=True, text=True)
+link = ["-Wl,-dead_strip"] if sys.platform == "darwin" else ["-Wl,--gc-sections"]
+result = subprocess.run([compiler, "-fsanitize=address,undefined", *link, *[str(p) for _, p, _ in jobs], "-o", str(out / "runtime-test")], capture_output=True, text=True)
 if result.returncode: raise SystemExit(result.stderr)
 result = subprocess.run([str(out / "runtime-test")], capture_output=True, text=True, timeout=30,
     env={**__import__('os').environ, 'UBSAN_OPTIONS': 'halt_on_error=1'})

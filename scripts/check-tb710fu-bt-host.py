@@ -122,6 +122,30 @@ def strip_comments(text):
     return re.sub(r'//[^\n]*', ' ', text)
 
 
+def mmio_bytecalls(text):
+    """Yield (line, call) for every byte-wise library call that touches a mapped window.
+
+    The rule is about MMIO, not about the C library: copying a tty FIFO, a termios struct or a bdaddr
+    array is ordinary kernel memory and must stay allowed, while walking a register block through
+    memcpy can split a 32-bit access or drain a FIFO twice. A pointer is a window when the call itself
+    maps one (getVirtualAddress()), or when it was assigned from getVirtualAddress() earlier in the
+    file, either directly or through a struct member."""
+    windows = set()
+    for match in re.finditer(r'(\w+)\s*=\s*[^;=]*?getVirtualAddress\s*\(\s*\)', text):
+        windows.add(match.group(1))
+    # gWcn.cmdMap->getVirtualAddress(): the member path is what the call site spells, so keep the
+    # whole path rather than the last identifier.
+    for match in re.finditer(r'([\w.]+)\s*=\s*[^;=]*?getVirtualAddress\s*\(\s*\)', text):
+        windows.add(match.group(1))
+    names = sorted(windows, key=len, reverse=True)
+    base = re.compile(r'\b(?:' + '|'.join(re.escape(n) for n in names) + r')\b') if names else None
+    for match in re.finditer(r'\b(memcpy|memset|bzero|bcopy|memmove)\s*\(([^;]*?)\)\s*;', text):
+        first = match.group(2).split(',')[0]
+        if 'getVirtualAddress' not in first and not (base and base.search(first)):
+            continue
+        yield text.count(chr(10), 0, match.start()) + 1, match.group(0)
+
+
 def stage_hygiene(report):
     """The rules that are cheapest to enforce by reading the text, and most expensive to break on
     hardware: no byte-wise library call may touch a mapped window, a volatile may never be incremented
@@ -135,9 +159,8 @@ def stage_hygiene(report):
         if path.suffix not in ('.c', '.h', '.cpp'):
             continue
         text = path.read_text()
-        for match in re.finditer(r'\b(?:memcpy|memset|bzero|bcopy|memmove)\s*\(', text):
-            line = text.count('\n', 0, match.start()) + 1
-            problems.append(f'{path.name}:{line}: byte-wise library call in the package: {match.group(0)}')
+        for line_no, name, call in mmio_bytecalls(text):
+            problems.append(f'{path.name}:{line_no}: byte-wise library call on a mapped window: {call}')
         for match in re.finditer(r'volatile\s+[A-Za-z_][\w:<>\s]*?\b([A-Za-z_]\w*)\s*(?:\[|;|=)', text):
             volatile_names.add(match.group(1))
         code = strip_comments(text)

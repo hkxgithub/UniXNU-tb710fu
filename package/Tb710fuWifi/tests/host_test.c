@@ -265,15 +265,21 @@ static void testMhiBoot(void)
           TB710FU_WIFI_MHI_FAILED && third.error == TB710FU_WIFI_MHI_ERR_NOT_PBL,
           "passthrough EE refused");
 
-    /* Out-of-range BHI is a layout error, never a read past the mapped block. */
-    struct FakeMhi bad = {0};
-    bad.regs[TB710FU_WIFI_MHI_REGLEN / 4] = 0x100;
-    bad.regs[TB710FU_WIFI_MHI_BHIOFF / 4] = 0x100;
-    bad.regs[TB710FU_WIFI_MHI_BHIEOFF / 4] = 0x200;
-    Tb710fuWifiMhiIo io4 = { &bad, fakeRead, fakeWrite };
+    /* The board places BHI and BHIe after the core block, inside BAR0. */
+    struct FakeMhi layout = {0};
+    layout.regs[TB710FU_WIFI_MHI_REGLEN / 4] = 0x100;
+    layout.regs[TB710FU_WIFI_MHI_BHIOFF / 4] = 0x100;
+    layout.regs[TB710FU_WIFI_MHI_BHIEOFF / 4] = 0x224;
+    Tb710fuWifiMhiIo io4 = { &layout, fakeRead, fakeWrite };
     Tb710fuWifiMhi fourth;
+    CHECK(tb710fu_wifi_mhi_open(&fourth, &io4) == 0, "WCN7850 BHI outside the core block accepted");
+    layout.regs[TB710FU_WIFI_MHI_BHIOFF / 4] = 0x10000u;
     CHECK(tb710fu_wifi_mhi_open(&fourth, &io4) == -1 && fourth.error == TB710FU_WIFI_MHI_ERR_LAYOUT,
-          "BHI outside the register block refused");
+          "BHI outside the BAR0 MHI window refused");
+    layout.regs[TB710FU_WIFI_MHI_BHIOFF / 4] = 0x100u;
+    layout.regs[TB710FU_WIFI_MHI_BHIEOFF / 4] = 0xfffffffcu;
+    CHECK(tb710fu_wifi_mhi_open(&fourth, &io4) == -1 && fourth.error == TB710FU_WIFI_MHI_ERR_LAYOUT,
+          "BHIe offset cannot wrap the BAR0 bounds check");
 }
 
 /* ---- apps-SMMU identity plan ---- */

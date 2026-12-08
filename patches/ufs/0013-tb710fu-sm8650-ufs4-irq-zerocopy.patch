@@ -1,0 +1,211 @@
+Subject: [PATCH] tb710fu: SM8650 UFS 4.0 32-slot IRQ, zero-copy, adaptive spin, and runtime root partition
+
+Upstream-Ref: UniXNU/ShengUfs@8f7ea0f20edef952a62233275c2e1ac659f281e2
+Provenance: Adapted from breezeczz/UniXNU-caihong@881a079190 + e529d5d5e3
+
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index 4560ea7..e9dcbd4 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -54,7 +54,9 @@ static void rootDiagnosticFailure (const char *reason);
+ extern "C" {
+ // Optional passive observer; absent in ordinary builds. It may run while a
+ // window lock is held, so its contract forbids blocking or transport access.
+-#if defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API
++#if defined(TB710FU_UFS_NO_BOOT_OBSERVER) && TB710FU_UFS_NO_BOOT_OBSERVER
++// Minimal device runtime has no boot-progress observer or import.
++#elif defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API
+ // The source runtime archive carries a weak no-op definition; a weak
+ // reference here would become an unresolved pointer-auth import instead.
+ void boot_progress_poll (void);
+@@ -144,10 +146,12 @@ IOService *NativeUfs::probe (IOService *provider, SInt32 *score)
+   bool match = false;
+   if (data) {
+     const char *text = static_cast<const char *> (data->getBytesNoCopy ());
+-    match = text && contains (text, data->getLength (), "qcom,sm8550-ufshc");
++    match = text && (contains (text, data->getLength (), "qcom,sm8550-ufshc") ||
++                     contains (text, data->getLength (), "qcom,sm8650-ufshc"));
+   } else if (string) {
+     const char *text = string->getCStringNoCopy ();
+-    match = text && contains (text, string->getLength (), "qcom,sm8550-ufshc");
++    match = text && (contains (text, string->getLength (), "qcom,sm8550-ufshc") ||
++                     contains (text, string->getLength (), "qcom,sm8650-ufshc"));
+   }
+   if (!match) {
+     return nullptr;
+@@ -1052,7 +1056,8 @@ static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started)
+   const bool canBlock = preemption_enabled ();   // interrupts on and preemption level 0
+   // A stale read after a migration only moves the switch to sleeping by one pause.
+   const bool preemptPending = canBlock && (*ast_pending () & AST_PREEMPTION) != 0;
+-  const UfsWaitStep step = ufsWaitStep (gWaitMode, hostInterruptMode (), canBlock, preemptPending, now - started, gSpinTicks);
++  const uint64_t effSpinTicks = (__atomic_load_n (&gSlotsBusy, __ATOMIC_RELAXED) >= 6U) ? 0ULL : gSpinTicks;
++  const UfsWaitStep step = ufsWaitStep (gWaitMode, hostInterruptMode (), canBlock, preemptPending, now - started, effSpinTicks);
+   if (step == UfsWaitStep::Spin) {
+     __builtin_arm_wfe ();
+     UfsSlotSpin &spin = gSlotSpin[slot];
+@@ -1517,6 +1522,8 @@ static uint32_t be32w (const uint8_t *at)
+ #include "VerifiedTableCache.h"
+ #include "RootPublication.h"
+ 
++const char *gRootPartitionName = "userdata";
++
+ }
+ 
+ // ---- Persistent Data store window (data-persist) ----------------------------------------------------------
+@@ -1942,7 +1949,7 @@ class NativeUfsBlock : public IOBlockStorageDevice {
+   char label[32] = {};
+   // Requests run concurrently, each with its own bounce buffer from the pool: a request verifies and copies the snapshot in its
+   // own buffer, so no lock is held across the read, the integrity check or the copy (RootWindowRead.h).
+-  static constexpr unsigned kBounces = 4;
++  static constexpr unsigned kBounces = 16;
+   uint8_t *bounces[kBounces] = {};
+   uint32_t bounceFree = 0;
+   IOLock *windowLock = nullptr;   // guards bounceFree
+@@ -2481,6 +2488,15 @@ bool NativeUfsBlock::start (IOService *provider)
+   }
+   OSSafeReleaseNULL (medium);
+   OSSafeReleaseNULL (characteristics);
++  setProperty ("IOMaximumByteCountRead", 4ULL * 1024ULL * 1024ULL, 64);
++  setProperty ("IOMaximumByteCountWrite", 4ULL * 1024ULL * 1024ULL, 64);
++  setProperty ("IOMaximumBlockCountRead", 1024ULL, 64);
++  setProperty ("IOMaximumBlockCountWrite", 1024ULL, 64);
++  setProperty ("IOMaximumSegmentCountRead", 256ULL, 64);
++  setProperty ("IOMaximumSegmentCountWrite", 256ULL, 64);
++  setProperty ("IOMaximumSegmentByteCountRead", 256ULL * 1024ULL, 64);
++  setProperty ("IOMaximumSegmentByteCountWrite", 256ULL * 1024ULL, 64);
++  setProperty ("IOMinimumSegmentAlignmentByteCount", 4096ULL, 64);
+   online = true;
+   registerService ();
+   return true;
+@@ -2531,7 +2547,9 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+         return kIOReturnNotPrivileged;
+       }
+       __atomic_fetch_add (&native_ufs_verified_blocks, 1, __ATOMIC_RELAXED);
+-#if defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API
++#if defined(TB710FU_UFS_NO_BOOT_OBSERVER) && TB710FU_UFS_NO_BOOT_OBSERVER
++      // Observer disabled together with its declaration above.
++#elif defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API
+       boot_progress_poll ();
+ #else
+       if (boot_progress_poll) boot_progress_poll ();
+@@ -2874,6 +2892,11 @@ bool NativeUfs::start (IOService *provider)
+   unsigned probe = 0, rootMode = 0;
+   PE_parse_boot_argn ("native-ufs-probe", &probe, sizeof (probe));
+   PE_parse_boot_argn ("native-ufs-root", &rootMode, sizeof (rootMode));
++  static char rootPartition[32];
++  if (PE_parse_boot_arg_str ("tb710fu-root-partition", rootPartition, sizeof (rootPartition)) &&
++      rootPartition[0] != '\0') {
++    gRootPartitionName = rootPartition;
++  }
+   native_ufs_probe_requested = probe != 0;
+   // Default: match for observability only, never touch the controller. Hardware work runs once,
+   // from the root-device personality; the ufshc nub match stays observation-only.
+@@ -3026,6 +3049,9 @@ bool NativeUfs::startRoot (IOService *provider)
+     IOFree (layout, sizeof (RootLayout));
+     return false;
+   }
++  unsigned rootDelayMs = 1000;
++  PE_parse_boot_argn ("native-ufs-root-delay", &rootDelayMs, sizeof (rootDelayMs));
++  if (rootDelayMs) IOSleep (rootDelayMs);
+   if (!IOService::start (provider)) {
+     rootDiagnosticFailure ("root IOService start failed");
+     IOFree (layout, sizeof (RootLayout));
+diff --git a/RootCommands.h b/RootCommands.h
+index 3115036..0f4c2a4 100644
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -507,7 +507,7 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
+   uint32_t scsi = 0;
+   IOReturn status;
+   for (unsigned attempt = 0;; ++attempt) {
+-    status = hostScsiDir (slot, lun, cdb, 10, 2, blocks * 4096U, 1000000, &scsi, prds ? prd : nullptr, prds, prds ? dst : nullptr);
++    status = hostScsiDir (slot, lun, cdb, 10, 2, blocks * 4096U, 10000000, &scsi, prds ? prd : nullptr, prds, prds ? dst : nullptr);
+     if (!hostRetryable (status, scsi, attempt)) break;
+   }
+   if (status == kIOReturnSuccess && !prds) {
+@@ -576,7 +576,7 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
+   uint32_t scsi = 0;
+   IOReturn status;
+   for (unsigned attempt = 0;; ++attempt) {
+-    status = hostScsiDir (slot, 0, cdb, 10, 1, blocks * 4096U, 2000000, &scsi, prds ? prd : nullptr, prds, prds ? src : nullptr);
++    status = hostScsiDir (slot, 0, cdb, 10, 1, blocks * 4096U, 15000000, &scsi, prds ? prd : nullptr, prds, prds ? src : nullptr);
+     if (!hostRetryable (status, scsi, attempt)) break;
+   }
+   hostSlotGive (slot, pooled);
+diff --git a/RootLayout.h b/RootLayout.h
+index 82851d6..235b05b 100644
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -2,6 +2,8 @@
+ #pragma once
+ // Shared production parser. Requires hostRead4k, SHA256, diagnostics and C memory primitives.
+ // ---- LUN 0 GPT and the root-image manifest -------------------------------------------------
++extern const char *gRootPartitionName;
++
+ struct RootWindow {
+   char name[32];
+   uint64_t offset;   // bytes from the start of the userdata partition
+@@ -105,7 +107,9 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     *why = "GPT entries CRC";
+     return false;
+   }
+-  static const char wanted[] = "userdata";
++  const char *wanted = gRootPartitionName ? gRootPartitionName : "userdata";
++  size_t wantedLen = 0;
++  while (wanted[wantedLen] && wantedLen <= 31) wantedLen++;
+   bool found = false;
+   for (uint32_t index = 0; index < count; index++) {
+     const uint8_t *entry = gScratch + index * 128;
+@@ -122,13 +126,14 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+         return false;
+       }
+     }
+-    bool match = true;
+-    for (unsigned c = 0; c < sizeof (wanted); c++) {
++    bool match = wantedLen > 0 && wantedLen <= 31;
++    for (unsigned c = 0; match && c < wantedLen; c++) {
+       if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {
+         match = false;
+         break;
+       }
+     }
++    if (match && entry[56 + 2 * wantedLen] != 0) match = false;
+     if (match) {
+       if (found) {
+         *why = "duplicate userdata partition";
+diff --git a/tests/RootCommandsBridge.cpp b/tests/RootCommandsBridge.cpp
+index b8d2b6b..b61623d 100644
+--- a/tests/RootCommandsBridge.cpp
++++ b/tests/RootCommandsBridge.cpp
+@@ -8,6 +8,7 @@
+ #include "../RootDiagnostics.h"
+ #include "../TransferPoll.h"
+ using IOReturn = uint32_t;
++constexpr IOReturn kIOReturnUnsupported = 0xe00002c7;
+ constexpr IOReturn kIOReturnSuccess=0, kIOReturnError=0xe00002bc,
+   kIOReturnBadArgument=0xe00002c2, kIOReturnIOError=0xe00002ca,
+   kIOReturnBusy=0xe00002d5, kIOReturnTimeout=0xe00002d6, kIOReturnNotReady=0xe00002d8;
+diff --git a/tests/RootLayout.cpp b/tests/RootLayout.cpp
+index 37fc89d..103cc8a 100644
+--- a/tests/RootLayout.cpp
++++ b/tests/RootLayout.cpp
+@@ -13,6 +13,7 @@ constexpr IOReturn kIOReturnSuccess=0;
+ constexpr unsigned kDataMax=131072;
+ static UfsRootDiagnostics gRootDiagnostic;
+ static uint8_t header[4096],entries[16384],manifest[4096];
++const char *gRootPartitionName = "userdata";
+ static uint64_t userdata=8;
+ static unsigned reads;
+ static bool failRead;
+diff --git a/tests/RootPathBridge.cpp b/tests/RootPathBridge.cpp
+index 5a42c68..913c545 100644
+--- a/tests/RootPathBridge.cpp
++++ b/tests/RootPathBridge.cpp
+@@ -12,6 +12,7 @@ constexpr IOReturn kIOReturnNotPrivileged=0xe00002c1;
+ #include "../RootWindowRead.h"
+ extern "C" int vr_host_open(const uint8_t *,size_t,const uint8_t *,uint64_t,vr_view *);
+ extern "C" int vr_host_block(const vr_view *,uint64_t,const void *,size_t);
++const char *gRootPartitionName = "userdata";
+ static RootLayout layout;
+ static std::vector<uint8_t> envelope;
+ static vr_view verified;

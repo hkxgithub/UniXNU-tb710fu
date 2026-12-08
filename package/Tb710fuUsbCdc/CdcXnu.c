@@ -53,8 +53,18 @@ extern int tb710fu_shell_cat(const char *path)
     __attribute__((weak_import));
 extern int tb710fu_shell_stat(const char *path)
     __attribute__((weak_import));
+/* Last 8 KiB of a file: the daemon logs that explain a decision run to
+ * megabytes and only their tail carries the newest ones. */
+extern int tb710fu_shell_tail(const char *args)
+    __attribute__((weak_import));
+/* Per-thread CPU accounting: "ps" prints a thread count but never says which
+ * thread burned the time. */
+extern int tb710fu_shell_threads(const char *args)
+    __attribute__((weak_import));
 /* IOKit side: Macos27Services.cpp owns the registry plane. */
 extern void tb710fu_ioreg_dump(const char *filter)
+    __attribute__((weak_import));
+extern void tb710fu_iris_inspect_smmu(uintptr_t base, void (*log)(const char *, ...))
     __attribute__((weak_import));
 /* Display bring-up lives in the GopDisplay archive. It never runs on the poll
  * thread: the worker spawns a separate thread for it only once the host has
@@ -71,6 +81,14 @@ extern void tb710fu_a750_start(void)
 extern void tb710fu_a750_report(void)
     __attribute__((weak_import));
 extern void tb710fu_backlight_report(void)
+    __attribute__((weak_import));
+extern void tb710fu_battery_report(void)
+    __attribute__((weak_import));
+extern void tb710fu_adsp_report(void)
+    __attribute__((weak_import));
+extern void tb710fu_audio_report(void)
+    __attribute__((weak_import));
+extern unsigned armcpu_stats_row(unsigned index, char *row, unsigned size)
     __attribute__((weak_import));
 extern void tb710fu_wifi_cdc_command(const char *arg)
     __attribute__((weak_import));
@@ -97,6 +115,8 @@ extern void tb710fu_input_report(void)
     __attribute__((weak_import));
 extern void tb710fu_input_type(const char *text)
     __attribute__((weak_import));
+extern void tb710fu_cpufreq_report(void)
+    __attribute__((weak_import));
 extern volatile uint32_t armcpu_gic_ready;
 extern volatile uint64_t armcpu_timer_interrupts;
 extern kern_return_t armcpu_spi_attach(uint32_t intid, bool edge,
@@ -118,13 +138,19 @@ vm_offset_t tb710fu_cdc_smmu_va(void)
     return gCdc.smmu;
 }
 static unsigned gAttempted;
+static unsigned gSmmuSettled;
 static unsigned gSleepChannel;
+/* Standalone CDC builds can run without Macos27Services. */
+extern IOLock *tb710fu_rpmh_tcs2_lock(void) __attribute__((weak_import));
+extern uint32_t tb710fu_rpmh_irq_update(uintptr_t, uint32_t, uint32_t) __attribute__((weak_import));
 static IOLock *gCdcTcsLock;
 static char gRxLine[192];
 static char gRxArg[160];
 static unsigned gRxLen;
 /* Pending verb: 1=edl, 2=reboot, 3=bootloader, 4=recovery, 5=ps,
- * 6=help, 7=ls, 8=cat, 9=stat, 10=ioreg, 11=disp, 12=frame, 13=gpu. */
+ * 6=help, 7=ls, 8=cat, 9=stat, 10=ioreg, 11=disp, 12=frame, 13=gpu,
+ * 14=bl, 15=input, 16=wifi, 17=type, 18=cpu, 19=tail, 20=power, 21=cores,
+ * 22=threads, 23=iris. */
 static unsigned gPendingCmd;
 
 static const char *gStage;
@@ -234,17 +260,17 @@ static int cdc_rpmh_issue(struct tb710fu_cdc_xnu *x,
     return 1;
 }
 
-static int cdc_tcs_lock(void)
+static IOLock *cdc_tcs_lock(void)
 {
-    if (!gCdcTcsLock) gCdcTcsLock = IOLockAlloc();
-    if (!gCdcTcsLock) return 0;
-    IOLockLock(gCdcTcsLock);
-    return 1;
-}
-
-static void cdc_tcs_unlock(void)
-{
-    if (gCdcTcsLock) IOLockUnlock(gCdcTcsLock);
+    IOLock *lock;
+    if (tb710fu_rpmh_tcs2_lock) {
+        lock = tb710fu_rpmh_tcs2_lock();
+    } else {
+        if (!gCdcTcsLock) gCdcTcsLock = IOLockAlloc();
+        lock = gCdcTcsLock;
+    }
+    if (lock) IOLockLock(lock);
+    return lock;
 }
 
 static uint64_t cdc_bcm_div(uint64_t numerator, uint64_t denominator)
@@ -338,17 +364,17 @@ static int cdc_power_rails(struct tb710fu_cdc_xnu *x)
     const struct tb710fu_cdc_rsc_layout layout =
         tb710fu_cdc_rsc_layout(cdc_read(x->rsc, 0));
     int ok = layout.tcs_stride != 0;
-    int tcs_locked = 0;
-    if (ok) {
-        tcs_locked = cdc_tcs_lock();
-        if (!tcs_locked) ok = 0;
-    }
+    IOLock *tcs_lock = ok ? cdc_tcs_lock() : NULL;
+    if (!tcs_lock) ok = 0;
     if (ok) {
         // TCS 2 is shared with the board's other RPMh clients. The active
         // completion IRQ must be enabled before the first request.
         cdc_step("rpmh-irq", "rpmh-irq");
         const unsigned irq_offset = 0xd00u + layout.irq_enable;
-        cdc_write(x->rsc, irq_offset, cdc_read(x->rsc, irq_offset) | (1u << 2));
+        if (tb710fu_rpmh_irq_update)
+            ok = tb710fu_rpmh_irq_update(x->rsc + irq_offset, 1u << 2, 1u << 2) != UINT32_MAX;
+        else
+            cdc_write(x->rsc, irq_offset, cdc_read(x->rsc, irq_offset) | (1u << 2));
     }
 
     for (unsigned i = 0; i < TB710FU_CDC_PHY_RAIL_COUNT && ok; ++i) {
@@ -395,7 +421,16 @@ static int cdc_power_rails(struct tb710fu_cdc_xnu *x)
                             4u, 4u, 1, 4u)) ok = 0;
     if (ok && !cdc_bcm_vote(x, &layout, db, "MC0", 240000u, 700000u,
                             4u, 4u, 0, 8u)) ok = 0;
-    if (tcs_locked) cdc_tcs_unlock();
+    if (tcs_lock) {
+        // Clear TCS 2 IRQ enable after one-time USB rail bring-up so the shared
+        // APPS RSC SPI 5 line is not left armed for subsequent polling voters.
+        const unsigned irq_offset = 0xd00u + layout.irq_enable;
+        if (tb710fu_rpmh_irq_update)
+            (void)tb710fu_rpmh_irq_update(x->rsc + irq_offset, 1u << 2, 0u);
+        else
+            cdc_write(x->rsc, irq_offset, cdc_read(x->rsc, irq_offset) & ~(1u << 2));
+        IOLockUnlock(tcs_lock);
+    }
     IOFreeData(db, TB710FU_USB_CMD_DB_BYTES);
     if (!ok) {
         cdc_refuse("rpmh-vote");
@@ -695,6 +730,7 @@ static void cdc_commit_log(void *context, uint64_t end)
  *   cat <path> -> up to 4096 bytes of a regular file
  *   stat <path>-> size, mode, uid, gid, type of a path
  *   ioreg <s>  -> IORegistry services whose name or class contains <s>
+ *   threads <pid> -> per-thread user/system time, run state and wait hint
  * The read-only verbs never touch the reset path: they answer on COM5 and fall
  * back to the poll loop exactly like ps, so a typo cannot reboot the board.
  * Only the first token is case-folded; everything after it keeps its case,
@@ -715,7 +751,8 @@ static unsigned cdc_verb(const char *verb)
     static const char *const names[] = {
         NULL, "edl", "reboot", "bootloader", "recovery", "ps",
         "help", "ls", "cat", "stat", "ioreg", "disp", "frame", "gpu",
-        "bl", "input", "wifi", "type"
+        "bl", "input", "wifi", "type", "cpu", "tail", "power", "cores",
+        "threads", "iris"
     };
     for (unsigned id = 1u; id < sizeof(names) / sizeof(names[0]); ++id) {
         const char *name = names[id];
@@ -892,14 +929,19 @@ static void cdc_shell_help(void)
     cdc_log("TB710FU SHELL:   help            this text\n");
     cdc_log("TB710FU SHELL:   ls <path>       list a directory (VFS readdir)\n");
     cdc_log("TB710FU SHELL:   cat <path>      first 4096 bytes of a file\n");
+    cdc_log("TB710FU SHELL:   tail <path> [n] last 8192 bytes of a file\n");
     cdc_log("TB710FU SHELL:   stat <path>     size/mode/uid/gid/type\n");
     cdc_log("TB710FU SHELL:   ioreg <text>    IORegistry services matching text\n");
     cdc_log("TB710FU SHELL:   ps              dump BSD processes\n");
     cdc_log("TB710FU SHELL:   disp            GopDisplay clients/frames/swap summary\n");
     cdc_log("TB710FU SHELL:   frame           GOP capture: arm, status, read <id> <src|dst> <row>\n");
     cdc_log("TB710FU SHELL:   gpu             GPU submission and completion counters\n");
+    cdc_log("TB710FU SHELL:   iris            Inspect Iris Apps SMMU routes\n");
     cdc_log("TB710FU SHELL:   bl [off|on|N]   SY7758 backlight status or control\n");
     cdc_log("TB710FU SHELL:   input           Touchscreen and PMIC keys status\n");
+    cdc_log("TB710FU SHELL:   power           measured battery and USB input power\n");
+    cdc_log("TB710FU SHELL:   cores           CPU idle, timer and scheduler counters\n");
+    cdc_log("TB710FU SHELL:   threads <pid>   per-thread user/system time and wait state\n");
     cdc_log("TB710FU SHELL:   edl             3 s hands-free EDL reset\n");
     cdc_log("TB710FU SHELL:   reboot          PSCI SYSTEM_RESET\n");
     cdc_log("TB710FU SHELL:   bootloader      reboot into the bootloader\n");
@@ -991,6 +1033,53 @@ static void cdc_exec_pending_cmd(void)
         cdc_log("TB710FU CDC: cmd=type\n");
         if (tb710fu_input_type) tb710fu_input_type(arg);
         else cdc_log("TB710FU SHELL: type unavailable\n");
+        return;
+    } else if (cmd == 18u) {
+        cdc_log("TB710FU CDC: cmd=cpu\n");
+        if (tb710fu_cpufreq_report) tb710fu_cpufreq_report();
+        else cdc_log("TB710FU SHELL: cpu unavailable\n");
+        return;
+    } else if (cmd == 19u) {
+        if (!tb710fu_shell_tail) { cdc_log("TB710FU SHELL: tail unavailable\n"); return; }
+        const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
+        if (!arg) { cdc_log("TB710FU SHELL: tail needs a path\n"); return; }
+        cdc_log("TB710FU SHELL: tail begin %s\n", arg);
+        (void)tb710fu_shell_tail(arg);
+        cdc_log("TB710FU SHELL: tail end\n");
+        return;
+    } else if (cmd == 20u) {
+        if (tb710fu_battery_report) tb710fu_battery_report();
+        else cdc_log("TB710FU SHELL: power unavailable\n");
+        if (tb710fu_adsp_report) tb710fu_adsp_report();
+        if (tb710fu_audio_report) tb710fu_audio_report();
+        return;
+    } else if (cmd == 21u) {
+        if (!armcpu_stats_row) {
+            cdc_log("TB710FU SHELL: cores unavailable\n");
+            return;
+        }
+        char row[384];
+        for (unsigned i = 0; i < 33; ++i) {
+            const unsigned length = armcpu_stats_row(i, row, sizeof(row));
+            if (!length || length >= sizeof(row)) break;
+            row[length] = '\n';
+            tb710fu_cdc_log_tap_append(row, length + 1);
+        }
+        return;
+    } else if (cmd == 22u) {
+        if (!tb710fu_shell_threads) {
+            cdc_log("TB710FU SHELL: threads unavailable\n");
+            return;
+        }
+        const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
+        if (!arg) { cdc_log("TB710FU SHELL: threads needs a pid\n"); return; }
+        (void)tb710fu_shell_threads(arg);
+        return;
+    } else if (cmd == 23u) {
+        if (tb710fu_iris_inspect_smmu && gCdc.smmu)
+            tb710fu_iris_inspect_smmu(gCdc.smmu, cdc_log);
+        else
+            cdc_log("TB710FU SHELL: iris unavailable\n");
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
@@ -1705,6 +1794,7 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
     }
     cdc_log("TB710FU CDC: image %s\n", TB710FU_CDC_IMAGE);
     const int ready = cdc_prepare(&gCdc);
+    __atomic_store_n(&gSmmuSettled, 1u, __ATOMIC_RELEASE);
     cdc_log("TB710FU CDC: stage=%s failure=%s\n", gStage,
            gReport.failure ? gReport.failure : "-");
     cdc_log("TB710FU CDC: gcc bcr=%08x gdscr=%08x sts=%08x m=%08x s=%08x "
@@ -1953,6 +2043,7 @@ void tb710fu_cdc_start(void)
     if (kr != KERN_SUCCESS) {
         cdc_checkpoint("cdcnothr");
         cdc_log("TB710FU CDC: worker creation failed kr=%d\n", kr);
+        __atomic_store_n(&gSmmuSettled, 1u, __ATOMIC_RELEASE);
         return;
     }
     thread_deallocate(worker);
@@ -1976,6 +2067,11 @@ int tb710fu_cdc_owns_display(void)
     int enabled = 0;
     if (!PE_parse_boot_argn("tb710fu-cdc", &enabled, sizeof(enabled)) || !enabled) return 0;
     return enabled == 1 ? 1 : 0;
+}
+
+int tb710fu_cdc_smmu_settled(void)
+{
+    return !tb710fu_cdc_owns_display() || __atomic_load_n(&gSmmuSettled, __ATOMIC_ACQUIRE);
 }
 
 /*

@@ -1,0 +1,93 @@
+SPDX-License-Identifier: BSD-3-Clause-Clear
+Source base: Linux stable v7.0.14 (458c6079fc1d41d564c37679c8ace02cd83ee817)
+Changes derived from the station-vdev fixes referenced by the original adaptation:
+  Birk Skyum, https://lore.kernel.org/all/20261020213505.31624-1-birk.skyum@pm.me/
+  Christopher Griffin, https://lore.kernel.org/all/20261111-ath12k-sta-vdev-start-once-v1-1-a01ed78d5460@gmail.com/
+
+--- a/core.h
++++ b/core.h
+@@ -321,6 +321,8 @@
+ 
+ 	bool is_created;
+ 	bool is_started;
++	/* vdev is running in firmware and counted in ar->num_started_vdevs */
++	bool vdev_started;
+ 	bool is_up;
+ 	u8 bssid[ETH_ALEN];
+ 	struct cfg80211_bitrate_mask bitrate_mask;
+--- a/mac.c
++++ b/mac.c
+@@ -1549,9 +1549,12 @@
+ 		goto err;
+ 	}
+ 
+-	WARN_ON(ar->num_started_vdevs == 0);
+-
+-	ar->num_started_vdevs--;
++	if (arvif->vdev_started) {
++		arvif->vdev_started = false;
++		WARN_ON(ar->num_started_vdevs == 0);
++		ar->num_started_vdevs--;
++	}
++
+ 	ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "vdev %pM stopped, vdev_id %d\n",
+ 		   ahvif->vif->addr, arvif->vdev_id);
+ 
+@@ -10453,6 +10456,7 @@
+ 	ath12k_wmi_vdev_delete(ar, arvif->vdev_id);
+ 	ar->num_created_vdevs--;
+ 	arvif->is_created = false;
++	arvif->vdev_started = false;
+ 	arvif->ar = NULL;
+ 	ar->allocated_vdev_map &= ~(1LL << arvif->vdev_id);
+ 	ab->free_vdev_map |= 1LL << arvif->vdev_id;
+@@ -10773,6 +10777,7 @@
+ 
+ 	/* TODO: recal traffic pause state based on the available vdevs */
+ 	arvif->is_created = false;
++	arvif->vdev_started = false;
+ 	arvif->ar = NULL;
+ 
+ 	return ret;
+@@ -11251,7 +11256,8 @@
+ 						   &arvif->reg_tpc_info);
+ 	}
+ 
+-	ar->num_started_vdevs++;
++	if (!restart)
++		ar->num_started_vdevs++;
+ 	ath12k_dbg(ab, ATH12K_DBG_MAC,  "vdev %pM started, vdev_id %d\n",
+ 		   ahvif->vif->addr, arvif->vdev_id);
+ 
+@@ -11282,7 +11288,30 @@
+ static int ath12k_mac_vdev_start(struct ath12k_link_vif *arvif,
+ 				 struct ieee80211_chanctx_conf *ctx)
+ {
+-	return ath12k_mac_vdev_start_restart(arvif, ctx, false);
++	int ret;
++
++	/* A station vdev is stopped when its BSS peer is removed, not when
++	 * its channel context is unassigned. If mac80211 moves the station
++	 * to another channel context while the peer exists, the vdev is
++	 * still running here: stop it before starting it again, so that
++	 * firmware does not get a second start and the vdev is counted once.
++	 */
++	if (arvif->vdev_started) {
++		ath12k_dbg(arvif->ar->ab, ATH12K_DBG_MAC,
++			   "vdev %d still running, stopping it before start\n",
++			   arvif->vdev_id);
++		ret = ath12k_mac_vdev_stop(arvif);
++		if (ret)
++			return ret;
++	}
++
++	ret = ath12k_mac_vdev_start_restart(arvif, ctx, false);
++	if (ret)
++		return ret;
++
++	arvif->vdev_started = true;
++
++	return 0;
+ }
+ 
+ static int ath12k_mac_vdev_restart(struct ath12k_link_vif *arvif,

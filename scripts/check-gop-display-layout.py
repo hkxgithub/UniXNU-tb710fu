@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host checks for plane-base bounds and generated scanout use."""
+"""Host checks for plane bounds, vblank timing and generated scanout use."""
 import importlib.util
 from pathlib import Path
 import shutil
@@ -26,6 +26,23 @@ def check_generated_display():
     transformed = load_generator().transform_display(UPSTREAM)
     required = (
         '#include "GopDisplayLayout.h"',
+        '#include "GopDisplayTiming.h"',
+        'tb710fu_vsync_tick(now,edge,vsyncInterval,lastVsync,&vsyncNext)',
+        'native_legacy_vsync_notify(this,stamp,continuous-(now-stamp),vsyncInterval)',
+        'if(latchRequest && latchTimer && mdp && tbDirectLatchReady())',
+        'if(mdp[tbDirectCtlFlush[c]/4u]&tbDirectFlushMask)return false;',
+        'mdp[0x350acu/4u]==tbFlipFrame[0] || mdp[0x360acu/4u]==tbFlipFrame[1]',
+        'tbEnsureDirectCoherent(slot,planeOffset,planeBytes);',
+        'native_legacy_pages_uncached(directPages,count)',
+        'bool finfoSupportIOSharedQueue() override {return false;}',
+        '"Presentation_time","Presentation_delta","Requested_presentation"',
+        'native_legacy_relbufinfo_notify_dispatch(this,swapID,absTs,absTs)',
+        'tb710fu_period_observe(&periodEst,latchNow,lastConfirmedLatchAbs,vsyncInterval)',
+        'native_adreno_surface_fence(slot->physical,slot->midPhysical,slot->lastPhysical,&sfi)',
+        'native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf)',
+        'if(gopDirectPipeline)tryStageNext();',
+        'if(stagedReady)flipStagedNow();',
+        't[6]=(uint8_t)(0x80u|aspect);',
         'native_legacy_surface_base_offset(surface)',
         'sourceAddress+sourceOffset',
         'sourceBytes,sourceStride,width,height',
@@ -34,18 +51,18 @@ def check_generated_display():
     )
     missing = [marker for marker in required if marker not in transformed]
     if missing:
-        raise SystemExit('generated scanout omits plane-base handling: ' + ', '.join(missing))
+        raise SystemExit('generated scanout omits: ' + ', '.join(missing))
     ordered_hooks = (
         'const void *sourcePixels=(const void *)(sourceAddress+sourceOffset);',
-        'flush_dcache64((addr64_t)source->getVirtualAddress(),',
+        'flush_dcache64((addr64_t)sourcePixels,(unsigned)sourceBytes,false);',
         'const uint64_t sampleFrame=native_legacy_gop_sample_begin(',
         'const bool captureFrame=native_legacy_gop_frame_begin(',
-        'if(!native_legacy_copy_pixels(',
+        'if(!native_legacy_copy_scanout(',
         'if(captureFrame)native_legacy_gop_frame_abort();',
         '__asm__ volatile("dsb sy"',
         'if(sampleFrame)native_legacy_gop_sample_end(',
         'if(captureFrame)native_legacy_gop_frame_end(',
-        'OSSafeReleaseNULL(source);transferred=true;countFormat(8);',
+        'finishTransfer(request,false,mach_absolute_time());',
     )
     index = 0
     for hook in ordered_hooks:
@@ -54,8 +71,27 @@ def check_generated_display():
             break
         index += len(hook)
     if index == -1:
-        raise SystemExit('pixel observation must surround the CPU copy and finish before the mappings are released')
-    return len(required) + 1
+        raise SystemExit('pixel observation must surround the CPU copy and finish before the swap retires')
+
+    direct_order = (
+        'const bool directScanout=',
+        '!directScanout && !native_legacy_prepare_scanout()',
+        'if(directScanout) {',
+        'const int slot=directSlot(surface,memory);',
+        'if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr)) {transferred=true;return;}',
+        'flip(planeIova,uint32_t(sourceStride))',
+    )
+    index = 0
+    for marker in direct_order:
+        position = transformed.find(marker, index)
+        if position < 0:
+            raise SystemExit('direct scanout must check the fence before flipping')
+        index = position + len(marker)
+    direct_start = transformed.find('if(directScanout) {')
+    flip_pos = transformed.find('flip(planeIova,uint32_t(sourceStride))', direct_start)
+    if 'native_legacy_prepare_scanout()' in transformed[direct_start:flip_pos]:
+        raise SystemExit('direct scanout must not busy-spin in native_legacy_prepare_scanout before flip')
+    return len(required) + 2
 
 
 def main():

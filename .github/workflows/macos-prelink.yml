@@ -41,6 +41,8 @@ jobs:
           set -euo pipefail
           [[ "$NATIVE_RUN_ID" =~ ^[0-9]+$ ]]
           python3 tools/ci_kernel.py reuse-prelink --native-run "$NATIVE_RUN_ID"
+      - name: Build TB710FU CoreAudio HAL speaker plugin
+        run: python3 scripts/build-tb710fu-audio-hal.py .work/artifacts/audio-hal arm64e-apple-macos15.0
       - name: Collect prelink reports
         if: always()
         run: python3 tools/ci_kernel.py collect

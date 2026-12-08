@@ -363,8 +363,8 @@ static void testGeniProbe(void)
     CHECK_EQ(gFake.reg[TB_GENI_TX_PACK_1 / 4], (0x20eu | (0x30fu << 10)));
     CHECK_EQ(gFake.reg[TB_GENI_RX_PACK_0 / 4], (0x0eu | (0x10eu << 10)));
     CHECK_EQ(gFake.reg[TB_GENI_BYTE_GRAN / 4], 0u);
-    CHECK_EQ(gFake.reg[TB_UART_TX_WORD_LEN / 4], 10u);
-    CHECK_EQ(gFake.reg[TB_UART_RX_WORD_LEN / 4], 10u);
+    CHECK_EQ(gFake.reg[TB_UART_TX_WORD_LEN / 4], 8u);
+    CHECK_EQ(gFake.reg[TB_UART_RX_WORD_LEN / 4], 8u);
     CHECK_EQ(gFake.reg[TB_UART_RX_STALE_CNT / 4], 160u);
     CHECK_EQ(gFake.reg[TB_GENI_RX_RFR_WATERMARK / 4], 14u); /* rx_depth - 2 */
     CHECK_EQ(gFake.reg[TB_UART_TX_TRANS_CFG / 4] & TB_UART_CTS_MASK, TB_UART_CTS_MASK);
@@ -433,7 +433,7 @@ static void testGeniWriteRead(void)
     CHECK(memcmp(got, gFake.rx, 7) == 0);
     CHECK_EQ(got[6], 0x77u);
 
-    /* A buffer smaller than the FIFO reports the overflow instead of silently dropping. */
+    /* A bounded read leaves whole FIFO words queued, including the partial tail. */
     resetFake(&gFake);
     CHECK_EQ(tb_bt_geni_probe(&geni, &kFakeOps), TB_BT_GENI_OK);
     geni.baud = TB_BT_INIT_SPEED;
@@ -441,12 +441,20 @@ static void testGeniWriteRead(void)
     geni.clk_div = 4u;
     CHECK_EQ(tb_bt_geni_set_rate(&geni, TB_BT_INIT_SPEED, 7372800u, 4u), TB_BT_GENI_OK);
     CHECK_EQ(tb_bt_geni_config(&geni), TB_BT_GENI_OK);
-    memset(gFake.rx, 0xab, 20u);
-    gFake.rx_bytes = 20u;
-    uint8_t small[8];
+    for (unsigned i = 0; i < 19u; ++i) gFake.rx[i] = (uint8_t)i;
+    gFake.rx_bytes = 19u;
+    gFake.rx_last_burst = true;
+    uint8_t small[9];
     have = 0;
-    CHECK_EQ(tb_bt_geni_read(&geni, small, sizeof small, &have), TB_BT_GENI_OVERFLOW);
+    CHECK_EQ(tb_bt_geni_read(&geni, small, sizeof small, &have), TB_BT_GENI_OK);
     CHECK_EQ(have, 8u);
+    CHECK(memcmp(small, gFake.rx, have) == 0);
+    CHECK_EQ(tb_bt_geni_read(&geni, small, sizeof small, &have), TB_BT_GENI_OK);
+    CHECK_EQ(have, 8u);
+    CHECK(memcmp(small, gFake.rx + 8u, have) == 0);
+    CHECK_EQ(tb_bt_geni_read(&geni, small, sizeof small, &have), TB_BT_GENI_OK);
+    CHECK_EQ(have, 3u);
+    CHECK(memcmp(small, gFake.rx + 16u, have) == 0);
 
     /* Flow control: masking CTS writes the manual RFR and sets the mask; releasing clears both. */
     CHECK_EQ(tb_bt_geni_set_flow(&geni, false), TB_BT_GENI_OK);
@@ -964,7 +972,7 @@ static void testPowerSequence(void)
      * step with tb_bt_power_configure_pins() + tb_bt_power_on(). Pin the expected length here: if
      * someone adds another register write, this fails at compile time instead of silently
      * shifting every index after it. */
-    enum { kExpectedPowerWrites = 12 };
+    enum { kExpectedPowerWrites = 10 };
     _Static_assert(kExpectedPowerWrites <= (int)(sizeof ((struct PowerFake *)0)->values /
                                                   sizeof ((struct PowerFake *)0)->values[0]),
                    "PowerFake.values is too small for the power-on write sequence");
@@ -974,18 +982,19 @@ static void testPowerSequence(void)
     memset(fake, 0, sizeof *fake);
     TbBtPowerState state;
     memset(&state, 0, sizeof state);
+    /* Start with WLAN_EN high to model a shared module with Wi-Fi online. */
+    const uint32_t wlanIo = TB_BT_TLMM_IO(TB_BT_WLAN_EN_GPIO);
+    const uint32_t wlanCtl = TB_BT_TLMM_CTL(TB_BT_WLAN_EN_GPIO);
+    const uint32_t enable = 1u << TB_BT_TLMM_IO_OUT_BIT;
+    fake->words[wlanIo / 4u] = enable;
+    fake->words[wlanCtl / 4u] = (7u << 6) | (1u << 9) | 3u;
     CHECK_EQ(tb_bt_power_on(&kPowerIo, NULL, &state), 0);
-    /* Electrical order: WLAN_EN IO low + CTL (output enable), BT_EN IO low, CTL (output enable)
-     * for BT_EN, SW_CTRL input, four UART pins, then WLAN_EN IO high, BT_EN IO low again,
-     * 50 ms, IO high, 50 ms. */
+    /* Configure BT_EN, SW_CTRL and four UART pins, assert WLAN_EN, then pulse BT_EN. */
     CHECK_EQ(fake->order_len, (uint32_t)kExpectedPowerWrites);
-    CHECK_EQ(fake->order[0], TB_BT_TLMM_IO(TB_BT_WLAN_EN_GPIO));
-    CHECK_EQ(fake->order[1], TB_BT_TLMM_CTL(TB_BT_WLAN_EN_GPIO));
-    CHECK_EQ(fake->order[2], TB_BT_TLMM_IO(TB_BT_BT_EN_GPIO));
-    CHECK_EQ(fake->order[3], TB_BT_TLMM_CTL(TB_BT_BT_EN_GPIO));
-    CHECK_EQ(fake->order[4], TB_BT_TLMM_CTL(TB_BT_SW_CTRL_GPIO));
-    /* WLAN_EN is an active-high enable, drive 16 mA, pull-up - cnss_wlan_en_active in the ADT. */
-    CHECK_EQ(fake->words[TB_BT_TLMM_CTL(TB_BT_WLAN_EN_GPIO) / 4u], (7u << 6) | (1u << 9) | 3u);
+    CHECK_EQ(fake->order[0], TB_BT_TLMM_IO(TB_BT_BT_EN_GPIO));
+    CHECK_EQ(fake->order[1], TB_BT_TLMM_CTL(TB_BT_BT_EN_GPIO));
+    CHECK_EQ(fake->order[2], TB_BT_TLMM_CTL(TB_BT_SW_CTRL_GPIO));
+    CHECK_EQ(fake->words[wlanCtl / 4u], (7u << 6) | (1u << 9) | 3u);
     CHECK_EQ(fake->words[TB_BT_TLMM_CTL(TB_BT_BT_EN_GPIO) / 4u], (7u << 6) | (1u << 9));
     CHECK_EQ(fake->words[TB_BT_TLMM_CTL(TB_BT_SW_CTRL_GPIO) / 4u], 1u);
     CHECK_EQ(fake->words[TB_BT_TLMM_CTL(TB_BT_PIN_TX) / 4u], (1u << 2) | 3u);
@@ -993,12 +1002,13 @@ static void testPowerSequence(void)
     CHECK_EQ(fake->words[TB_BT_TLMM_CTL(TB_BT_PIN_CTS) / 4u], (1u << 2) | 1u);
     CHECK_EQ(fake->words[TB_BT_TLMM_CTL(TB_BT_PIN_RTS) / 4u], (1u << 2) | 1u);
     CHECK_EQ(fake->words[TB_BT_TLMM_IO(TB_BT_BT_EN_GPIO) / 4u], 1u << TB_BT_TLMM_IO_OUT_BIT);
-    /* WLAN_EN is raised once and left high: values[9]. The BT_EN pulse itself is values[10] (low)
-     * and values[11] (high) - the last two writes. */
-    CHECK_EQ(fake->values[9], 1u << TB_BT_TLMM_IO_OUT_BIT);
+    CHECK_EQ(fake->order[7], wlanIo);
+    CHECK_EQ(fake->values[7], enable);
+    CHECK_EQ(fake->order[8], TB_BT_TLMM_IO(TB_BT_BT_EN_GPIO));
+    CHECK_EQ(fake->order[9], TB_BT_TLMM_IO(TB_BT_BT_EN_GPIO));
     CHECK_EQ(fake->values[0], 0u);
-    CHECK_EQ(fake->values[10], 0u);
-    CHECK_EQ(fake->values[11], 1u << TB_BT_TLMM_IO_OUT_BIT);
+    CHECK_EQ(fake->values[8], 0u);
+    CHECK_EQ(fake->values[9], enable);
     CHECK_EQ(fake->delay_len, 2u);
     CHECK_EQ(fake->delays[0], 50u);
     CHECK_EQ(fake->delays[1], 50u);
@@ -1017,6 +1027,7 @@ static void testPowerSequence(void)
 
     CHECK_EQ(tb_bt_power_off(&kPowerIo, NULL), 0);
     CHECK_EQ(fake->words[TB_BT_TLMM_IO(TB_BT_BT_EN_GPIO) / 4u], 0u);
+    CHECK_EQ(fake->words[wlanIo / 4u], enable);
 }
 
 /* ==================================================================================================

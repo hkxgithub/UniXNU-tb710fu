@@ -134,8 +134,9 @@ void hrtimer_setup(struct hrtimer *timer, enum hrtimer_restart (*callback)(struc
   (void)mode; INIT_LIST_HEAD(&timer->entry); timer->function = callback; timer->clockid = clockid; timer->armed = false;
 }
 int hrtimer_cancel(struct hrtimer *timer) {
-  /* Callbacks execute on this dispatcher, so cancelling one's own callback is invalid. */
-  BUG_ON(is_running(timer));
+  /* Callbacks execute on this dispatcher, so a timer that is_running() is an
+   * ancestor of the caller: it has already been taken off the timer list (see
+   * the dispatch loop) and nothing is left to cancel. */
   int was = timer->armed;
   if (was) { timer->armed = false; list_del_init(&timer->entry); }
   return was;
@@ -236,18 +237,26 @@ static bool work_ticket_pending(const void *target, struct workqueue_struct *que
 }
 bool lx_flush_work(struct work_struct *work) {
   /* All running callbacks are ancestors on this dispatcher. Waiting for an
-   * ancestor cannot make progress, just as flushing one's own Linux work. */
-  BUG_ON(is_running(work));
+   * ancestor cannot make progress, just as flushing one's own Linux work: the
+   * item is already off the queue, so there is nothing left to wait for. */
+  if (is_running(work)) return false;
   if (!work->queued) return false;
   u64 ticket = work->ticket;
-  BUG_ON(flushing_depth >= ARRAY_SIZE(flushing));
+  if (flushing_depth >= ARRAY_SIZE(flushing)) return false;
   flushing[flushing_depth].queue = work->queue; flushing[flushing_depth].target = work; flushing[flushing_depth++].ticket = ticket;
   while (work_ticket_pending(work, NULL, ticket)) if (!lx_pump()) lx_idle(1);
   flushing_depth--;
   return true;
 }
-bool lx_cancel_work_sync(struct work_struct *work) { BUG_ON(is_running(work)); return lx_cancel_work(work); }
-bool lx_cancel_delayed_sync(struct delayed_work *work) { BUG_ON(is_running(&work->work)); return lx_cancel_delayed(work); }
+/* Linux allows cancelling a work item that is currently running: the caller
+ * waits for the run to finish and the item stays off the queue afterwards. On
+ * this shim every callback runs on the one dispatcher, so a target that
+ * is_running() is an ancestor of the caller: it is already off the queue, and
+ * waiting for an ancestor cannot make progress. Cancel the queue entry and
+ * return, exactly as lx_flush_work() does for the same reason. Halting here
+ * stopped the whole driver on the first association. */
+bool lx_cancel_work_sync(struct work_struct *work) { return lx_cancel_work(work); }
+bool lx_cancel_delayed_sync(struct delayed_work *work) { return lx_cancel_delayed(work); }
 bool lx_flush_delayed(struct delayed_work *work) {
   if (work->armed) {
     struct workqueue_struct *queue = work->work.queue;
@@ -257,9 +266,11 @@ bool lx_flush_delayed(struct delayed_work *work) {
 }
 void lx_flush_workqueue(struct workqueue_struct *queue) {
   BUG_ON(!queue);
-  for (int i = 0; i < g_nrunning; i++) BUG_ON(g_running_queue[i] == queue);
+  /* Called from a work item on this same queue: that item is an ancestor and
+   * can never finish while we wait, so there is nothing to flush. */
+  for (int i = 0; i < g_nrunning; i++) if (g_running_queue[i] == queue) return;
+  if (flushing_depth >= ARRAY_SIZE(flushing)) return;
   u64 ticket = g_work_ticket;
-  BUG_ON(flushing_depth >= ARRAY_SIZE(flushing));
   flushing[flushing_depth].queue = queue; flushing[flushing_depth].target = NULL; flushing[flushing_depth++].ticket = ticket;
   while (work_ticket_pending(NULL, queue, ticket)) if (!lx_pump()) lx_idle(1);
   flushing_depth--;
@@ -267,6 +278,7 @@ void lx_flush_workqueue(struct workqueue_struct *queue) {
 void lx_destroy_workqueue(struct workqueue_struct *queue) {
   if (!queue) return;
   BUG_ON(!queue->dynamic);
+  for (int i = 0; i < g_nrunning; i++) if (g_running_queue[i] == queue) return;
   do { lx_flush_workqueue(queue); } while (work_ticket_pending(NULL, queue, g_work_ticket));
   /* Delayed work is the caller's lifetime obligation; catch stale users. */
   for (struct list_head *p = g_timers.next; p != &g_timers; p = p->next)

@@ -1944,6 +1944,7 @@
   "0xfffffe000ac35c58"
  ],
  "methods": {
+  "swap_submit": 284,
   "isMainDisplay": 290,
   "getDotPitch": 294,
   "supportedFrameInfo": 320,
@@ -1953,6 +1954,7 @@
   "completeCurrentSwap": 416,
   "validateSwap": 417,
   "getRefreshAttributes": 423,
+  "finfoSupportIOSharedQueue": 461,
   "collectCompletionReports": 462,
   "applyStateRequest": 479,
   "create_default_fb_surface": 420,
@@ -1972,6 +1974,7 @@
  },
  "leaves": [],
  "prototypes": {
+  "swap_submit": "IOReturn swap_submit(IOMFBSwapRec *,IOUserClient *,uint32_t *)",
   "isMainDisplay": "bool isMainDisplay()",
   "getDotPitch": "IOReturn getDotPitch(uint32_t *)",
   "supportedFrameInfo": "IOReturn supportedFrameInfo(uint32_t,uint32_t *,char *,uint32_t *)=0",
@@ -1981,6 +1984,7 @@
   "completeCurrentSwap": "void completeCurrentSwap()",
   "validateSwap": "bool validateSwap(const OriginalLegacySwapRequest *)",
   "getRefreshAttributes": "bool getRefreshAttributes(uint64_t *,bool)",
+  "finfoSupportIOSharedQueue": "bool finfoSupportIOSharedQueue()",
   "collectCompletionReports": "IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0",
   "applyStateRequest": "int applyStateRequest(OriginalLegacyStateRequest *,bool)",
   "cancelSwapsAfterTimeout": "bool cancelSwapsAfterTimeout()",
@@ -2058,6 +2062,8 @@
   "swap_info_held": 9114
  },
  "request": {
+  "brightness_flag": 948,
+  "brightness_nits": 958,
   "rect0": 17,
   "rect1": 81,
   "masks": 1144,
@@ -2124,9 +2130,9 @@
    "opaque283_113506",
    "Ev"
   ],
-  "opaque284": [
-   "opaque284_200011",
-   "Ev"
+  "swap_submit": [
+   "swap_submit_20319",
+   "EP12IOMFBSwapRecP12IOUserClientPj"
   ],
   "opaque285": [
    "opaque285_116826",
@@ -2808,7 +2814,7 @@
    "opaque460_137093",
    "Ev"
   ],
-  "opaque461": [
+  "finfoSupportIOSharedQueue": [
    "opaque461_202156",
    "Ev"
   ],

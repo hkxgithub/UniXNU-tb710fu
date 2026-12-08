@@ -348,10 +348,10 @@ int tb_bt_geni_write(TbBtGeni *geni, const uint8_t *bytes, uint32_t len)
 
 int tb_bt_geni_read(TbBtGeni *geni, uint8_t *out, uint32_t cap, uint32_t *got)
 {
-    if (!geni || !geni->ops || !got) return TB_BT_GENI_ARGUMENT;
+    if (!geni || !geni->ops || !out || cap < TB_BYTES_PER_FIFO_WORD || !got)
+        return TB_BT_GENI_ARGUMENT;
     *got = 0u;
     uint32_t produced = 0;
-    bool overflow = false;
 
     for (unsigned guard = 0; guard < 64u; ++guard) {
         const uint32_t status = rd(geni, TB_GENI_RX_FIFO_STATUS);
@@ -360,26 +360,24 @@ int tb_bt_geni_read(TbBtGeni *geni, uint8_t *out, uint32_t cap, uint32_t *got)
         const bool last = (status & TB_RX_LAST) != 0u;
         const uint32_t last_bytes = (status & TB_RX_LAST_BYTE_MASK) >> TB_RX_LAST_BYTE_SHIFT;
         for (uint32_t i = 0; i < words; ++i) {
-            const uint32_t word = rd(geni, TB_GENI_RX_FIFO);
             uint32_t n = TB_BYTES_PER_FIFO_WORD;
             /* Only the final word of a burst can be partial, and a zero field there means four bytes
              * (qcom_geni_serial_get_char). */
             if (last && i + 1u == words && last_bytes) n = last_bytes;
+            /* Keep unread words in GENI for the next poll. Dropping a word here
+             * would leave the H4 framer with an incomplete frame. */
+            if (n > cap - produced) goto done;
+            const uint32_t word = rd(geni, TB_GENI_RX_FIFO);
             for (uint32_t b = 0; b < n; ++b) {
-                if (produced < cap) out[produced++] = (uint8_t)(word >> (8u * b));
-                else overflow = true;
+                out[produced++] = (uint8_t)(word >> (8u * b));
             }
+            ++geni->rx_words;
         }
-        geni->rx_words += words;
         if (words < 4u) break;
     }
+done:
     settle(geni);
     *got = produced;
-    if (overflow) {
-        note(geni, "rx-overflow", produced, cap);
-        fail(geni, TB_BT_GENI_OVERFLOW);
-        return TB_BT_GENI_OVERFLOW;
-    }
     return TB_BT_GENI_OK;
 }
 

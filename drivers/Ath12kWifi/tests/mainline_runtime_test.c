@@ -62,7 +62,7 @@ static void stop(struct ieee80211_hw *hw, bool suspend) { (void)suspend; assert(
 static int add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif) { assert(hw == expected_hw && vif->type == NL80211_IFTYPE_STATION); interfaces++; return 0; }
 static void remove_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif) { (void)hw; (void)vif; assert(interfaces); interfaces--; }
 static void tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *control, struct sk_buff *skb) { (void)hw; (void)control; ieee80211_free_txskb(hw, skb); }
-static int config(struct ieee80211_hw *hw, u32 changed) { (void)hw; (void)changed; return 0; }
+static int config(struct ieee80211_hw *hw, int radio_idx, u32 changed) { (void)hw; (void)radio_idx; (void)changed; return 0; }
 static void changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif, struct ieee80211_bss_conf *conf, u64 flags) { (void)hw; (void)vif; (void)conf; (void)flags; }
 static void filter(struct ieee80211_hw *hw, unsigned changed, unsigned *total, u64 multicast) { (void)hw; (void)changed; (void)multicast; *total = 0; }
 static void wake_tx(struct ieee80211_hw *hw, struct ieee80211_txq *txq) { (void)hw; (void)txq; }
@@ -128,7 +128,11 @@ static void join_completion_and_signal(void) {
   const u8 name[] = "timeout", address[] = {2,3,4,5,6,7}, other[] = {2,3,4,5,6,8};
   assert(!nw_wifi_connect(name, sizeof(name) - 1, NULL, NULL, 0));
   ticks += 29999; nw_mainline_run(); assert(join_waiting && !join_completions);
-  ticks++; nw_mainline_run(); assert(!join_waiting && join_completions == 1 && join_result == NW_RES_TIMEOUT && status.state == NW_STA_IDLE);
+  /* A deadline that expires while the SME is still working is re-armed a bounded
+   * number of times; only the last one is reported as a timeout. */
+  ticks++; nw_mainline_run(); assert(join_waiting && !join_completions);
+  ticks += 30000; nw_mainline_run(); assert(join_waiting && !join_completions);
+  ticks += 30000; nw_mainline_run(); assert(!join_waiting && join_completions == 1 && join_result == NW_RES_TIMEOUT && status.state == NW_STA_IDLE);
   nw_mainline_run(); assert(join_completions == 1);
   assert(!nw_wifi_connect(name, sizeof(name) - 1, NULL, NULL, 0)); nw_wifi_disconnect();
   ticks += 30001; nw_mainline_run(); assert(!join_waiting && join_completions == 1);
@@ -169,6 +173,8 @@ static void join_channel_hint(void) {
   nw_mainline_rate_update(first, 12010); nw_mainline_rate_update(second, 999);
   struct nw_wifi_status copy; nw_wifi_status_get(&copy); assert(copy.tx_rate_100kbps == 12010);
   nw_wifi_power(1); nw_mainline_run(); nw_wifi_status_get(&copy);
+  assert(copy.tx_rate_100kbps == 12010 && copy.state == NW_STA_UP); /* A repeated ON leaves the live link alone. */
+  nw_wifi_power(0); nw_wifi_power(1); nw_mainline_run(); nw_wifi_status_get(&copy);
   assert(!copy.tx_rate_100kbps); bss_count = 0;
   authorized_fixture(); event(NW_CONTROL_SET_PORT, 0, &view); nw_wifi_status_get(&copy);
   assert(copy.state == NW_STA_IDLE && !copy.ssid_len && !copy.freq_mhz && !copy.tx_rate_100kbps);

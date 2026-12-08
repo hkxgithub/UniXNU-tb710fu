@@ -25,6 +25,7 @@ class OSArray;
 class OSMetaClass;
 class IOService;
 class IOUserClient;
+class IORegistryPlane;
 
 class OSMetaClass {
 public:
@@ -55,5 +56,9 @@ public:                                                     \
     name::~name() {}
 
 #define OSTypeAlloc(type) (new type)
+
+/* The real macro compares the instance's meta class against the target's. The stub only has to make
+ * the cast expression well typed; nothing here runs on a host, so the comparison is left out. */
+#define OSDynamicCast(type, inst) ((type *)(inst))
 
 #endif

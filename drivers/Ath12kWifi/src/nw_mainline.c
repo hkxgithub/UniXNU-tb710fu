@@ -19,6 +19,11 @@ static u64 scan_deadline;
 static bool scan_waiting;
 static u64 join_deadline;
 static bool join_waiting;
+/* An association that misses its deadline is usually the firmware scan losing
+ * arbitration, not a bad key. wpa_supplicant owns its own retry timer, so the
+ * deadline may only re-arm a bounded number of times before we give up. */
+#define JOIN_ATTEMPT_MAX 3
+static unsigned join_attempts;
 struct tx_packet { struct tx_packet *next; unsigned length, epoch; void *context; nw_packet_reader reader; void (*release)(void *); u8 bytes[]; };
 static struct tx_packet *tx_head, *tx_tail;
 static unsigned tx_count, tx_bytes, epoch;
@@ -118,7 +123,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
   }
   case NW_CONTROL_ASSOC_RESULT: {
     if (nw_control_get_u32(view, NW_CONTROL_ATTR_STATUS_CODE, &value) || value) {
-      join_waiting = false;
+      join_waiting = false; join_attempts = 0;
       clear_connection(NW_STA_IDLE); status.result = NW_RES_REJECTED;
       lx_shared_spin_unlock(&boundary_lock); if (nw_events.connect_done) nw_events.connect_done(NW_RES_REJECTED); return;
     }
@@ -133,7 +138,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
   }
   case NW_CONTROL_SET_PORT:
     if (result && status.state != NW_STA_UP) {
-      join_waiting = false;
+      join_waiting = false; join_attempts = 0;
       status.state = NW_STA_UP; status.result = NW_RES_OK;
       lx_shared_spin_unlock(&boundary_lock); if (nw_events.connect_done) nw_events.connect_done(NW_RES_OK); return;
     }
@@ -154,7 +159,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
     break;
   case NW_CONTROL_DISCONNECTED: {
     bool notify = status.state == NW_STA_UP;
-    bool failed_join = join_waiting; join_waiting = false;
+    bool failed_join = join_waiting; join_waiting = false; join_attempts = 0;
     clear_connection(status.state == NW_STA_OFF ? NW_STA_OFF : NW_STA_IDLE); epoch++;
     lx_shared_spin_unlock(&boundary_lock);
     if (notify && nw_events.link_lost) {
@@ -169,7 +174,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
       lx_shared_spin_unlock(&boundary_lock); if (nw_events.scan_done) nw_events.scan_done(); return;
     }
     if (result) {
-      join_waiting = false;
+      join_waiting = false; join_attempts = 0;
       clear_connection(NW_STA_IDLE); status.result = status_result(result);
       int completion = status.result; lx_shared_spin_unlock(&boundary_lock);
       if (nw_events.connect_done) nw_events.connect_done(completion); return;
@@ -182,7 +187,12 @@ int nw_mainline_init(void) {
   spin_lock_init(&boundary_lock); memset(&status, 0, sizeof(status)); stopping = false;
   memzero_explicit(&ui, sizeof(ui)); bss_count = rx_drops = 0; scan_ack_pending = false;
   memset(&radio, 0, sizeof(radio)); radio.enabled = true; scan_waiting = false; scan_deadline = 0;
-  join_waiting = false; join_deadline = 0;
+  /* The radio is powered as soon as the module starts, so the station is idle and
+   * not off. Leaving the zeroed NW_STA_OFF here makes every caller that asks for
+   * the radio power read "off" until a join happens, and macOS then writes power
+   * zero back and never associates. */
+  status.state = NW_STA_IDLE;
+  join_waiting = false; join_deadline = 0; join_attempts = 0;
   INIT_WORK(&transmit_work, transmit_run);
   /* Keep the UI snapshot outside the kernel collection's fixed data gap. */
   bsses = kcalloc(UI_BSS_MAX, sizeof(*bsses), GFP_KERNEL);
@@ -222,21 +232,31 @@ int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char
   }
   if (password) { ui.password_length = password_length; memcpy(ui.password, password, password_length); }
   clear_connection(NW_STA_AUTH); status.ssid_len = length; memcpy(status.ssid, ssid, length); epoch++;
-  join_waiting = true; join_deadline = lx_now_ms() + 30000;
+  join_waiting = true; join_deadline = lx_now_ms() + 30000; join_attempts = 0;
   lx_shared_spin_unlock(&boundary_lock); return 0;
 }
 void nw_wifi_disconnect(void) {
   lx_shared_spin_lock(&boundary_lock); memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_DISCONNECT_REQUEST;
-  join_waiting = false;
+  join_waiting = false; join_attempts = 0;
   if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
   clear_connection(radio.enabled ? NW_STA_IDLE : NW_STA_OFF); epoch++; lx_shared_spin_unlock(&boundary_lock);
 }
 void nw_wifi_power(int enabled) {
-  lx_shared_spin_lock(&boundary_lock); memzero_explicit(&ui, sizeof(ui));
+  lx_shared_spin_lock(&boundary_lock);
+  /* macOS rewrites the power state on every settings change and after every
+   * link event, so the same value arrives repeatedly. Only a real transition
+   * may drop the pending request, the join deadline and the live connection;
+   * otherwise a repeated "on" aborts an association that is already running. */
+  const bool changed = radio.enabled != !!enabled;
+  if (changed) {
+    memzero_explicit(&ui, sizeof(ui));
+    join_waiting = false; join_attempts = 0;
+    if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
+    clear_connection(enabled ? NW_STA_IDLE : NW_STA_OFF);
+    epoch++;
+  }
   radio.pending = true; radio.enabled = !!enabled; radio.revision++;
-  join_waiting = false;
-  if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
-  clear_connection(enabled ? NW_STA_IDLE : NW_STA_OFF); epoch++; lx_shared_spin_unlock(&boundary_lock);
+  lx_shared_spin_unlock(&boundary_lock);
 }
 int nw_wifi_bss_count(void) { lx_shared_spin_lock(&boundary_lock); unsigned count = bss_count; lx_shared_spin_unlock(&boundary_lock); return count; }
 int nw_wifi_bss_get(int index, struct nw_bss_info *out) {
@@ -313,14 +333,28 @@ static void transmit(void) {
   }
 }
 void nw_mainline_run(void) {
-  bool timed_out = false;
+  bool timed_out = false, rearmed = false; unsigned attempt = 0;
   lx_shared_spin_lock(&boundary_lock);
   if (join_waiting && lx_now_ms() >= join_deadline) {
-    join_waiting = false; timed_out = true;
-    memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_DISCONNECT_REQUEST;
-    clear_connection(NW_STA_IDLE); status.result = NW_RES_TIMEOUT; epoch++;
+    if (status.state == NW_STA_UP) {
+      /* The link came up before the deadline was noticed; stop waiting. */
+      join_waiting = false; join_attempts = 0;
+    } else if (++join_attempts < JOIN_ATTEMPT_MAX) {
+      /* A deadline that expires while the SME is still trying is recoverable:
+       * re-arm it a bounded number of times instead of tearing the association
+       * down and leaving the interface idle until the user selects a network.
+       * wpa_supplicant keeps its own retry timer running across these. */
+      join_deadline = lx_now_ms() + 30000;
+      rearmed = true; attempt = join_attempts;
+    } else {
+      join_waiting = false; timed_out = true;
+      memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_DISCONNECT_REQUEST;
+      clear_connection(NW_STA_IDLE); status.result = NW_RES_TIMEOUT; epoch++;
+    }
   }
   lx_shared_spin_unlock(&boundary_lock);
+  /* Logging is kept outside the lock: lx_log may sleep. */
+  if (rearmed) lx_log(6, "wifi: join still pending, attempt %u", attempt);
   if (timed_out && nw_events.connect_done) nw_events.connect_done(NW_RES_TIMEOUT);
   bool power_pending, power_enabled; unsigned power_revision;
   lx_shared_spin_lock(&boundary_lock); power_pending = radio.pending; power_enabled = radio.enabled; power_revision = radio.revision; lx_shared_spin_unlock(&boundary_lock);
@@ -388,7 +422,7 @@ void nw_mainline_poll(void) {
   if (nw_mainline_pending() && !stopping) queue_work(system_bh_wq, &transmit_work);
 }
 void nw_mainline_shutdown(void) {
-  lx_shared_spin_lock(&boundary_lock); stopping = true; join_waiting = false; memzero_explicit(&ui, sizeof(ui)); clear_connection(NW_STA_OFF); epoch++;
+  lx_shared_spin_lock(&boundary_lock); stopping = true; join_waiting = false; join_attempts = 0; memzero_explicit(&ui, sizeof(ui)); clear_connection(NW_STA_OFF); epoch++;
   lx_shared_spin_unlock(&boundary_lock);
   cancel_work_sync(&transmit_work);
   while (nw_mainline_pending()) transmit();

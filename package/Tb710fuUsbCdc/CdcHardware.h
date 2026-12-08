@@ -7,7 +7,7 @@
 #ifndef TB710FU_CDC_HARDWARE_H
 #define TB710FU_CDC_HARDWARE_H
 
-#include <stdint.h>
+#include "AppsSmmu.h"
 
 #define TB710FU_USB_GCC_BASE UINT64_C(0x00100000)
 #define TB710FU_USB_GCC_WINDOW UINT64_C(0x00139000)
@@ -20,8 +20,8 @@
 #define TB710FU_USB_CLKREF UINT64_C(0x01ff1000)
 #define TB710FU_USB_WRAPPER_XO 0x108u
 #define TB710FU_USB_PHY_XO 0x118u
-#define TB710FU_USB_SMMU_BASE UINT64_C(0x15000000)
-#define TB710FU_USB_SMMU_BYTES 0x100000u
+#define TB710FU_USB_SMMU_BASE TB710FU_APPS_SMMU_BASE
+#define TB710FU_USB_SMMU_BYTES TB710FU_APPS_SMMU_BYTES
 #define TB710FU_USB_CMD_DB_BASE UINT64_C(0x081c60000)
 #define TB710FU_USB_CMD_DB_BYTES 0x20000u
 #define TB710FU_USB_RSC_DRV2_BASE UINT64_C(0x17a20000)
@@ -119,11 +119,6 @@ enum tb710fu_cdc_smmu_result {
     TB710FU_CDC_SMMU_FULL        // Every stream-match group is already valid.
 };
 
-struct tb710fu_cdc_smmu_geometry {
-    uint32_t id0, id1, id2;
-    unsigned groups, banks, pages, address_bits;
-};
-
 // One group quarantined from the boot chain, kept so a failed publication can
 // put it back exactly as it was found.
 struct tb710fu_cdc_smmu_saved {
@@ -138,51 +133,16 @@ struct tb710fu_cdc_smmu_saved {
     uint32_t probe_cbar, probe_cba2r, probe_sctlr;
 };
 
-static inline unsigned tb710fu_cdc_smmu_width(unsigned field)
-{
-    static const unsigned widths[] = {32, 36, 40, 42, 44, 48};
-    return field < sizeof(widths) / sizeof(widths[0]) ? widths[field] : 0;
-}
-
-static inline enum tb710fu_cdc_smmu_result tb710fu_cdc_smmu_geometry_read(
-    tb710fu_cdc_register_read read, void *context,
-    struct tb710fu_cdc_smmu_geometry *g)
-{
-    const uint32_t control = read(context, 0);
-    g->id0 = read(context, 0x20);
-    g->id1 = read(context, 0x24);
-    g->id2 = read(context, 0x28);
-    g->groups = g->id0 & 255u;
-    g->banks = g->id1 & 255u;
-    // Linux arm-smmu.c: size = 1 << (NUMPAGENDXB + 1); CB = (size + bank) << 12.
-    g->pages = 1u << (((g->id1 >> 28) & 7u) + 1u);
-    g->address_bits = 64;
-    // CLIENTPD must be clear. EXIDENABLE changes stream validity semantics;
-    // this bounded path only implements SMR.VALID with 4 KiB register pages.
-    if ((control & 9u) || !(g->id0 & (1u << 27)) ||
-        !g->groups || g->groups > 128u || (g->id1 & (1u << 31)) ||
-        !g->banks || g->banks > 128u || g->pages > 128u ||
-        (g->pages + g->banks) * 4096u > TB710FU_USB_SMMU_BYTES)
-        return TB710FU_CDC_SMMU_GEOMETRY;
-    for (unsigned shift = 0; shift <= 8; shift += 4) {
-        const unsigned bits = tb710fu_cdc_smmu_width((g->id2 >> shift) & 15u);
-        if (!bits) return TB710FU_CDC_SMMU_GEOMETRY;
-        if (bits < g->address_bits) g->address_bits = bits;
-    }
-    return TB710FU_CDC_SMMU_OK;
-}
-
 // Read-only. Names the class of the SID 0x40 route and, when a takeover is
 // possible, the group it would use; it never writes a register.
 static inline enum tb710fu_cdc_smmu_result tb710fu_cdc_identity_route_scan(
     tb710fu_cdc_register_read read, void *context,
     struct tb710fu_cdc_identity_route *r)
 {
-    struct tb710fu_cdc_smmu_geometry g;
+    struct tb710fu_apps_smmu_geometry g;
     *r = (struct tb710fu_cdc_identity_route){0};
-    const enum tb710fu_cdc_smmu_result status =
-        tb710fu_cdc_smmu_geometry_read(read, context, &g);
-    if (status != TB710FU_CDC_SMMU_OK) return status;
+    if (!tb710fu_apps_smmu_geometry_read(read, context, &g))
+        return TB710FU_CDC_SMMU_GEOMETRY;
     r->address_bits = g.address_bits;
     r->groups = g.groups;
     // The storage planner scans groups from the top down and expects the last
@@ -386,8 +346,8 @@ static inline int tb710fu_cdc_stream_cb_bypass_attach(
     struct tb710fu_cdc_smmu_saved *saved)
 {
     if (!planned || !saved || planned->slot >= 128u || planned->masked) return 0;
-    struct tb710fu_cdc_smmu_geometry g;
-    if (tb710fu_cdc_smmu_geometry_read(read, context, &g) != TB710FU_CDC_SMMU_OK)
+    struct tb710fu_apps_smmu_geometry g;
+    if (!tb710fu_apps_smmu_geometry_read(read, context, &g))
         return 0;
     if (!(g.id0 & (1u << 30)) || !(g.id2 & (1u << 12)) || g.banks < 2u)
         return 0;

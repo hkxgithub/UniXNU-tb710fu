@@ -222,7 +222,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',
              '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1',
              '-DTB710FU_UFS_NO_BOOT_OBSERVER=1', '-include', str(osx)]
-    patches = (*adapter.PATCHES, ROOT / 'patches/ufs/0003-minimal-source-runtime.patch')
+    patches = adapter.PATCHES
     objcopy = shutil.which('llvm-objcopy') or '/opt/homebrew/opt/llvm/bin/llvm-objcopy'
     objects, inputs, deferred = [], {}, {}
     with tempfile.TemporaryDirectory(prefix='tb710fu-source-storage-') as temporary:

@@ -20,7 +20,14 @@ typedef int8_t s8; typedef int16_t s16; typedef int32_t s32; typedef int64_t s64
 typedef u16 __le16; typedef u32 __le32; typedef u64 __le64; typedef u16 __be16; typedef u32 __be32;
 typedef u64 dma_addr_t; typedef u64 phys_addr_t; typedef long ssize_t_lx;
 typedef long ssize_t;
-typedef unsigned int gfp_t; typedef long long loff_t;
+typedef unsigned int gfp_t;
+#if __STDC_HOSTED__
+/* A hosted build already has loff_t from the C library; redefining it here as
+ * long long collides with the system's long. */
+#include <sys/types.h>
+#else
+typedef long long loff_t;
+#endif
 #define __bitwise
 #define __iomem
 #define __user

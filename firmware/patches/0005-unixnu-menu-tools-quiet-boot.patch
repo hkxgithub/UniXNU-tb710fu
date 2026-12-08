@@ -1,0 +1,50 @@
+Subject: [PATCH] UniXNULib: quiet headless GOP clear (disable UEFI boot UI/progress bar)
+
+Keep UEFI boot screen pure black without drawing boot logs, status rows,
+or menu chrome onto the GOP framebuffer (COM5 CDC carries all kernel logs,
+and macOS userspace renders its own boot progress).
+
+---
+ package/UniXNUPkg/Library/UniXNULib/Ui.c | 25 +++++++++++++------------
+ 1 file changed, 13 insertions(+), 12 deletions(-)
+
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Ui.c b/package/UniXNUPkg/Library/UniXNULib/Ui.c
+index 1111111..2222222 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Ui.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Ui.c
+@@ -666,19 +666,21 @@ UniXNUUiInit (
+     }
+ 
+     if (!EFI_ERROR (Status) && (Ui->Gop->Mode != NULL) && (Ui->Gop->Mode->Info != NULL)) {
+-      Ui->Mode   = UniXNUUiGraphics;
+-      Ui->Width  = Ui->Gop->Mode->Info->HorizontalResolution;
+-      Ui->Height = Ui->Gop->Mode->Info->VerticalResolution;
+-      Ui->Portrait = UniXNUUiChoosePortrait (Config->Layout, Config->PortraitBelow, Ui->Width, Ui->Height);
+-      if (Ui->Portrait) {
+-        //
+-        // The column is as wide as the short side: about 33 characters of
+-        // the normal size across a 1080 pixel panel.
+-        //
+-        Ui->Margin = Ui->Width / 12;
+-        Ui->Scale  = (Config->Scale > 0) ? Config->Scale : MAX (1, Ui->Width / 270);
+-      } else {
+-        Ui->Scale = (Config->Scale > 0) ? Config->Scale : MAX (1, Ui->Height / 540);
+-      }
++      EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Black;
++
++      ZeroMem (&Black, sizeof (Black));
++      Ui->Gop->Blt (
++                 Ui->Gop,
++                 &Black,
++                 EfiBltVideoFill,
++                 0,
++                 0,
++                 0,
++                 0,
++                 Ui->Gop->Mode->Info->HorizontalResolution,
++                 Ui->Gop->Mode->Info->VerticalResolution,
++                 0
++                 );
++      return;
+     }
+   }

@@ -272,7 +272,7 @@ uint32_t rxPump()
             total += got;
             (void)tb_bt_h4_parser_feed(&gParser, bytes, got);
         }
-        if (rc == TB_BT_GENI_OVERFLOW) native_tb710fu_bt_stats[1] = -TB_BT_GENI_OVERFLOW;
+        if (rc != TB_BT_GENI_OK) native_tb710fu_bt_stats[1] = -rc;
         if (!got) break;
     }
     return total;
@@ -599,6 +599,47 @@ bool stageFirmware()
         IOFreeData(patch, patchSize);
         IOFreeData(nvm, nvmSize);
         return failStage(3, -EILSEQ);
+    }
+    /* Program the deterministic unicast BD_ADDR directly into NVM Tag 2 (TB_BT_QCA_TAG_BD_ADDR)
+     * before downloading hmtnv20.bin so WCN7850's baseband Page Scan correlator boots with the
+     * real host address instead of the placeholder ad:5a:00:00:00:00. */
+    {
+        uint64_t seed = 0x5442373130425400ull;
+        IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+        if (chosen) {
+            OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
+            if (id && id->getLength() >= sizeof(seed)) memcpy(&seed, id->getBytesNoCopy(), sizeof(seed));
+            chosen->release();
+        }
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (unsigned i = 0; i < 8; ++i) h = (h ^ ((seed >> (8 * i)) & 0xffu)) * 0x100000001b3ull;
+        uint8_t addrBe[6];
+        for (unsigned i = 0; i < 6; ++i) addrBe[i] = (uint8_t)(h >> (8 * i));
+        addrBe[0] = (uint8_t)((addrBe[0] & 0xfeu) | 0x02u);
+        uint8_t addrLe[6];
+        for (unsigned i = 0; i < 6; ++i) addrLe[i] = addrBe[5u - i];
+        const uint32_t tlvLen = (uint32_t)nvm[1] | ((uint32_t)nvm[2] << 8) | ((uint32_t)nvm[3] << 16);
+        const uint32_t end = (4u + tlvLen <= nvmSize) ? (4u + tlvLen) : nvmSize;
+        unsigned allowDeepSleep = 0;
+        PE_parse_boot_argn("tb710fu-bt-sleep", &allowDeepSleep, sizeof(allowDeepSleep));
+        uint32_t off = 4u;
+        while (off + 12u <= end) {
+            const uint16_t tid = (uint16_t)nvm[off] | ((uint16_t)nvm[off + 1u] << 8);
+            const uint16_t tlen = (uint16_t)nvm[off + 2u] | ((uint16_t)nvm[off + 3u] << 8);
+            if (off + 12u + tlen > end) break;
+            if (tid == TB_BT_QCA_TAG_BD_ADDR && tlen == 6u) {
+                memcpy(nvm + off + 12u, addrLe, 6u);
+                btprintf("nvm tag2 bdaddr patched %02x:%02x:%02x:%02x:%02x:%02x\n",
+                         addrBe[0], addrBe[1], addrBe[2], addrBe[3], addrBe[4], addrBe[5]);
+            } else if (!allowDeepSleep && tid == TB_BT_QCA_TAG_HCI && tlen >= 1u) {
+                nvm[off + 12u] = (uint8_t)(nvm[off + 12u] & ~0x80u);
+                btprintf("nvm tag17 ibs disabled (tb710fu-bt-sleep=0)\n");
+            } else if (!allowDeepSleep && tid == TB_BT_QCA_TAG_DEEP_SLEEP && tlen >= 1u) {
+                nvm[off + 12u] = (uint8_t)(nvm[off + 12u] & ~0x01u);
+                btprintf("nvm tag27 deep-sleep disabled (tb710fu-bt-sleep=0)\n");
+            }
+            off += 12u + tlen;
+        }
     }
     native_tb710fu_bt_stats[17] = (int32_t)nvmInfo.tags;
     btprintf("nvm %s %u bytes tags %u (hci %u, deep-sleep %u, bdaddr %u) baud code %u\n", TB_BT_FW_NVM_NAME,
@@ -1043,10 +1084,12 @@ void btWorker(void *, wait_result_t)
     }
 
     /* bt=4: expose native macOS /dev/cu.BLTH serial HCI + /arm-io/bluetooth IOService
-     * (matching SM8650 caihong PadBluetooth.cpp:407-431) so macOS bluetoothd & System Settings work. */
+     * (matching SM8650 caihong PadBluetooth.cpp:407-431) so macOS bluetoothd & System Settings work.
+     * gBdAddr is in HCI little-endian order (from Read_BD_ADDR); convert to big-endian for Apple
+     * local-mac-address / /chosen/mac-address-bluetooth0. */
     uint8_t btAddr[6] = {};
-    memcpy(btAddr, gBdAddr, 6);
-    if ((btAddr[0] & 1u) || (btAddr[2] == 0 && btAddr[3] == 0 && btAddr[4] == 0 && btAddr[5] == 0)) {
+    for (unsigned i = 0; i < 6; ++i) btAddr[i] = gBdAddr[5u - i];
+    if ((btAddr[0] & 1u) || (btAddr[0] == 0 && btAddr[1] == 0 && btAddr[2] == 0 && btAddr[3] == 0)) {
         uint64_t seed = 0x5442373130425400ull;
         IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
         if (chosen) {
@@ -1057,11 +1100,17 @@ void btWorker(void *, wait_result_t)
         uint64_t h = 0xcbf29ce484222325ull;
         for (unsigned i = 0; i < 8; ++i) h = (h ^ ((seed >> (8 * i)) & 0xffu)) * 0x100000001b3ull;
         for (unsigned i = 0; i < 6; ++i) btAddr[i] = (uint8_t)(h >> (8 * i));
+        /* btAddr is big-endian (Apple local-mac-address order): byte 0 is OUI MSB (unicast + LAA).
+         * tb_bt_qca_write_bdaddr() expects HCI little-endian order (matching Read_BD_ADDR) and swaps
+         * to big-endian on the wire for QCA 0xFC14, so pass reversed bytes here so the controller's
+         * over-the-air BD_ADDR matches local-mac-address and never sets the multicast bit. */
         btAddr[0] = (uint8_t)((btAddr[0] & 0xfeu) | 0x02u);
-        if (tb_bt_qca_write_bdaddr(&kQcaIo, btAddr) == 0 &&
+        uint8_t btAddrLe[6];
+        for (unsigned i = 0; i < 6; ++i) btAddrLe[i] = btAddr[5u - i];
+        if (tb_bt_qca_write_bdaddr(&kQcaIo, btAddrLe) == 0 &&
             tb_bt_qca_read_bdaddr(&kQcaIo, gBdAddr) == 0) {
             btprintf("bd addr programmed %02x:%02x:%02x:%02x:%02x:%02x\n",
-                     gBdAddr[0], gBdAddr[1], gBdAddr[2], gBdAddr[3], gBdAddr[4], gBdAddr[5]);
+                     gBdAddr[5], gBdAddr[4], gBdAddr[3], gBdAddr[2], gBdAddr[1], gBdAddr[0]);
         }
     }
 
@@ -1117,12 +1166,17 @@ void btWorker(void *, wait_result_t)
 
     bool wasActive = false;
     bool ibsAsleep = false;
-    bool ibsWakeAcked = false;
+    uint32_t ibsWakeTimeouts = 0;
     uint32_t txLogCount = 0;
     uint32_t rxLogCount = 0;
+    uint64_t summaryDueNs = 0;
     uint8_t buf[256];
 
     auto processUartRx = [&](bool deliverToTty) -> bool {
+        if (deliverToTty) {
+            gVscShim.drainRx(deliverShimRx);
+            if (gVscShim.rxSpace() < sizeof(buf)) return false;
+        }
         uint32_t rxLen = 0;
         const int rrc = tb_bt_geni_read(&gGeni, buf, sizeof(buf), &rxLen);
         if (!rxLen) return false;
@@ -1142,13 +1196,11 @@ void btWorker(void *, wait_result_t)
                 }
                 if (b == kIbsWakeAck) {
                     ibsAsleep = false;
-                    ibsWakeAcked = true;
                     continue;
                 }
             }
-            if (deliverToTty) {
-                filtered[filtLen++] = gVscShim.filterRxByte(gVscShim.rxFramer, b, true);
-            }
+            const uint8_t value = gVscShim.filterRxByte(gVscShim.rxFramer, b, deliverToTty);
+            if (deliverToTty) filtered[filtLen++] = value;
         }
         if (deliverToTty && filtLen) {
             if (rxLogCount < 16u) {
@@ -1160,37 +1212,88 @@ void btWorker(void *, wait_result_t)
                          filtLen > 4 ? filtered[4] : 0u, filtLen > 5 ? filtered[5] : 0u,
                          filtLen > 6 ? filtered[6] : 0u);
             }
-            size_t off = 0;
-            while (off < filtLen) {
-                const size_t took = deliverShimRx(filtered + off, filtLen - off);
-                if (!took) break;
-                off += took;
-            }
+            // A short TTY receive leaves the suffix queued, in wire order.
+            (void)gVscShim.enqueueRx(filtered, filtLen);
+            gVscShim.drainRx(deliverShimRx);
         }
         return true;
     };
 
-    auto ibsEnsureAwake = [&](bool deliverToTty) {
-        if (!ibsAsleep) return;
-        ibsWakeAcked = false;
-        for (unsigned attempt = 0; attempt < 2u && !ibsWakeAcked; ++attempt) {
+    auto ibsEnsureAwake = [&]() -> bool {
+        for (unsigned attempt = 0; attempt < 2u && ibsAsleep; ++attempt) {
             const uint8_t wake = kIbsWakeInd;
             (void)tb_bt_geni_write(&gGeni, &wake, 1u);
             const uint64_t dl = nowNs() + 25000000ull; /* 25 ms */
-            while (nowNs() < dl && !ibsWakeAcked) {
-                if (!processUartRx(deliverToTty)) delayUs(200);
+            while (nowNs() < dl && ibsAsleep) {
+                if (!processUartRx(true)) delayUs(200);
             }
         }
-        ibsAsleep = false;
+        if (!ibsAsleep) return true;
+        if (++ibsWakeTimeouts == 1u || ibsWakeTimeouts % 100u == 0u)
+            btprintf("IBS wake ACK timeout (%u), HCI frame remains queued\n", ibsWakeTimeouts);
+        return false;
     };
 
+    /* ---- graded idle sleep ---------------------------------------------------------------------
+     * The bridge thread has no wake channel: kTtyOps.wake is a no-op (L1070) and GENI raises no
+     * interrupt (SE_IRQ_EN is cleared in Tb710fuBluetoothGeni.c:143), so every RX/TX byte is found by
+     * polling. The cost of that polling is this loop's sleep, and the old shape
+     * (IOSleep(idleTicks < 40u ? 1u : 4u)) kept a permanent ~250 wakeups/s even when nothing had
+     * happened for hours.
+     *
+     * Why the tiers are safe. At the negotiated 3.2 Mbaud (TB_BT_MAX_SPEED,
+     * Tb710fuBluetoothBoard.h:126) 8N1 delivers ~320 bytes/ms, while the GENI RX FIFO holds only
+     * rx_depth_words - 2 words (typically 14 words / ~56 bytes, Tb710fuBluetoothGeni.c:188) -- about
+     * 0.18 ms of wire time. The FIFO is therefore far too small to absorb a poll interval at ANY
+     * tier, including the original 1..4 ms one: the RX path has always depended on the SE deasserting
+     * RFR (S_PARAM_RFR_OPEN + TB_GENI_RX_RFR_WATERMARK, Tb710fuBluetoothGeni.c:188-190, :210) so the
+     * controller holds the surplus in its own buffer. HCI init (0x0c03/0x1001/0x1002/0x0c1a) and
+     * keyboard pairing are the proof that this mechanism works on this part. Lengthening the sleep
+     * does not add a new dependency on flow control, it only lengthens an existing one.
+     *
+     * What the tiers actually gate is the first look after a quiet period, never sustained
+     * throughput: processUartRx() returns true as soon as it reads a single byte, which sets `busy`
+     * and resets idleTicks, so the very next iteration is back on the 1 ms tier. A running transfer
+     * therefore cannot be throttled by this table -- it only bounds how long the first byte of a new
+     * burst may sit in the controller, i.e. latency, not loss.
+     *
+     * Tiers (idleTicks counts consecutive loop iterations that moved no data):
+     *   1..39   -> 1 ms   (unchanged) fresh traffic
+     *   40..399 -> 4 ms   (unchanged, ~250 wakeups/s) the old steady state. Deliberately left at the
+     *                     old value: this window is reached after only ~40 ms of silence, which is
+     *                     ordinary between keystrokes, so slowing it here would add latency to
+     *                     exactly the interactive case without buying much.
+     *   >= 400  -> 20 ms  (~50 wakeups/s) ~1.5 s of continuous silence: deep idle. This is the tier
+     *                     that fixes the reported problem -- a paired, open, otherwise untouched
+     *                     link used to stay at 250 wakeups/s forever.
+     * The deep tier is capped at 20 ms on purpose: this thread is the only path for BLE HID input,
+     * so the first report after a quiet period waits at most one tier period, and 20 ms keeps that
+     * near one 60 Hz frame. Raise kIdleSlowSleepMs only together with the wake channel below.
+     *
+     * Deliberately not done here: a real wake channel. bt_kick() (Tb710fuBtTty.c:78) is already called
+     * after every tty write and after TX room frees, and it only needs kTtyOps.wake (currently a no-op
+     * lambda at L1070) to become a thread_wakeup on this thread. That would let the deep tier go to
+     * 100 ms or more at zero latency cost. It is not done here because it changes who may touch this
+     * loop's state (a second thread waking a sleeping worker) and cannot be validated without the
+     * hardware; see scratch/reports/bt-idle.md. */
+    static constexpr uint32_t kIdleFastTicks    = 40u;   /* < this many ticks: 1 ms */
+    static constexpr uint32_t kIdleSlowTicks    = 400u;  /* >= this many ticks: 20 ms */
+    static constexpr uint32_t kIdleFastSleepMs  = 1u;
+    static constexpr uint32_t kIdleMidSleepMs   = 4u;    /* unchanged from the old steady state */
+    static constexpr uint32_t kIdleSlowSleepMs  = 20u;
+    uint32_t idleTicks = 0;
     for (;;) {
         bool busy = false;
         const bool active = qbt_transport_active();
         if (active != wasActive) {
+            /* Close out the session that is ending before the shim state is cleared, so a boot log
+             * always records what the host asked the radio for and what came back. Without this a
+             * reconnect that never happened looks exactly like a reconnect that was never attempted. */
+            if (!active) gVscShim.printSummary();
             gVscShim.reset();
             txLogCount = 0;
             rxLogCount = 0;
+            idleTicks = 0;
             btprintf("h4 bridge active=%u ibs_asleep=%u\n", (unsigned)active, (unsigned)ibsAsleep);
             wasActive = active;
         }
@@ -1205,9 +1308,14 @@ void btWorker(void *, wait_result_t)
                     continue;
                 }
                 if (action == 1) {
-                    ibsEnsureAwake(true);
+                    if (!ibsEnsureAwake()) break;
                     const int wrc = tb_bt_geni_write(&gGeni, gVscShim.txBuf, (uint32_t)gVscShim.txHave);
-                    if (txLogCount < 16u) {
+                    if (gVscShim.txBuf[0] == 0x01 && gVscShim.txHave >= 4) {
+                        const uint16_t op = uint16_t(gVscShim.txBuf[1]) | (uint16_t(gVscShim.txBuf[2]) << 8);
+                        if (Tb710fuBtVscShim::isConnectionCommand(op))
+                            btprintf("hci connect opcode=0x%04x uart_result=%d\n", op, wrc);
+                    }
+                    if (txLogCount < 48u) {
                         ++txLogCount;
                         const uint16_t op = gVscShim.txHave >= 3 ? (uint16_t)(gVscShim.txBuf[1] | ((uint16_t)gVscShim.txBuf[2] << 8)) : 0u;
                         btprintf("h4 tx #%u type=0x%02x op=0x%04x len=%u wrc=%d\n",
@@ -1223,8 +1331,23 @@ void btWorker(void *, wait_result_t)
             if (processUartRx(true)) busy = true;
             gVscShim.drainRx(deliverShimRx);
         }
-        if (!busy) {
-            IOSleep(1);
+        if (busy) {
+            idleTicks = 0;
+        } else {
+            ++idleTicks;
+            /* bluetoothd keeps /dev/cu.BLTH open for the whole uptime, so the end-of-session summary
+             * never fires on its own. Repeat it on a slow timer instead: the first line after boot is
+             * the one that says whether a reconnect was attempted at all. */
+            if (active && nowNs() >= summaryDueNs) {
+                summaryDueNs = nowNs() + 60000000000ull; /* 60 s */
+                gVscShim.printSummary();
+            }
+            /* Graded idle sleep; see the tier table above. busy resets idleTicks, so the first idle
+             * iteration after any traffic still sleeps 1 ms and latency is unchanged there. */
+            const uint32_t sleepMs = idleTicks < kIdleFastTicks ? kIdleFastSleepMs
+                                   : idleTicks < kIdleSlowTicks ? kIdleMidSleepMs
+                                                                : kIdleSlowSleepMs;
+            IOSleep(sleepMs);
         }
     }
 }

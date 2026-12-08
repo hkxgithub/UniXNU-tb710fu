@@ -2,9 +2,10 @@
 """Build & audit arm64e NativeAdrenoMetalV2.bundle (zero Vulkan / zero Turnip / zero m2v) for TB710FU.
 
 Provenance:
-- Userland Metal stack: external/NativeMetal (UniXNU/NativeMetal@60f4f9f, feat/a740-bringup)
+- Userland Metal stack: external/NativeMetal (UniXNU/NativeMetal@b70652b0, PR #69 A750)
+- A7xx Mesa IR3 silicon errata: patches/mesa/opd2404-a7xx-ir3-quirks.patch (breezeczz/UniXNU-caihong@53670d21)
 - Link & PAC contract: UniXNU/NativeMetal@e4f9257:scripts/build-native-metal-v2.py +
-  UniXNU/UniXNU@0c1bac3d:scripts/rust-pac-rewrite.py
+  scripts/rust-pac-rewrite.py (UniXNU/UniXNU@f383c9fa, arm64e jump-table PAC fix c5e49246)
 - Compiler-only Mesa 85fda3b36405 archives: UniXNU/UniXNU@0c1bac3d:scripts/build-air-nir-ios.py
   (11 static NIR/IR3 compiler archives; zero src/vulkan/** or libvulkan_freedreno.dylib).
 - Addon container: UniXNU/UniXNU@0c1bac3d:scripts/make-gpu-addon.py (NGPUADD2).
@@ -32,6 +33,10 @@ MESA_COMPILER_PATCHES = (
     "patches/mesa/ir3-darwin-build-id.patch",
     "patches/mesa/ir3-portable-asm-roundtrip.patch",
     "patches/mesa/ir3-fragment-consts-leave-pipeline-space.patch",
+)
+
+DEVICE_MESA_COMPILER_PATCHES = (
+    "patches/mesa/opd2404-a7xx-ir3-quirks.patch",
 )
 
 # Strictly compiler-only Mesa static archives (zero Vulkan ICD / zero Turnip).
@@ -143,7 +148,7 @@ def resolve_macos_tools(framework: Path) -> dict[str, str]:
     require(bool(objcopy), "llvm-objcopy not found (brew install llvm)")
     codesign = find_tool("codesign", ("/usr/bin/codesign",))
     require(bool(codesign), "codesign not found")
-    pac_rewriter = framework / "scripts/rust-pac-rewrite.py"
+    pac_rewriter = Path(__file__).resolve().with_name("rust-pac-rewrite.py")
     require(pac_rewriter.is_file(), f"Missing {pac_rewriter}")
 
     return {
@@ -233,9 +238,13 @@ def prepare_mesa_compiler_archives(framework: Path, mesa_src: Path, mesa_build: 
         run(["git", "-C", mesa_src, "read-tree", "-mu", "HEAD"])
         run(["git", "-C", mesa_src, "reset", "--quiet", "--hard", commit])
 
-    # Apply ONLY the 4 pure-compiler patches (zero Turnip/Vulkan patches).
-    for rel_patch in MESA_COMPILER_PATCHES:
-        patch_path = framework / rel_patch
+    # Apply ONLY the 4 official pure-compiler patches plus the A7xx IR3 silicon errata patch
+    # (zero Turnip/Vulkan patches).
+    device_root = Path(__file__).resolve().parents[1]
+    patch_paths = [framework / rel for rel in MESA_COMPILER_PATCHES] + [
+        device_root / rel for rel in DEVICE_MESA_COMPILER_PATCHES
+    ]
+    for patch_path in patch_paths:
         require(patch_path.is_file(), f"Missing Mesa compiler patch: {patch_path}")
         already = subprocess.run(
             ["git", "-C", str(mesa_src), "apply", "--reverse", "--check", str(patch_path)],
@@ -486,6 +495,27 @@ def build_native_metal_v2(
             )
         )
 
+    # Upstream PR #67 (1478ebd2) left `descriptor` instead of `desc` in
+    # `renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc`.
+    # Stage a clean compile-time view under `work/` so `external/NativeMetal` stays unmodified.
+    mm_compile_file = mm_file
+    mm_text = mm_file.read_text(encoding="utf-8")
+    pr67_bug = (
+        '        SEL glModeSel = sel_registerName("openGLModeEnabled");\n'
+        '        if (descriptor && [descriptor respondsToSelector:glModeSel]) {\n'
+        '            enc->_passOpenGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, glModeSel);\n'
+    )
+    pr67_fix = (
+        '        SEL glModeSel = sel_registerName("openGLModeEnabled");\n'
+        '        if (desc && [desc respondsToSelector:glModeSel]) {\n'
+        '            enc->_passOpenGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(desc, glModeSel);\n'
+    )
+    if pr67_bug in mm_text:
+        require(mm_text.count(pr67_bug) == 1, "Unexpected multiple matches for PR #67 descriptor typo")
+        mm_compile_file = work / "NativeAdrenoMetalV2.mm"
+        mm_compile_file.write_text(mm_text.replace(pr67_bug, pr67_fix, 1), encoding="utf-8")
+        print(f"[metal] Applied compile-time PR #67 desc fix -> {mm_compile_file}", flush=True)
+
     objc_obj = obj_dir / "NativeAdrenoMetalV2.o"
     jobs.append(
         (
@@ -499,7 +529,7 @@ def build_native_metal_v2(
                 "-I", air_dir / "include",
                 "-I", objc_dir,
                 "-x", "objective-c++",
-                "-c", mm_file, "-o", objc_obj,
+                "-c", mm_compile_file, "-o", objc_obj,
             ],
             objc_obj,
         )

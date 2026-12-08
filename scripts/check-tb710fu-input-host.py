@@ -32,6 +32,7 @@ OUT = ROOT / 'build/tb710fu-input-host'
 SOURCES = [PACKAGE / name for name in (
     'Tb710fuInputConfig.c',
     'Tb710fuGeni.c',
+    'Tb710fuBacklightCore.c',
     'Tb710fuNvt.c',
     'Tb710fuNvtFirmware.c',
     'Tb710fuTracker.c',
@@ -41,7 +42,7 @@ SOURCES = [PACKAGE / name for name in (
 )]
 HEADERS = [PACKAGE / name for name in (
     'Tb710fuInputHardware.h', 'Tb710fuInputConfig.h', 'Tb710fuInputHidSlots.h',
-    'Tb710fuMem.h', 'Tb710fuGeni.h', 'Tb710fuNvt.h', 'Tb710fuNvtFirmware.h',
+    'Tb710fuMem.h', 'Tb710fuGeni.h', 'Tb710fuBacklightCore.h', 'Tb710fuNvt.h', 'Tb710fuNvtFirmware.h',
     'Tb710fuTracker.h', 'Tb710fuHid.h', 'Tb710fuSpmi.h', 'Tb710fuKeys.h',
 )]
 KERNEL_IMAGE = DEVICE / '.local/prelink-kernel.macho'

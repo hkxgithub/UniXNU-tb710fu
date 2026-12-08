@@ -36,6 +36,10 @@ bool tb710fu_backlight_power(bool on);
 bool tb710fu_backlight_is_off(void);
 int tb710fu_backlight_set_level(uint32_t level);
 void tb710fu_backlight_report(void);
+int tb710fu_backlight_panel_get(int *percent);
+int tb710fu_backlight_panel_set(int percent);
+bool tb710fu_backlight_start_native(int *percent);
+void tb710fu_backlight_submit_native(uint64_t bits);
 
 /* COM5 diagnostic report for touch and hardware keys. */
 void tb710fu_input_report(void);

@@ -401,6 +401,11 @@ extern "C" void tb710fu_ethernet_probe(void)
         printf("TB710FU Ethernet: disabled by en0=0\n");
         return;
     }
+    uint32_t wifiLevel = 0;
+    if (PE_parse_boot_argn("wifi", &wifiLevel, sizeof(wifiLevel)) && wifiLevel >= 5u) {
+        printf("TB710FU Ethernet: yielded en0 to Tb710fuWifiNet (wifi=%u)\n", wifiLevel);
+        return;
+    }
     thread_t thread = nullptr;
     if (kernel_thread_start(ethernetWorker, nullptr, &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);

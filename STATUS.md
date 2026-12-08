@@ -1,25 +1,39 @@
 # TB710FU Clean-Room Status
 
 > Authoritative compact status (hard limit: <= 80 lines; enforced by `.githooks/pre-commit`).
-> Mainline (`main`) & `dev` synced at hardware-verified **v61** (`47271591537` / `807f408`).
+> `main` is the release branch. Functional work is on `dev`.
 
-## Current Gate
+## Hardware-Verified Progress on `dev` · 2026-12-07
 
-- **Mainline (`main`) & `dev`**: **HARDWARE VERIFIED — FULL MACOS 27.3 120 Hz DESKTOP + NATIVE WI-FI 7 + NATIVE BLUETOOTH + TOUCH + VIRTUAL KEYBOARD**
-- **Verified Kernel**: Run `47271591537` (`807f408`, strict prelink `kernel.macho` `143,441,920` B, sha256 `5830d5c3...`), auto-login Data `46738687177` (`data.dbr` `21,848,208` B), L3 `NativeMetal@60f4f9f`.
-- **Verified Runtime Assets (`assets/verified/`)**:
-  - `v55-nativemetal-touch-wifi-bt.gpuaddon` (`28,995,528` B, 21 entries, sha256 `6e205919...`)
-  - `v55-nativemetal-touch-wifi.trustcache` (`451,420` B, 6 modules, sha256 `da96cb59...`)
-- **Canonical Boot-Args (`board.toml`)**: 989 B validated (`vsync=120`, `fb-gamma=2`, `tb710fu-dpu-scanout=1`, `dpu-scanout=2`, `gpu-power=9`, `gpu-metal=1`, `adsp=2`, `battery=1`, `tb710fu-cpufreq=4`, `tb710fu-touch=3`, `tb710fu-keys=1`, `tb710fu-backlight=1`, `wifi=5`, `bt=4`).
+- **`c5b4069` internal speakers (2026-12-09) — HARDWARE VERIFIED**: The PCM converter supplies deinterleaved unpacked PCM before the speaker upmix. Native ARM64e build and strict prelink `48112136970`, AVB verification, and signed B-slot readback passed. After macOS boot, Wi-Fi and persistent SSH recovered, CoreAudio selected TB710FU Speakers, ADSP playback completions advanced to at least 4,741, and amps `0x34`, `0x35`, and `0x37` enabled output (`SYSST=0x0211`). User confirmed audible music on the tablet.
 
-## Hardware-Verified Milestones (`v54`–`v61`)
+- **`c3a1945` four-amplifier recovery (2026-12-09)**: Amp `0x36` previously NACKed all I2C reads because its GPIO2 reset pad booted with eGPIO present and TLMM ownership clear. Claiming the reset pad follows Linux SM8650 pinctrl. Build and strict prelink `48120321586`, AVB and signed B-slot readback passed. After macOS boot and automatic Wi-Fi/SSH recovery, all four amps responded, loaded ACF and enabled output (`SYSST=0x0211`). SSH stereo test reached at least 1,180 DSP completions with zero I2C or PCM commit errors. The user confirmed normal playback after the fix.
 
-1. **120 Hz Zero-Copy 4-Pipe DPU Direct Scanout**: `vsync=120` with `VIG0..3` (`copy=0`, `misses=0`, notch-free ADT) + Adreno 750 `NativeMetal@60f4f9f` (`stage=9/9`, DCVS `903 MHz`).
-2. **Wi-Fi 7 (WCN7850 `17cb:1107`, `wifi=5`)**: SM8650 Stage-1 SMMU + MHI/QRTR/QMI/ath12k + `org.unixnu.wifi.control` (`unixnu-wpa_supplicant`) + native `IO80211Controller` (`en1`, `IFNET_SUBFAMILY_WIFI`, `Apple80211` UserClient); connected via macOS Control Center / System Settings (>1.05 GB transferred, zero drops).
-3. **Bluetooth (WCN7850 QUP2 SE6, `bt=4`)**: 3 Mbaud <1 s firmware load (`hmtbtfw20.tlv` + `hmtnv20.bin`, `BTFW.HAMILTON.2.0.1-00442-PATCHZ-1`), QCA IBS (`0xFE/0xFD/0xFC`), Apple/Broadcom VSC shim (`0xFC79`/`0xFC5A`/`0x0C5A`/`0x0C5B` + LE `oat`), programmed unicast `BD_ADDR`, `/dev/cu.BLTH` + native `bluetooth` IOService; `BlueTool` + `bluetoothd` online and working via macOS Control Center / System Settings.
-4. **Touch, Keys, Backlight PM & Virtual Keyboard**: NT36532 SPI touch (`tb710fu-touch=3`), SPMI keys (`tb710fu-keys=1`), dual SY7758 backlight PM (`tb710fu-backlight=1`), and `TB710FU Keyboard` virtual USB HID keyboard (`type <text>` via COM5).
-5. **Battery & CPU DVFS**: ADSP PAS/GLINK `IOPMPowerSource` battery telemetry + EPSS/L3 frequency scaling (`tb710fu-cpufreq=4`).
+- **`29ffc02` audio result (2026-12-09)**: Native ARM64e build and strict prelink `48099861660`, AVB verification, B-slot readback and macOS boot passed. DSP PRM accepted the secondary TDM bit clock at 12.288 MHz (`0x202`, status 0). Four PCM writes reached GLINK, then the graph timed out with zero `WRITE_DONE` and no speaker output enabled. Wi-Fi and persistent SSH recovered after the reboot.
 
-## Next on `dev`
+- **Latest COM5 observation**: `power` answered with ADSP stage 13 and `audio stage=0/4`, reporting the AW88461 ACF unreadable. One local `f378fff` pair used `awinic/aw88461_tb710fu.bin` in NGPUADD2, while its driver searched the Data path and `EFI/UniXNU/firmware/Adsp/` only. Both local `f378fff` pairs passed AVB payload checks. Exact flashed revision and the initial zero-byte capture's cause remain unverified.
+- **`250b94d` hardware result**: Native run `47781670077`, strict prelink `47783526843`, and signed B-slot partition readback passed. On a monitored reboot, the ACF loaded on three amplifiers. The streaming worker then panicked in XNU's cache-line zero path on low DRAM (`ESR=0x96000061`, `FAR=buffer+0x40`). Low DRAM outside XNU's DRAM aperture uses Device attributes for this mapping. The follow-up uses aligned scalar stores, preserving the Stage-1 identity routes.
+- **B-slot image**: `dev@0a75d66` (native `47785459039`, strict prelink `47786860610`). B-slot readback, `WindowServer`, and audio graph `4/4` passed. User reported silence while COM5 showed over 2,500 DSP replies. The stock ACF leaves `SYSCTRL.ULS_HMUTE` set. Release startup mute only after successful PCM transfer and amplifier clock/boost readiness. Audible output awaits verification.
+- **Mac App Store & FairPlay/ACM (`f6c180e`, `2c0a749`, `d55b8a4`) — HARDWARE VERIFIED**:
+  - Prelinked `com.apple.driver.FairPlayIOKit` + `com.apple.driver.AppleCredentialManager` (`acm_fastsim=1` fixes black desktop SEP timeout), ported `UniXNU@cf924b27` (`vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd`), backported `SoftwareAES@e060206f` (`0x899` FairPlay wrapping key), and injected `serial-number=TB7631DACB7`.
+  - User confirmed native Mac App Store downloads work cleanly.
+- **Native macOS Backlight Slider & Auto-Sleep (`79f94a3`, `6d3f500`, `fe4b1ea`) — HARDWARE VERIFIED**:
+  - Merged `codex/tb710fu-audio-mic` (`9788608`, `d1898d1`, `37bd506`) with auto-sleep blank fix intact.
+  - Native macOS Control Center / System Settings brightness slider drives both SY7758 chips (`tb710fu-backlight=2`, `sets=52 native=52 err=0`).
+- **Power, Thermal & Memory Smoothness (`6336718`, `c6fa441`, `f7efe73`) — HARDWARE VERIFIED**:
+  - Fixed 118 kHz APPS RSC SPI 5 IRQ storm (`cpu0` IRQ rate dropped 370x; `ADSP rsc_for=0 ipcc_for=0`).
+  - Added real PMIC-GLINK `AppleSMC` (`Tb710fuSmc.cpp`), fixing `PerfPowerServices` 100% CPU loop (~90x reduction).
+  - Tuned GPU DCVS (366/422 MHz UI floors, 72–82°C smooth thermal taper vs 90°C cliff), CPU/DDR touch boost, and ported 3 upstream `UniXNU` macOS VM patches (`0018` `macos-pageout-balance`, `0019` `4K 4x free-page reserve + idle compressor`, `0020` `memorystatus-clean-warn`).
+  - Verified on hardware: 3–6 vsync frame lag dropped >3x (87% of frames in tightest 2-vsync bucket), GPU peak 720 MHz / idle 231 MHz (`54.5°C`), `faults=0/0/0`.
+- **AW88461 + ADSP Speaker Audio & CoreAudio HAL (`8835b2e`..`d32a8be`) — HARDWARE VERIFIED STAGE 4/4 (HAL STAGED)**:
+  - Enabled GCC `i2c_hub_4` clocks (`0x152008`), `gpio72/73` `i2chub0_se4` pinmux, 100 kHz SCL counters, AW88461 reset release, 8-bit register wire format, and GENI NACK drain; packed `aw88461_tb710fu.bin` in NGPUADD2 RAM addon.
+  - Verified on hardware: 3/4 AW88461 amps (`0x34`/`0x35`/`0x37`, chip ID `0x2308`) load all 75 stock ACF pairs (`10/10` readback ok, `267` I2C ops, 0 write errors), and with `2ch/16bit@48000` on `I2S_SD0=1` ADSP AudioReach reaches `stage=4/4` (`step=19` Running, `st=0`, `gpr=14/11/1`).
+  - Built and staged `Tb710fuAudio.driver` (`hal/Tb710fuAudioPlugIn.c`, CDHash `871ffe0c...` in trustcache) to `/private/var/ngpu/audio/Tb710fuAudio.driver` (ready to copy to `/Library/Audio/Plug-Ins/HAL/`).
+- **PlayCover iOS App Launch (`592fba9`, `d32a8be`) — FLASHED, AWAITING USER APP LAUNCH TEST**:
+  - Root-caused `minecraftpe` & `Runner/UZN` crashes: `F_CHECK_LV` (`different Team IDs`) under release AMFI ignoring `amfi_get_out_of_my_way=1`.
+  - Added `patches/xnu/core/0021-tb710fu-adhoc-library-validation.patch` relaxing `mac_file_check_library_validation` only for non-platform ad-hoc processes (`TeamID==NULL`) under `no-lc=1`.
 
-- Audio (CoreAudio HAL / speaker output), camera sensors, and power/suspend refinements.
+## Current Release Baseline (`main`)
+
+- **Four-speaker playback**: Signed B-slot image from `c3a1945`, native build and strict prelink `48120321586`.
+- **Previous v61 desktop baseline**: Run `47271591537` (`807f408`), auto-login Data `46738687177`, L3 `NativeMetal@60f4f9f`.

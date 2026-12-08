@@ -358,6 +358,7 @@ static int receive_one(QcomGlink *g)
         if ((c = by_rcid(g, param1)))
             for (unsigned k = 0; k < QCOM_GLINK_MAX_REMOTE_INTENTS; ++k)
                 if (c->remote[k].valid && c->remote[k].id == param2) {
+                    if (c->remote[k].busy) c->tx_done++;
                     c->remote[k].busy = 0;
                     if (cmd == QCOM_GLINK_RX_DONE) c->remote[k].valid = 0;
                     break;
@@ -448,6 +449,7 @@ int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *c, const void *data, uint32_
         return QcomGlinkAgain;
     }
     c->remote[best].busy = 1;
+    c->tx_data++;
     if (g->kick) {g->kick_pending = 0; g->kick(g->kick_context);}
     return QcomGlinkOk;
 }

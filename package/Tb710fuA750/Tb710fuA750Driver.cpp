@@ -1641,22 +1641,38 @@ done:
 // ---- GPU IRQ & hang restart callbacks ----
 void gpuInterruptHandler(void *cookie)
 {
-    uint32_t st = 0;
-    if (cpRead32(cookie, TB_CP_RBBM_INT_0_STATUS, &st) || st == UINT32_MAX) {
+    static uint32_t sForeignIrq = 0;
+    uint32_t raw = 0;
+    if (cpRead32(cookie, TB_CP_RBBM_INT_0_STATUS, &raw) || raw == UINT32_MAX) {
         (void)armcpu_spi_mask(kGpuIrqSpi, true);
         return;
     }
-    st &= TB_CP_A750_GPU_IRQ_MASK;
-    if (!st) return;
     const auto &io = *static_cast<const ShengGmuIo *>(cookie);
+    const uint32_t st = raw & TB_CP_A750_GPU_IRQ_MASK;
+    if (!st) {
+        if (raw) {
+            (void)cpWrite32(cookie, TB_CP_RBBM_INT_CLEAR_CMD, raw);
+            (void)io.barrier(io.cookie);
+        }
+        if (++sForeignIrq == 1u || sForeignIrq == 64u) {
+            printf("TB710FU A750: unexpected GPU IRQ #%u raw=%08x\n", sForeignIrq, raw);
+        }
+        if (sForeignIrq >= 64u) {
+            (void)armcpu_spi_mask(kGpuIrqSpi, true);
+        }
+        return;
+    }
+    sForeignIrq = 0;
     if (cpWrite32(cookie, TB_CP_RBBM_INT_CLEAR_CMD, st) || io.barrier(io.cookie)) {
         (void)armcpu_spi_mask(kGpuIrqSpi, true);
         return;
     }
     native_adreno_gpu_interrupt(st);
-    if ((st & (1u << 20)) && __atomic_load_n(&gGpuIdleWaiters, __ATOMIC_ACQUIRE)) {
-        __atomic_add_fetch(&gGpuIdleWakeGen, 1u, __ATOMIC_RELEASE);
-        thread_wakeup(event_t(&gGpuIdleEvent));
+    if (st & (1u << 20)) {
+        if (__atomic_load_n(&gGpuIdleWaiters, __ATOMIC_ACQUIRE)) {
+            __atomic_add_fetch(&gGpuIdleWakeGen, 1u, __ATOMIC_RELEASE);
+            thread_wakeup(event_t(&gGpuIdleEvent));
+        }
     }
 }
 
@@ -1720,6 +1736,8 @@ bool sendDcvsVote(unsigned level)
     return true;
 }
 
+extern "C" uint64_t tb710fu_touch_last_mach(void);
+
 void dcvsWorker(void *, wait_result_t)
 {
     constexpr uint32_t kBusyMask = 0x23b0eu, kCtrSel = 0x1f841u, kCtrEn = 0x1f840u, kBusyLo = 0x1f844u;
@@ -1751,14 +1769,17 @@ void dcvsWorker(void *, wait_result_t)
     unsigned stockDvfs = 0;
     PE_parse_boot_argn("gpu-stock-dvfs", &stockDvfs, sizeof(stockDvfs));
     unsigned ceiling = 4u, level = 1u;
-    uint64_t prevTime = mach_absolute_time(), quietNs = 0;
+    uint64_t prevTime = mach_absolute_time(), quietNs = 0, lastFenceTime = 0;
+    uint32_t prevSub = 0, prevRet = 0;
+    (void)native_adreno_fences(&prevSub, &prevRet);
     bool cooling = false;
     native_gpu_dcvs[0] = 1u;
     __atomic_store_n(&gDcvsState, 3u, __ATOMIC_RELAXED);
     __atomic_store_n(&gDcvsPeakMHz, kTbGpuMHz[level], __ATOMIC_RELAXED);
 
+    uint64_t idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
     for (;;) {
-        IOSleep(stockDvfs == 1u ? 16 : 32);
+        IOSleep(static_cast<uint32_t>(idleSleepMs));
         uint32_t ticks = 0;
         if (!hfiHealthy() || hfiCoreRead32(kBusyLo, ticks)) break;
         const uint64_t now = mach_absolute_time();
@@ -1769,8 +1790,9 @@ void dcvsWorker(void *, wait_result_t)
         prevTime = now;
         const bool ok = ns && ns <= 1000000000ull && busyNs <= ns + 1000000ull &&
                         readGpuTemperature(thermal->getVirtualAddress(), temp);
-        constexpr int kCoolTemp = kTbGpuTripDeciC - kTbGpuHysteresisDeciC;
-        constexpr int kResumeTemp = kTbGpuTripDeciC - 2 * kTbGpuHysteresisDeciC;
+        constexpr int kSoftTemp = 720; /* 72.0C: start smooth frequency taper */
+        constexpr int kCoolTemp = 820; /* 82.0C: hard thermal cool floor */
+        constexpr int kResumeTemp = 760; /* 76.0C: exit hard thermal cool */
         if (!ok || temp >= kCoolTemp) cooling = true;
         else if (temp <= kResumeTemp) cooling = false;
 
@@ -1781,17 +1803,72 @@ void dcvsWorker(void *, wait_result_t)
             gDcvsBcl = (r == AdrenoHfiSuccess && !err) ? 1u : 2u;
             if (gDcvsBcl == 1u) ceiling = kTop;
         }
+        uint32_t curSub = 0, curRet = 0;
+        if (native_adreno_fences(&curSub, &curRet) && curSub != prevSub) {
+            prevSub = curSub;
+            lastFenceTime = now;
+        }
+        uint64_t fenceAgeNs = 1000000000ull;
+        if (lastFenceTime && now >= lastFenceTime) {
+            absolutetime_to_nanoseconds(now - lastFenceTime, &fenceAgeNs);
+        }
+        uint64_t touchAgeNs = 1000000000ull;
+        const uint64_t lastTouch = tb710fu_touch_last_mach();
+        if (lastTouch && now >= lastTouch) {
+            absolutetime_to_nanoseconds(now - lastTouch, &touchAgeNs);
+        }
+        const bool touchBoost = (touchAgeNs <= 200000000ull);
         const uint64_t busy = ok ? (busyNs < ns ? busyNs : ns) : 0u;
         const unsigned pct = ok ? static_cast<unsigned>((busy * 100u) / ns) : 0u;
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);
+
+        /* Thermal-aware proportional DCVS across the 12 OPP levels (231..903 MHz):
+         * keep light UI/scrolling cool at 366..500 MHz instead of jumping straight
+         * to 629..903 MHz, ramp smoothly up to 903 MHz under sustained >= 55-75%
+         * load, and taper linearly between 72C and 82C to prevent bang-bang stutter. */
+        const bool extended = (stockDvfs == 1u && ceiling == kTop);
+        const unsigned uiFloor = (extended && ok && touchBoost)
+                                     ? 4u /* 422 MHz */
+                                     : ((extended && ok && fenceAgeNs <= 150000000ull) ? 3u /* 366 MHz */ : 1u);
+        idleSleepMs = (level == 1u && !cooling && !touchBoost && pct < 3u && fenceAgeNs >= 400000000ull)
+                          ? 100u
+                          : ((stockDvfs == 1u) ? 16u : 32u);
         unsigned target = level;
-        if (cooling) { target = 1u; quietNs = 0; }
-        else if (pct >= 40u) { target = ceiling; quietNs = 0; }
-        else if (pct >= 25u && level < ceiling) { target = (level + 2u <= ceiling) ? level + 2u : ceiling; quietNs = 0; }
-        else if (pct < 20u) {
+        if (cooling) {
+            target = (level > 3u) ? 3u : 1u;
+            quietNs = 0;
+        } else if (pct >= 75u) {
+            target = (level + 2u <= ceiling) ? level + 2u : ceiling;
+            quietNs = 0;
+        } else if (pct >= 55u) {
+            target = (level + 1u <= ceiling) ? level + 1u : ceiling;
+            quietNs = 0;
+        } else if (pct >= 35u) {
+            if (level < 6u && level < ceiling) target = level + 1u;
+            quietNs = 0;
+        } else if (pct >= 20u || touchBoost) {
+            if (level < uiFloor) target = uiFloor;
+            quietNs = 0;
+        } else if (pct >= 5u) {
             quietNs += ns;
-            if (quietNs >= 400000000ull) { target = pct ? (level > 2u ? level - 2u : 1u) : 1u; quietNs = 0; }
-        } else { quietNs = 0; }
+            if (quietNs >= 120000000ull) {
+                const unsigned floorLvl = (fenceAgeNs <= 150000000ull) ? uiFloor : 1u;
+                target = (level > floorLvl) ? level - 1u : floorLvl;
+                quietNs = 0;
+            }
+        } else {
+            quietNs += ns;
+            if (quietNs >= 180000000ull) {
+                target = 1u;
+                quietNs = 0;
+            }
+        }
+        if (!cooling && extended && ok && temp > kSoftTemp) {
+            const unsigned span = static_cast<unsigned>(kCoolTemp - kSoftTemp);
+            const unsigned headroom = (temp < kCoolTemp) ? static_cast<unsigned>(kCoolTemp - temp) : 0u;
+            const unsigned limit = 3u + (ceiling - 3u) * headroom / span;
+            if (target > limit) target = limit;
+        }
         if (target != level) {
             if (!sendDcvsVote(target)) { native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1u; break; }
             level = target;

@@ -27,6 +27,12 @@ SOURCE_IMAGE_BASELINES = {
     # Independently verified retained dual-live test bundle, run 44124706860.
     'a07f25494968562b8d34a26bf3591b267956959a17850dff68d38e9f440790f2':
         '3fd43a5a7adc0275eb8d241b94f1c2520b6b630ae912c3eff4a3869d76228e04',
+    # The pl93 pair that was flashed and booted on the device. Its inner and top
+    # level SHA256_RSA4096 signatures verify against this project's key, its
+    # vbmeta carries the same 23 raw descriptors, and its public key metadata is
+    # empty, so it can serve as a baseline for the next signed pair.
+    '904e4fb896012f9c279b23b456ff38a221bf11cf1e58ea867fbb1ca6264406b9':
+        '7f42480ed2dd495289df0d5dc5376fde6e49be3031dd1d739aae60cbbc450799',
 }
 
 

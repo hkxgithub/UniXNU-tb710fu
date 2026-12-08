@@ -34,6 +34,7 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" volatile int32_t native_tb710fu_wifi_stats[16];
 extern "C" void tb710fu_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_Tb710fuWifiNet.cpp");
+extern "C" errno_t ifnet_set_link_quality(ifnet_t interface, int quality);
 
 #define TB_SIOCSA80211 0x802869c8UL
 #define TB_SIOCGA80211 0xc02869c9UL
@@ -407,6 +408,11 @@ void applyLink(Tb710fuWifiNetObj *obj, bool up)
     } else {
         setLink(obj, kIONetworkLinkValid, nullptr, 0ULL, nullptr);
     }
+    if (obj->iface && gLiveIfaceVtable) {
+        typedef ifnet_t (*GetIfnetFn)(const void *);
+        ifnet_t ifp = ifaceSlot<GetIfnetFn>(kIfaceSlotGetIfnet)(obj->iface);
+        if (ifp) (void)ifnet_set_link_quality(ifp, up ? 100 : -2);
+    }
 }
 
 IOReturn wifi_enable(void *self, void *)
@@ -483,6 +489,12 @@ bool wifi_start(void *self, IOService *provider)
         return false;
     }
     obj->iface = iface;
+    /* IONetworkInterface::isPrimaryInterface() answers from these two flags, and
+     * airportd ignores an interface that does not claim to be the primary one:
+     * it scans through it but never asks the driver to associate. The controller
+     * already carries IOBuiltin; the interface needs its own copy. */
+    iface->setProperty("IOBuiltin", true);
+    iface->setProperty("IOPrimaryInterface", true);
     iface->setProperty("IO80211InterfaceRole", "Infrastructure");
     iface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd");
     iface->registerService();
@@ -668,7 +680,10 @@ extern "C" bool sheng_ethernet_wifi_attach(int (*output)(mbuf_t), int (*request)
     gWifiKernelRequest = kernelRequest;
     gWifiOutput = output;
     if (obj->enabled) applyLink(obj, false);
-    printf("TB710FU WifiNet: Apple80211 attached to %p\n", (void *)obj);
+    if (obj->iface) {
+        static_cast<IOService *>(obj->iface)->registerService();
+    }
+    printf("TB710FU WifiNet: Apple80211 attached to %p (re-registered en0)\n", (void *)obj);
     return true;
 }
 

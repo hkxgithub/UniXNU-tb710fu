@@ -35,11 +35,15 @@ archives = [
   "build-tb710fu-a750.py",
   "build-tb710fu-power.py",
   "build-tb710fu-adsp.py",
+  "build-tb710fu-audio.py",
   "build-tb710fu-input.py",
   "build-tb710fu-wifi.py",
   "build-tb710fu-bt.py",
   "build-tb710fu-source-storage-archive.py",
 ]
+
+[kernel.prelink]
+tool = "scripts/prelink-tb710fu-kernel.py"
 
 [package.defconfig]
 "macos-27.3-26C5035r" = "tb710fu_macos_defconfig"
@@ -122,12 +126,12 @@ size_mib = 86
 # Canonical macOS 27.3 Desktop boot-args (single source of truth; tools/tb710fu_bootargs.py
 # reads this list so packaging never drops battery, GPU DVFS, 60 Hz vsync, touch, or panic guards).
 kernel_args = [
-  "-v",
   "serial=3",
   "debug=0x14e",
   "kt_fixed_zones=120",
   "-no_slto_panic",
   "use_contiguous_hint=0",
+  "vm_compression_limit=524288",
   "native-source-storage=1",
   "native-ufs-root=1",
   "tb710fu-cdc=1",
@@ -136,21 +140,20 @@ kernel_args = [
   "smp=1",
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
-  "sheng-data-persist=2",
   "data-persist=2",
   "apfs-boot-shim=1",
   "disable-watchdogd=1",
   "aks=1",
   "aks-sls=3",
+  "acm_fastsim=1",
+  "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd",
   "no-lc=1",
   "timebase-hz=24000000",
   "kern.maxvnodes=65536",
-  "ml-timeout-sched-preemption=0",
   "sched_preemption_disable_debug_mode=0",
-  "ml-timeout-interrupt-masked=0",
   "interrupt-masked-debug-mode=0",
   "tb710fu-gop=1",
-  "tb710fu-gop-settle=20000",
+  "tb710fu-gop-settle=2000",
   "offline-legacy-gop=1",
   "offline-legacy-validate=1",
   "offline-legacy-transfer=1",
@@ -168,15 +171,15 @@ kernel_args = [
   "gpu-bundle-system=1",
   "gpu-stock-dvfs=1",
   "adsp=2",
+  "audio=4",
   "battery=1",
   "tb710fu-cpufreq=4",
   "tb710fu-touch=3",
   "tb710fu-keys=1",
-  "tb710fu-backlight=1",
+  "tb710fu-backlight=2",
   "diag=1",
   "tum=g",
   "tb710fu-gop-frame=1",
-  "tb710fu-dpu-scanout=1",
   "dpu-scanout=2",
   "wifi=5",
   "bt=4",
@@ -198,5 +201,7 @@ partially-occluded-display = 0
 
 [payload.adt]
 chip_id = "0x6050"
-owned_memory_size = "0x140000000"
+owned_memory_size = "0x180000000"
 owned_memory_excluded_ranges = 64
+owned_memory_outside_ranges = 64
+owned_memory_outside_reserved = ["0xa6100000:0xf00000", "0xd0000000:0x10000"]
