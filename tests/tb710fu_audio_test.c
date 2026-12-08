@@ -557,13 +557,14 @@ static void testReach(void)
 
     /* The bit clock the amplifiers gate their unmute on is a PRM vote, not an APM parameter. */
     const uint32_t prm = tb710fu_ar_prm_clock(packet, (uint32_t)sizeof packet, &gpr, 20,
-                                              TB710FU_AR_CLK_SEC_TDM_IBIT, 48000u * 4u * 32u);
+                                              TB710FU_AR_CLK_SEC_TDM_IBIT, 48000u * 8u * 32u);
     CHECK(prm > TB710FU_GPR_HEADER_BYTES, "the bclk request encodes");
     CHECK_EQ(tb710fu_gpr_decode(packet, prm, &decoded), Tb710fuGprOk, "bclk request decodes");
     CHECK_EQ(decoded.opcode, TB710FU_AR_OP_PRM_REQUEST, "bclk is a PRM request");
     CHECK_EQ(decoded.dst_port, TB710FU_GPR_PORT_PRM, "and it goes to the resource manager");
     CHECK_EQ(decoded.token, 20, "the PRM request carries its token");
-    CHECK(containsWord(packet, prm, TB710FU_AR_CLK_SEC_TDM_IBIT), "the SEC_TDM clock id is named");
+    CHECK_EQ(le32(decoded.payload + 36), 0x202u, "PRM uses the secondary TDM wire clock ID");
+    CHECK_EQ(le32(decoded.payload + 40), 12288000u, "eight 32-bit slots require a 12.288 MHz bit clock");
 
     Tb710fuFormat client = speaker;
     client.bits = TB710FU_AUDIO_CLIENT_PCM_BITS;

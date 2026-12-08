@@ -533,28 +533,19 @@ void Tb710fuAudioDevice::enablePlaybackAmps(uint64_t now)
     if (!pending) ampEnableAttempts = kAttempts;
 }
 
-/*
- * The TDM bit clock (dai@40's "bclk") is served by the DSP's own resource manager: sm8650.dtsi
- * clocks = <&q6prmcc LPASS_CLK_ID_SEC_TDM_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>. Linux gets it
- * through q6prm, which votes on PRM port 2 over GPR. Nothing on the macOS side ever did, so the
- * LPASS never started the SEC_TDM bit clock and the amplifiers stayed in SYSST.NOCLKS.
- *
- * The request is fire-and-forget: it goes out on the same GLINK channel the graph uses, and any
- * answer lands in the ring as an unclaimed PRM completion, which the graph counts as foreign.
- * Losing that race must not stop the graph, so the answer is not awaited here.
- */
-bool Tb710fuAudioDevice::requestTdmClock()
+/* Vote for the secondary interface's internal bit clock before opening the speaker graph. */
+void Tb710fuAudioDevice::requestSpeakerClock()
 {
     uint8_t packet[kMessage];
     /* One bclk per slot bit: rate x slots x slot_width, from the same TDM frame the endpoint runs. */
     const uint32_t slots = graphConfig.tdm.slots ? graphConfig.tdm.slots : options.speakerChannels;
     const uint32_t slotBits = graphConfig.tdm.slot_bits ? graphConfig.tdm.slot_bits : options.speakerBits;
     const uint32_t hz = options.rate * slots * slotBits;
-    const uint32_t bytes = tb710fu_ar_prm_clock(packet, sizeof packet, &graph.gpr, 0,
-                                                TB710FU_AR_CLK_SEC_TDM_IBIT, hz);
+    const uint32_t clock = graphConfig.tdm.use_tdm ? TB710FU_AR_CLK_SEC_TDM_IBIT : TB710FU_AR_CLK_SEC_I2S_IBIT;
+    const uint32_t bytes = tb710fu_ar_prm_clock(packet, sizeof packet, &graph.gpr, 0, clock, hz);
     if (!bytes) {
         tb710fu_audio_note("prm: bclk request did not encode\n");
-        return false;
+        return;
     }
     /* The builder wrote token 0; give it a real one so a completion can be told apart. */
     const uint32_t token = graph.gpr.next_token + 1u;
@@ -565,10 +556,8 @@ bool Tb710fuAudioDevice::requestTdmClock()
     packet[19] = (uint8_t)(token >> 24);
     graph.gpr.sent++;
     const int rc = pushPacket(packet, bytes);
-    printf("TB710FU audio: prm bclk request clock=%u hz=%u token=%u rc=%d\n",
-           (unsigned)TB710FU_AR_CLK_SEC_TDM_IBIT, hz, token, rc);
-    tb710fu_audio_note("prm bclk %u Hz rc=%d\n", hz, rc);
-    return rc == 0;
+    printf("TB710FU audio: prm bclk request clock=0x%x hz=%u token=%u rc=%d\n", clock, hz, token, rc);
+    if (!rc) speakerClockToken = token;
 }
 
 bool Tb710fuAudioDevice::bringUpGraph()
@@ -903,6 +892,14 @@ void Tb710fuAudioDevice::serviceRing()
         ringHead = (ringHead + 1) % kRing;
         ringCount--;
         IOSimpleLockUnlock(ringLock);
+        Tb710fuArAnswer answer;
+        const int kind = tb710fu_ar_parse(packet, length, &answer);
+        if (speakerClockToken && answer.token == speakerClockToken && answer.src_port == TB710FU_GPR_PORT_PRM &&
+            ((kind == Tb710fuArPrmDone && answer.opcode == TB710FU_AR_OP_PRM_REQUEST_DONE) ||
+             (kind == Tb710fuArBasicResult && answer.result_opcode == TB710FU_AR_OP_PRM_REQUEST))) {
+            printf("TB710FU audio: prm bclk response opcode=0x%x status=0x%x\n", answer.opcode, answer.status);
+            continue;
+        }
         const uint32_t activeStep = graph.step;
         if (tb710fu_graph_packet(&graph, packet, length) < 0) {
             lastError = Tb710fuAudioErrorGraph;
@@ -935,10 +932,9 @@ void Tb710fuAudioDevice::tickOnce()
         }
         // Start command deadlines only when the remote GLINK channel can answer.
         if (graph.step != Tb710fuGraphFailed && linkReady()) {
-            /* The native TDM endpoint drives its clocks in internal-sync mode. Linux's
-             * DT clock index 37 is not a resource ID in the PRM wire protocol. */
-            if (!graph.config.tdm.use_tdm && !tdmClockRequested && graph.step != Tb710fuGraphSpfProbe)
-                tdmClockRequested = requestTdmClock();
+            if (graphConfig.tdm.interface == 1u && graphConfig.tdm.ws_source == 1u &&
+                !speakerClockToken && graph.step != Tb710fuGraphSpfProbe)
+                requestSpeakerClock();
             serviceRing();
             (void)tb710fu_graph_timeout(&graph, now);
             (void)tb710fu_graph_pump(&graph, now);

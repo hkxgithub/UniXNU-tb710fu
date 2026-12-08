@@ -141,9 +141,9 @@ uint32_t tb710fu_ar_read(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr,
 #define TB710FU_AR_OP_PRM_REQUEST_DONE 0x02001002u
 #define TB710FU_AR_OP_PRM_RELEASE_DONE 0x02001003u
 #define TB710FU_AR_CLK_TX_CORE_MCLK 0x30Cu
-/* sm8650.dtsi: dai@40 clocks = <&q6prmcc LPASS_CLK_ID_SEC_TDM_IBIT ...>, name "bclk".
- * qcom,q6dsp-lpass-ports.h: LPASS_CLK_ID_SEC_TDM_IBIT 37, LPASS_CLK_ATTRIBUTE_COUPLE_NO 1. */
-#define TB710FU_AR_CLK_SEC_TDM_IBIT 37u
+/* DSP wire IDs for the secondary bit clocks, from Qualcomm's apr_audio-v2.h. */
+#define TB710FU_AR_CLK_SEC_I2S_IBIT 0x102u
+#define TB710FU_AR_CLK_SEC_TDM_IBIT 0x202u
 #define TB710FU_AR_CLK_COUPLE_NO 1u
 #define TB710FU_AR_HW_MACRO 1u
 #define TB710FU_AR_HW_DCODEC 2u
