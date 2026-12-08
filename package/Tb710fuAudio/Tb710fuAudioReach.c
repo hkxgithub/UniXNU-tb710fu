@@ -25,6 +25,11 @@
 #define PARAM_MFC_OUTPUT 0x08001024u
 #define PARAM_HW_EP_MF 0x08001017u
 #define PARAM_FRAME_SIZE_FACTOR 0x08001018u
+/* The hardware endpoint's DMA alignment. The board's own AudioReach client (caihong's OPD2404
+ * PadAudioReach.c) sends this after the frame-size factor with the value 2, "MSB aligned
+ * (32-bit TDM)". Without it the sink accepted the graph and never rendered a period, so the
+ * shared-memory writer never answered a WRITE_DATA. */
+#define PARAM_DMA_DATA_ALIGN 0x0800106Au
 #define PARAM_PCM_OUTPUT 0x08001008u
 #define PARAM_MEDIA_FORMAT 0x0800100Cu
 #define PARAM_CODEC_DMA_INTF 0x08001063u
@@ -305,6 +310,13 @@ uint32_t tb710fu_ar_config_speaker(uint8_t *out, uint32_t capacity, const Tb710f
     }
     hw_ep_mf(&w, TB710FU_AR_IID_SPEAKER_I2S, format);
     frame_size_factor(&w, TB710FU_AR_IID_SPEAKER_I2S);
+    if (tdm->use_tdm) {
+        /* 2 = MSB aligned. The endpoint refuses to render a 32-bit TDM frame without it, so no
+         * WRITE_DATA ever completed and the amplifiers stayed muted. */
+        const uint32_t align = param_begin(&w, TB710FU_AR_IID_SPEAKER_I2S, PARAM_DMA_DATA_ALIGN);
+        put32(&w, 2u);
+        param_end(&w, align);
+    }
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }

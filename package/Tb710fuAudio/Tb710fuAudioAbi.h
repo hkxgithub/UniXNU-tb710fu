@@ -32,7 +32,7 @@ extern "C" {
 #endif
 
 #define TB710FU_AUDIO_ABI_MAGIC 0x54413130u     /* "TA10" */
-#define TB710FU_AUDIO_ABI_VERSION 3u
+#define TB710FU_AUDIO_ABI_VERSION 4u
 #define TB710FU_AUDIO_PROPERTY "tb710fu-audio"
 #define TB710FU_AUDIO_PROVIDER_CLASS "Tb710fuAudioDevice"
 #define TB710FU_AUDIO_UC_CLASS "Tb710fuAudioUserClient"

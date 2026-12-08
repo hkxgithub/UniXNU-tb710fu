@@ -866,8 +866,20 @@ bool Tb710fuAudioDevice::linkReady()
 int Tb710fuAudioDevice::pushPacket(const uint8_t *packet, uint32_t bytes)
 {
     if (!linkReady() || !tb710fu_power_link_send) return -1;
-    // Complete writes to the write-combined DSP buffer before sending a DMA command.
-    __asm__ volatile("dsb oshst" ::: "memory");
+    // The DSP reads the period through its own SMMU mapping, so the write-combined buffer has to
+    // reach memory before the command that points at it. HAL-written samples sit in the CPU's
+    // write-combining buffers otherwise and the endpoint renders silence. This is what the board's
+    // own client does before every period (caihong's PadAudio.cpp cacheClean: dc cvac + dsb sy).
+    if (sharedHeader) {
+        uint64_t ctr = 0;
+        __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+        const uintptr_t line = 4u << ((ctr >> 16) & 15u);
+        const uintptr_t begin = reinterpret_cast<uintptr_t>(sharedHeader) & ~(line - 1u);
+        const uintptr_t end = reinterpret_cast<uintptr_t>(sharedHeader) + sharedBytes;
+        for (uintptr_t at = begin; at < end; at += line)
+            __asm__ volatile("dc cvac, %0" :: "r"(at) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
     return tb710fu_power_link_send(link, packet, bytes) ? -1 : 0;
 }
 
@@ -923,15 +935,18 @@ void Tb710fuAudioDevice::tickOnce()
             serviceRing();
             (void)tb710fu_graph_timeout(&graph, now);
             (void)tb710fu_graph_pump(&graph, now);
-            if (graph.step == Tb710fuGraphRunning && graph.handle && !graph.waiting && sharedHeader) {
-                const uint32_t consumed = sharedHeader->consumed;
+            if (graph.step == Tb710fuGraphRunning && graph.handle && sharedHeader) {
+                /* Keep the endpoint's queue topped up: it only renders while it holds periods, and
+                 * the ring never holds more chunks than the queue is deep, so a period is handed
+                 * over exactly once. */
+                uint32_t consumed = sharedHeader->consumed;
                 const uint32_t produced = sharedHeader->produced;
-                if (consumed < produced) {
+                while (consumed < produced &&
+                       tb710fu_graph_data_count(&graph) < TB710FU_GRAPH_DATA_DEPTH) {
                     const uint32_t chunk = consumed % TB710FU_AUDIO_CHUNKS;
                     const uint64_t offset = TB710FU_AUDIO_SHARED_HEADER + chunk * TB710FU_AUDIO_CHUNK_BYTES;
-                    if (!tb710fu_graph_write(&graph, offset, TB710FU_AUDIO_CHUNK_BYTES, now)) {
-                        sharedHeader->consumed = consumed + 1u;
-                    }
+                    if (tb710fu_graph_write(&graph, offset, TB710FU_AUDIO_CHUNK_BYTES, now)) break;
+                    sharedHeader->consumed = ++consumed;
                 }
             }
         }

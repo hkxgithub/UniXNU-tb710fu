@@ -539,7 +539,7 @@ static void testReach(void)
     withTdm.use_tdm = 1;
     withTdm.slots = 8;
     const uint32_t cfgTdm = tb710fu_ar_config_speaker(packet, (uint32_t)sizeof packet, &gpr, 10, &speaker, &withTdm);
-    CHECK_EQ(cfgTdm, cfg + 16, "the TDM frame parameter replaces the I2S parameter");
+    CHECK_EQ(cfgTdm, cfg + 40, "the TDM frame parameter adds the DMA alignment the I2S path lacks");
     const uint8_t *intf = packet + TB710FU_GPR_HEADER_BYTES + 16;
     CHECK_EQ(le32(intf + 4), 0x0800101Bu, "TDM interface parameter ID");
     CHECK_EQ(le32(intf + 8), 28u, "TDM interface payload excludes transport padding");
@@ -548,6 +548,12 @@ static void testReach(void)
     CHECK_EQ(le32(intf + 28), 0xFu, "four active slots");
     CHECK_EQ(le32(intf + 32), 0x00200008u, "eight 32-bit slots");
     CHECK_EQ(le32(intf + 36) | le32(intf + 40), 0u, "DSP_B short sync, delay zero");
+    /* The hardware endpoint's DMA alignment: 2 = MSB aligned, the value the board's own
+     * AudioReach client sends after the frame-size factor for a 32-bit TDM frame. */
+    const uint8_t *alignParam = intf + 48 + 32 + 24;   /* TDM block, media format, frame-size factor */
+    CHECK_EQ(le32(alignParam), TB710FU_AR_IID_SPEAKER_I2S, "the alignment goes to the speaker endpoint");
+    CHECK_EQ(le32(alignParam + 4), 0x0800106Au, "DMA data alignment parameter ID");
+    CHECK_EQ(le32(alignParam + 16), 2u, "MSB aligned");
 
     /* The bit clock the amplifiers gate their unmute on is a PRM vote, not an APM parameter. */
     const uint32_t prm = tb710fu_ar_prm_clock(packet, (uint32_t)sizeof packet, &gpr, 20,
@@ -786,41 +792,74 @@ static void testEngine(void)
                      "capture I/O is available only with a capture graph");
             CHECK_EQ(apm.graph.read_started, capture, "read starts only with capture enabled");
             CHECK_EQ(apm.graph.read_done, capture, "DSP read completion is parsed and accepted");
-            CHECK_EQ(apm.graph.waiting, 0, "no command remains in flight");
+            CHECK_EQ(tb710fu_graph_data_count(&apm.graph), 0u, "no command remains in flight");
             int accepted = 0;
             apm.graph.port = (Tb710fuAudioPort){sentNowhere, &accepted};
             CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x3800, 0x1000, 6000), -1,
                      "a chunk must fit in the mapped region");
-            CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x1000, 0x1000, 6000), 0, "one write is queued");
-            const uint32_t in_flight = apm.graph.token;
-            CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x2000, 0x1000, 6001), 1, "second write waits");
+            /* The endpoint only renders while it holds periods, so the queue fills to its depth
+             * before it refuses; every accepted chunk is one command in flight. */
+            uint32_t tokens[TB710FU_GRAPH_DATA_DEPTH];
+            for (unsigned i = 0; i < TB710FU_GRAPH_DATA_DEPTH; ++i) {
+                CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x800u * (i + 2u), 0x800, 6000), 0,
+                         "a queued write goes out");
+                tokens[i] = apm.graph.data[i].token;
+                CHECK(tokens[i] != 0, "the queued write owns its slot");
+            }
+            CHECK_EQ(accepted, (int)TB710FU_GRAPH_DATA_DEPTH, "every queued write reached the DSP");
+            CHECK_EQ(tb710fu_graph_data_count(&apm.graph), TB710FU_GRAPH_DATA_DEPTH, "the queue is full");
+            CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x1000, 0x1000, 6001), 1, "a fifth write waits");
             if (capture)
-                CHECK_EQ(tb710fu_graph_read(&apm.graph, 0x2000, 0x1000, 6001), 1, "read waits for the write");
-            CHECK_EQ(accepted, 1, "no other transfer reached the DSP");
-            CHECK_EQ(apm.graph.token, in_flight, "busy submissions preserve the token");
+                CHECK_EQ(tb710fu_graph_read(&apm.graph, 0x2000, 0x1000, 6001), 1, "read waits as well");
+            CHECK_EQ(accepted, (int)TB710FU_GRAPH_DATA_DEPTH, "no other transfer reached the DSP");
 
-            gpr.next_token = in_flight - 1;
+            gpr.next_token = tokens[0] - 1;
             uint32_t completion[4] = {0x80002000u, 0u, 0x5150u, 0u};
             uint32_t length = tb710fu_gpr_encode(&gpr, reply, sizeof reply, 1, TB710FU_AR_OP_WRITE_DONE,
                                                 completion, sizeof completion, NULL);
             CHECK_EQ(tb710fu_graph_packet(&apm.graph, reply, length), 0, "wrong address does not complete");
-            CHECK_EQ(apm.graph.waiting, 1, "the DSP still owns the chunk");
+            CHECK_EQ(tb710fu_graph_data_count(&apm.graph), TB710FU_GRAPH_DATA_DEPTH,
+                     "the DSP still owns every chunk");
             completion[0] = 0x80001000u;
-            gpr.next_token = in_flight - 1;
+            gpr.next_token = tokens[0] - 1;
             length = tb710fu_gpr_encode(&gpr, reply, sizeof reply, 1, TB710FU_AR_OP_WRITE_DONE,
                                         completion, sizeof completion, NULL);
             CHECK_EQ(tb710fu_graph_packet(&apm.graph, reply, length), 1, "matching write completes");
-            CHECK_EQ(apm.graph.waiting, 0, "matching completion releases the chunk");
+            CHECK_EQ(tb710fu_graph_data_count(&apm.graph), TB710FU_GRAPH_DATA_DEPTH - 1u,
+                     "the completion freed exactly one slot");
             CHECK_EQ(apm.graph.write_done, 2, "only matching completions are counted");
+            /* A completion may arrive for any outstanding command, not only the oldest. */
+            completion[0] = (uint32_t)(0x80000000u + 0x800u * 4u);
+            gpr.next_token = tokens[2] - 1;
+            length = tb710fu_gpr_encode(&gpr, reply, sizeof reply, 1, TB710FU_AR_OP_WRITE_DONE,
+                                        completion, sizeof completion, NULL);
+            CHECK_EQ(tb710fu_graph_packet(&apm.graph, reply, length), 1, "an out-of-order completion is accepted");
+            CHECK_EQ(tb710fu_graph_data_count(&apm.graph), TB710FU_GRAPH_DATA_DEPTH - 2u,
+                     "and frees its own slot");
+            CHECK_EQ(apm.graph.write_done, 3, "out-of-order completions are counted too");
+            CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x1000, 0x1000, 6002), 0, "a freed slot is reusable");
+            CHECK_EQ(accepted, (int)TB710FU_GRAPH_DATA_DEPTH + 1, "the refill reached the DSP");
             const Tb710fuAudioGraph running = apm.graph;
-            CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x1000, 0x1000, 7000), 0, "queue a write that will time out");
+            CHECK_EQ(tb710fu_graph_timeout(&apm.graph, 6000), 0, "a queue deadline that has not passed waits");
             CHECK_EQ(tb710fu_graph_timeout(&apm.graph, 300000), 1, "timed-out DMA cannot be reused");
             CHECK_EQ(tb710fu_graph_pump(&apm.graph, 300000), -1, "timeout stops the stream");
             CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x1000, 0x1000, 300000), -1, "write cannot reuse the chunk");
-            CHECK_EQ(accepted, 2, "a timed-out write is not retried");
+            CHECK_EQ(accepted, (int)TB710FU_GRAPH_DATA_DEPTH + 1, "a timed-out write is not retried");
 
             apm.graph = running;
+            /* Empty the queue so the refused write is the one command in flight. */
+            for (unsigned i = 0; i < TB710FU_GRAPH_DATA_DEPTH; ++i) {
+                if (!apm.graph.data[i].token) continue;
+                completion[0] = (uint32_t)apm.graph.data[i].address;
+                completion[1] = (uint32_t)(apm.graph.data[i].address >> 32);
+                gpr.next_token = apm.graph.data[i].token - 1;
+                length = tb710fu_gpr_encode(&gpr, reply, sizeof reply, 1, TB710FU_AR_OP_WRITE_DONE,
+                                            completion, sizeof completion, NULL);
+                (void)tb710fu_graph_packet(&apm.graph, reply, length);
+            }
+            CHECK_EQ(tb710fu_graph_data_count(&apm.graph), 0u, "the queue drained");
             CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x1000, 0x1000, 500000), 0, "test a refused write");
+            completion[0] = 0x80001000u;
             completion[3] = 0x42u;
             gpr.next_token = apm.graph.token - 1;
             length = tb710fu_gpr_encode(&gpr, reply, sizeof reply, 1, TB710FU_AR_OP_WRITE_DONE,
@@ -881,7 +920,7 @@ static void testEngine(void)
 static void testAbi(void)
 {
     CHECK_EQ(TB710FU_AUDIO_ABI_MAGIC, 0x54413130u, "ABI magic");
-    CHECK_EQ(TB710FU_AUDIO_ABI_VERSION, 3u, "ABI version");
+    CHECK_EQ(TB710FU_AUDIO_ABI_VERSION, 4u, "ABI version");
     CHECK_EQ(sizeof(Tb710fuAudioStatus) % 8, 0, "status is a whole number of words");
     CHECK_EQ(offsetof(Tb710fuAudioStatus, magic), 0u, "magic first");
     CHECK_EQ(offsetof(Tb710fuAudioStatus, amp_identity[0]) % 4, 0u, "identity array is word aligned");

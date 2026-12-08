@@ -208,19 +208,41 @@ int tb710fu_graph_packet(Tb710fuAudioGraph *graph, const uint8_t *data, uint32_t
         return 0;
     }
     graph->gpr.received++;
-    if (answer.token != graph->token || !graph->waiting) {
+    if (graph->step != Tb710fuGraphRunning &&
+        (answer.token != graph->token || !graph->waiting)) {
         graph->foreign++;
         return 0;
     }
     if (graph->step == Tb710fuGraphRunning) {
-        if (kind != graph->data_completion || answer.address != graph->data_address ||
-            answer.handle != graph->handle ||
+        /* A completion must name one of the outstanding commands exactly: the token it carries and
+         * the address and handle it was sent with. Anything else is not ours. A free slot holds
+         * token 0, which no command ever carries, so it can never be mistaken for a match. */
+        unsigned slot = 0;
+        for (; slot < TB710FU_GRAPH_DATA_DEPTH; ++slot)
+            if (graph->data[slot].token && graph->data[slot].token == answer.token) break;
+        if (slot == TB710FU_GRAPH_DATA_DEPTH || kind != graph->data[slot].completion ||
+            answer.address != graph->data[slot].address || answer.handle != graph->handle ||
             (kind == Tb710fuArReadDone && !answer.status &&
-             (answer.offset > graph->data_bytes || answer.data_bytes > graph->data_bytes - answer.offset))) {
+             (answer.offset > graph->data[slot].bytes ||
+              answer.data_bytes > graph->data[slot].bytes - answer.offset))) {
             graph->foreign++;
             return 0;
         }
-        graph->data_completion = 0;
+        graph->data[slot].token = 0;
+        if (graph->data_count) --graph->data_count;
+        if (graph->data_count) {
+            /* Report the oldest command still outstanding. */
+            for (unsigned i = 0; i < TB710FU_GRAPH_DATA_DEPTH; ++i) {
+                if (!graph->data[i].token) continue;
+                graph->data_address = graph->data[i].address;
+                graph->data_bytes = graph->data[i].bytes;
+                graph->data_completion = graph->data[i].completion;
+                graph->token = graph->data[i].token;
+                break;
+            }
+        } else {
+            graph->data_completion = 0;
+        }
     } else if (kind == Tb710fuArWriteDone || kind == Tb710fuArReadDone) {
         graph->foreign++;
         return 0;
@@ -279,6 +301,7 @@ int tb710fu_graph_packet(Tb710fuAudioGraph *graph, const uint8_t *data, uint32_t
         graph->step = Tb710fuGraphFailed;
         return -1;
     }
+    if (graph->step == Tb710fuGraphRunning) return 1;
     graph->waiting = 0;
     /* Once the sequence is done, only data completions come back: they free the endpoint, they
      * do not advance the sequence. */
@@ -293,7 +316,19 @@ int tb710fu_graph_packet(Tb710fuAudioGraph *graph, const uint8_t *data, uint32_t
 
 int tb710fu_graph_timeout(Tb710fuAudioGraph *graph, uint64_t now_us)
 {
-    if (!graph || !graph->waiting || now_us < graph->deadline_us) return 0;
+    if (!graph) return 0;
+    if (graph->step == Tb710fuGraphRunning) {
+        /* The DSP owns the outstanding periods until it answers them. A deadline that passes with
+         * the queue non-empty means the endpoint stopped consuming, so the stream is over. */
+        if (!graph->data_count) return 0;
+        uint64_t earliest = UINT64_MAX;
+        for (unsigned i = 0; i < TB710FU_GRAPH_DATA_DEPTH; ++i)
+            if (graph->data[i].token && graph->data[i].deadline_us < earliest)
+                earliest = graph->data[i].deadline_us;
+        if (now_us < earliest) return 0;
+    } else if (!graph->waiting || now_us < graph->deadline_us) {
+        return 0;
+    }
     // A timed-out stream command may still own the buffer on the DSP.
     if (graph->step != Tb710fuGraphRunning && graph->retries < 2) {
         graph->retries++;
@@ -319,7 +354,12 @@ static int submit_data(Tb710fuAudioGraph *graph, uint64_t offset, uint32_t bytes
         offset > graph->buffer_bytes || bytes > graph->buffer_bytes - offset ||
         graph->buffer_address > UINT64_MAX - offset ||
         graph->buffer_address + offset > UINT64_MAX - (bytes - 1u)) return -1;
-    if (graph->waiting) return 1;
+    /* The queue, not the single command in flight, is what limits a stream: the endpoint needs
+     * several periods outstanding before it renders. */
+    unsigned slot = 0;
+    for (; slot < TB710FU_GRAPH_DATA_DEPTH; ++slot)
+        if (!graph->data[slot].token) break;
+    if (slot == TB710FU_GRAPH_DATA_DEPTH) return 1;
 
     uint8_t packet[TB710FU_GPR_MAX_PACKET];
     const uint64_t address = graph->buffer_address + offset;
@@ -331,23 +371,35 @@ static int submit_data(Tb710fuAudioGraph *graph, uint64_t offset, uint32_t bytes
 
     graph->gpr.next_token = token;
     graph->gpr.sent++;
-    graph->token = token;
-    graph->data_address = address;
-    graph->data_bytes = bytes;
-    graph->data_completion = capture ? Tb710fuArReadDone : Tb710fuArWriteDone;
-    graph->deadline_us = now_us + (uint64_t)TB710FU_GRAPH_STEP_MS * 1000u;
-    graph->waiting = 1;
+    graph->data[slot].token = token;
+    graph->data[slot].address = address;
+    graph->data[slot].bytes = bytes;
+    graph->data[slot].completion = capture ? Tb710fuArReadDone : Tb710fuArWriteDone;
+    graph->data[slot].deadline_us = now_us + (uint64_t)TB710FU_GRAPH_STEP_MS * 1000u;
+    ++graph->data_count;
+    if (graph->data_count == 1) {
+        graph->token = token;
+        graph->data_address = address;
+        graph->data_bytes = bytes;
+        graph->data_completion = graph->data[slot].completion;
+    }
     uint32_t *started = capture ? &graph->read_started : &graph->write_started;
     ++*started;
     if (graph->port.send(graph->port.context, packet, size)) {
         // A synchronous completion may already have consumed the request.
-        if (!graph->waiting) return graph->step == Tb710fuGraphFailed ? -1 : 0;
-        graph->waiting = 0;
-        graph->data_completion = 0;
+        if (!graph->data[slot].token) return graph->step == Tb710fuGraphFailed ? -1 : 0;
+        graph->data[slot].token = 0;
+        if (graph->data_count) --graph->data_count;
+        if (!graph->data_count) graph->data_completion = 0;
         --*started;
         return -1;
     }
     return 0;
+}
+
+uint32_t tb710fu_graph_data_count(const Tb710fuAudioGraph *graph)
+{
+    return graph ? graph->data_count : 0u;
 }
 
 int tb710fu_graph_write(Tb710fuAudioGraph *graph, uint64_t buffer_offset, uint32_t bytes, uint64_t now_us)

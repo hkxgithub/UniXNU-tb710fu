@@ -320,7 +320,10 @@ int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
     }
     sharedHeader->produced = produced + 1u;
     int rc = 0;
-    if (!graph.waiting) {
+    /* Hand the next period to the DSP while the queue has room. A full queue is not an error: the
+     * tick drains it as completions arrive, and the ring holds exactly as many chunks as the queue
+     * is deep, so a period is never rewritten while the endpoint still owns it. */
+    if (tb710fu_graph_data_count(&graph) < TB710FU_GRAPH_DATA_DEPTH) {
         const uint32_t nextChunk = consumed % TB710FU_AUDIO_CHUNKS;
         const uint64_t nextOffset = TB710FU_AUDIO_SHARED_HEADER + nextChunk * TB710FU_AUDIO_CHUNK_BYTES;
         if (!tb710fu_graph_write(&graph, nextOffset, TB710FU_AUDIO_CHUNK_BYTES, nowUs())) {
