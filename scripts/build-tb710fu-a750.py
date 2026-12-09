@@ -27,7 +27,7 @@ import sys
 import tempfile
 
 TARGET = 'arm64e-apple-ios27.0'
-ADRENO740_COMMIT = 'a8a41de8c65c903887083ad7e02ef2b69ab8cbde'
+ADRENO740_COMMIT = 'fabdf173f4de125f4e5d09c961539658694e95f6'
 FORBIDDEN_SYMBOLS = (
     'metal2vulkan',
     'libvulkan_freedreno',
