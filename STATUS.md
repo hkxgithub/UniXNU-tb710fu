@@ -10,6 +10,10 @@
 3. **设置侧栏图标和小组件**。记录同一组设置页面在新旧 Metal 下的耗时和缺失图标，保留画面对照。先对照系统的小组件风格设置，再复现桌面／窗口焦点切换，检查变化是否符合选定风格。图标仍缺失时追踪对应 Metal 渲染路径。
 4. **动态锁屏绿带**。保留同素材的桌面播放和静态锁屏对照。DPU 缓冲区保留修复先做回归验证。动态锁屏仍复现时，将异常帧与 DPU 切帧确认和双平面 IOSurface 使用时序对齐。
 5. **Iris 硬解**。复用 UniXNU 组件和 caihong Iris33 协议，按 TB710FU 实测验证 DMA、PAS、HFI 和 VideoToolbox。用强制硬解的 H.264／HEVC Main10 测试与参考帧对照，再核实动态壁纸是否实际使用硬解。
+6. **PlayCover《我的世界》有声黑屏**。已确认游戏分配 IOSurface 并进入 `CAMetalLayer nextDrawable`，NativeMetal 有 fence 等待。用同一版本和存档对照新版 GPU 驱动与 Metal，核对 drawable、提交／完成和可见菜单及游戏帧。
+
+- **实机进展**。带空 SysCfg、芯片名和设备 USB 序列号的 ADT 已通过 AVB、B 槽读回及 macOS 启动验证。`system_profiler` 显示 Qualcomm Snapdragon 8 Gen 3 和本机序列号。Safari 与设置的首个可交互画面耗时待测。
+- **新 GPU 构建**。内核 `48295166241` 严格预链接与 DarwinBoot 解析通过，Metal `48293441526` 构建通过。两项已合并签名、B 槽读回并启动 macOS，CDC 和 Wi-Fi SSH 可用。《我的世界》映射的 Metal 可执行文件 SHA-256 与产物一致。GPU fence 持续完成且无硬件 fault，游戏画面待确认。该轮开机后曾测到 GPU 82.6°C／99% 占用，不能用于确认操作发热已经改善。
 
 ## Hardware-Verified Progress on `dev` · 2026-12-07
 
