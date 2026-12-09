@@ -55,6 +55,11 @@ jobs:
           python3 scripts/check_usb_cdc_hardware.py
           python3 scripts/check_usb_cdc_transport.py
           python3 scripts/check_boot_mark_names.py
+      - name: Exercise the battery codec and USB-C port manager
+        run: |
+          python3 scripts/check-tb710fu-power-host.py
+          clang++ -std=c++17 -Wall -Wextra -Werror tests/tb710fu_ucsi_test.cpp -o "${RUNNER_TEMP}/tb710fu-ucsi-test"
+          "${RUNNER_TEMP}/tb710fu-ucsi-test"
       - name: Restore Homebrew bottle cache
         id: restore-brew
         continue-on-error: true

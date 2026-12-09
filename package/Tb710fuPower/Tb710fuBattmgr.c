@@ -39,8 +39,8 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmChargeType] = {TB710FU_BATTMGR_OP_BATTERY_GET, 3, 0},
     [BmCtrlLimit] = {TB710FU_BATTMGR_OP_BATTERY_GET, 10, 0},
     [BmRealType] = {TB710FU_BATTMGR_OP_BOARD_GET, 0x07, 0},
-    [BmPowerMax] = {TB710FU_BATTMGR_OP_BOARD_GET, 0x33, 1},
-    [BmPdVerified] = {TB710FU_BATTMGR_OP_BOARD_GET, 0x18, 1},
+    [BmPowerMax] = {TB710FU_BATTMGR_OP_BOARD_GET, 0x33, 0},
+    [BmPdVerified] = {TB710FU_BATTMGR_OP_BOARD_GET, 0x18, 0},
     [BmAuthentic] = {TB710FU_BATTMGR_OP_BOARD_GET, 0x03, 1},
     [BmSlaveAuthentic] = {TB710FU_BATTMGR_OP_BOARD_GET, 0xa5, 1},
     [BmInputSuspend] = {TB710FU_BATTMGR_OP_BOARD_GET, 0x2a, 0},
@@ -89,7 +89,10 @@ static void advance(Tb710fuBattmgr *b)
 
 void tb710fu_battmgr_refresh(Tb710fuBattmgr *b, int slow)
 {
-    if (b->cursor != NO_CYCLE) {b->refresh_wanted = 1 + (slow != 0); return;}
+    if (b->cursor != NO_CYCLE) {
+        if (slow || !b->refresh_wanted) b->refresh_wanted = 1 + (slow != 0);
+        return;
+    }
     b->slow_due = slow || !(b->valid & (1u << BmFull));
     b->cursor = 0;
     b->in_flight = 0;
@@ -132,7 +135,8 @@ static uint32_t wanted_limit(const Tb710fuBattmgr *b, int port)
 static void check_limit(Tb710fuBattmgr *b)
 {
     if (!b->sdp_limit_ua) return;
-    const int port = (b->valid >> BmUsbAdapter) & 1 ? b->value[BmUsbAdapter] : (b->valid >> BmUsbType) & 1 ? b->value[BmUsbType] : 0;
+    const int port = (b->valid & (1u << BmUsbOnline)) && b->value[BmUsbOnline] &&
+        (b->valid & (1u << BmUsbAdapter)) ? b->value[BmUsbAdapter] : 0;
     if (port != b->limit_port) {b->limit_port = port; b->limit_tries = 0;}
     const uint32_t want = wanted_limit(b, port);
     if (!want || b->limit_tries >= 3) return;
@@ -222,11 +226,13 @@ void tb710fu_battmgr_snapshot(const Tb710fuBattmgr *b, Tb710fuBatterySnapshot *s
     int percent = full > 0 ? (int)((remaining * 100 + full / 2) / full) : HAS(BmCapacity) ? (V(BmCapacity) + 50) / 100 : 0;
     s->percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
     s->charge_known = full > 0 || HAS(BmCapacity);
-    s->charging = s->external && status == 1;
+    s->input_suspended = s->external && HAS(BmInputSuspend) ? (V(BmInputSuspend) != 0) : -1;
+    s->charging = s->external && status == 1 && s->input_suspended != 1 &&
+        (!HAS(BmCurrent) || V(BmCurrent) <= 0);
     s->fully_charged = s->external && (status == 4 || s->percent == 100);
     s->critical = s->present && s->external_known && !s->external && s->percent <= 2;
     s->voltage_mv = HAS(BmVoltage) ? V(BmVoltage) / 1000 : 0;
-    s->current_ma = HAS(BmCurrent) ? -V(BmCurrent) / 1000 : 0;
+    s->current_ma = HAS(BmCurrent) ? -(V(BmCurrent) / 1000) : 0;
     /* -40 to 90 C; the firmware answers a fixed out-of-range value when it has no reading */
     s->temperature_valid = HAS(BmTemperature) && V(BmTemperature) >= -4000 && V(BmTemperature) <= 9000;
     s->temperature = s->temperature_valid ? V(BmTemperature) : 0;
@@ -238,13 +244,18 @@ void tb710fu_battmgr_snapshot(const Tb710fuBattmgr *b, Tb710fuBatterySnapshot *s
     /* The gauge reports times in seconds, and a negative or huge value when it has none. */
     s->time_to_empty_min = HAS(BmTimeToEmpty) && V(BmTimeToEmpty) > 0 && V(BmTimeToEmpty) < 100 * 3600 ? V(BmTimeToEmpty) / 60 : -1;
     s->time_to_full_min = HAS(BmTimeToFull) && V(BmTimeToFull) > 0 && V(BmTimeToFull) < 100 * 3600 ? V(BmTimeToFull) / 60 : -1;
+    s->usb_limit_ua = s->external && HAS(BmUsbLimit) ? V(BmUsbLimit) : -1;
+    s->usb_max_ua = s->external && HAS(BmUsbMax) ? V(BmUsbMax) : -1;
+    s->source_watts = s->external && HAS(BmPowerMax) && V(BmPowerMax) > 0 ? V(BmPowerMax) : -1;
+    s->pd_verified = s->external && HAS(BmPdVerified) ? (V(BmPdVerified) != 0) : -1;
     if (s->external) {
-        s->adapter_type = HAS(BmUsbType) ? V(BmUsbType) : 0;
+        s->adapter_type = HAS(BmUsbAdapter) ? V(BmUsbAdapter) : HAS(BmUsbType) ? V(BmUsbType) : 0;
         s->adapter_mv = HAS(BmUsbVoltage) ? V(BmUsbVoltage) / 1000 : 0;
         s->adapter_ma = HAS(BmUsbCurrent) ? V(BmUsbCurrent) / 1000 : 0;
         if (s->adapter_mv < 0) s->adapter_mv = 0;
         if (s->adapter_ma < 0) s->adapter_ma = -s->adapter_ma;
-        s->adapter_watts = (int)(((int64_t)s->adapter_mv * s->adapter_ma + 500000) / 1000000);
+        s->adapter_watts = s->source_watts > 0 ? s->source_watts :
+            (int)(((int64_t)s->adapter_mv * s->adapter_ma + 500000) / 1000000);
     } else {
         s->adapter_type = 0;
         s->adapter_mv = s->adapter_ma = s->adapter_watts = 0;
