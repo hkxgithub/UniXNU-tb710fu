@@ -320,6 +320,24 @@ def main() -> None:
         '            sheng_sched_note_gpu_client_thread();\n': '',
     })
 
+    # Caihong's retirement path synchronizes imported writes while the job
+    # still holds its mapping references. Apply that ordering to the R16
+    # synchronous path, which retains its per-submit access manifest.
+    gen_submit = make_compile_view(out, adreno / 'NativeAdrenoSubmit.cpp', {
+        '    for(size_t i=0;i<job.count;++i) {\n'
+        '        IOReturn retired=vm->retireJobAfterCompletion(job.handles[i]);\n'
+        '        if(retired)status=retired;else ++stats_.references_retired;\n'
+        '    }\n'
+        '    if(status)return poison();\n'
+        '    if(acquire_imports && vm->acquireImportedScoped(job.manifest,job.is_ws))return poison();\n':
+        '    if(acquire_imports && vm->acquireImportedScoped(job.manifest,job.is_ws))return poison();\n'
+        '    for(size_t i=0;i<job.count;++i) {\n'
+        '        IOReturn retired=vm->retireJobAfterCompletion(job.handles[i]);\n'
+        '        if(retired)status=retired;else ++stats_.references_retired;\n'
+        '    }\n'
+        '    if(status)return poison();\n',
+    })
+
     cpp_sources = [
         adreno / 'NativeAdrenoSha256.cpp',
         adreno / 'NativeAdrenoCpInit.cpp',
@@ -333,7 +351,7 @@ def main() -> None:
         adreno / 'NativeAdrenoSmmuContext.cpp',
         gen_gpu_ctx,
         adreno / 'NativeAdrenoVm.cpp',
-        adreno / 'NativeAdrenoSubmit.cpp',
+        gen_submit,
         adreno / 'NativeAdrenoUserClient.cpp',
         gen_publish,
         adreno / 'NativeAdrenoTimer.cpp',
