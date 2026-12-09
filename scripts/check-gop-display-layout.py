@@ -31,6 +31,8 @@ def check_generated_display():
         'native_legacy_vsync_notify(this,stamp,continuous-(now-stamp),vsyncInterval)',
         'if(latchRequest && latchTimer && mdp && tbDirectLatchReady())',
         'if(mdp[tbDirectCtlFlush[c]/4u]&tbDirectFlushMask)return false;',
+        'if(pending){latchTimer->setTimeoutUS(late?8000:150);return;}',
+        'if(!retireSwap(request,true,latchNow))return;',
         'mdp[0x350acu/4u]==tbFlipFrame[0] || mdp[0x360acu/4u]==tbFlipFrame[1]',
         'tbEnsureDirectCoherent(slot,planeOffset,planeBytes);',
         'native_legacy_pages_uncached(directPages,count)',
