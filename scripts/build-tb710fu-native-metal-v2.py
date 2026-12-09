@@ -409,7 +409,7 @@ def build_native_metal_v2(
     work.mkdir(parents=True, exist_ok=True)
 
     schema_test = work / "schema_layout_test"
-    run([tools["clang++"], "-std=c++20", "-I", schema_inc,
+    run([tools["clang++"], "-std=c++20", "-isysroot", tools["sdk"], "-I", schema_inc,
          source / "schema/tests/schema_layout_test.cpp", "-o", schema_test])
     run([schema_test])
     obj_dir = work / "objs"
