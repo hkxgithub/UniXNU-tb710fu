@@ -41,6 +41,7 @@ REQUIRED_SYMBOLS = (
     '_native_adreno_register_display_wake',
     '_native_adreno_arm_display_watch',
     '_native_adreno_disarm_display_watch',
+    '_native_adreno_display_fence_wait',
     '__ZN14AGXAccelerator10gMetaClassE',
     '_native_adreno_accelerator_allocate',
     '_tb710fu_a750_prepare_firmware',

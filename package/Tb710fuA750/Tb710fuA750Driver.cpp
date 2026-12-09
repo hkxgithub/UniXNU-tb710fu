@@ -348,6 +348,7 @@ uint32_t gScmApertureSupported = 0;
 uint32_t gCoherenceStage = 0;
 uint32_t gCoherenceCounts[2][3] = {};
 uint32_t gDcvsState = 0, gDcvsPeakMHz = 0, gDcvsBusy = 0;
+uint64_t gDcvsDisplayWaitMach = 0;
 int gDcvsTempDeciC = 0;
 uint32_t gDcvsBcl = 0;
 
@@ -1822,25 +1823,36 @@ void dcvsWorker(void *, wait_result_t)
             absolutetime_to_nanoseconds(now - lastTouch, &touchAgeNs);
         }
         const bool touchBoost = (touchAgeNs <= 200000000ull);
+        uint64_t displayWaitAgeNs = 1000000000ull;
+        const uint64_t lastDispWait = __atomic_load_n(&gDcvsDisplayWaitMach, __ATOMIC_RELAXED);
+        if (lastDispWait && now >= lastDispWait) {
+            absolutetime_to_nanoseconds(now - lastDispWait, &displayWaitAgeNs);
+        }
+        const bool dispBoost = (displayWaitAgeNs <= 120000000ull);
         const uint64_t busy = ok ? (busyNs < ns ? busyNs : ns) : 0u;
         const unsigned pct = ok ? static_cast<unsigned>((busy * 100u) / ns) : 0u;
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);
 
         /* Thermal-aware proportional DCVS across the 12 OPP levels (231..903 MHz):
-         * keep light UI/scrolling cool at 366..500 MHz instead of jumping straight
-         * to 629..903 MHz, ramp smoothly up to 903 MHz under sustained >= 55-75%
-         * load, and taper linearly between 72C and 82C to prevent bang-bang stutter. */
+         * keep light UI/scrolling cool at 422..500 MHz, boost to 578 MHz when the
+         * display is actively waiting on GPU fences for 120 Hz pacing, ramp smoothly
+         * up to 903 MHz under sustained >= 55-75% load, and taper linearly between
+         * 72C and 86C to prevent bang-bang stutter. */
         const bool extended = (stockDvfs == 1u && ceiling == kTop);
-        const unsigned uiFloor = (extended && ok && touchBoost)
-                                     ? 4u /* 422 MHz */
-                                     : ((extended && ok && fenceAgeNs <= 150000000ull) ? 3u /* 366 MHz */ : 1u);
-        idleSleepMs = (level == 1u && !cooling && !touchBoost && pct < 3u && fenceAgeNs >= 400000000ull)
-                          ? 100u
-                          : ((stockDvfs == 1u) ? 16u : 32u);
-        const unsigned activeFloor = pct >= 35u ? kMediumLevel : uiFloor;
+        const unsigned uiFloor = (extended && ok && dispBoost)
+                                     ? 6u /* 578 MHz: display fence wait */
+                                     : ((extended && ok && touchBoost)
+                                            ? 5u /* 500 MHz */
+                                            : ((extended && ok && fenceAgeNs <= 150000000ull) ? 4u /* 422 MHz */ : 1u));
+        idleSleepMs = (dispBoost && !cooling)
+                          ? 12u
+                          : ((level == 1u && !cooling && !touchBoost && !dispBoost && pct < 3u && fenceAgeNs >= 400000000ull)
+                                 ? 40u
+                                 : ((stockDvfs == 1u) ? 16u : 32u));
+        const unsigned activeFloor = (pct >= 35u && kMediumLevel > uiFloor) ? kMediumLevel : uiFloor;
         // Downshift only when the next OPP should stay below the 55% ramp-up
         // threshold. A dwell time avoids reacting to gaps between frames.
-        const bool canDownshift = !cooling && (pct >= 20u || touchBoost) && pct < 55u &&
+        const bool canDownshift = !cooling && (pct >= 20u || touchBoost || dispBoost) && pct < 55u &&
             level > activeFloor && busy * kTbGpuMHz[level] * 100u <= ns * kTbGpuMHz[level - 1u] * 50u;
         downshiftNs = canDownshift ? downshiftNs + ns : 0u;
         unsigned target = level;
@@ -1854,7 +1866,7 @@ void dcvsWorker(void *, wait_result_t)
         } else if (pct >= 55u) {
             target = (level + 1u <= ceiling) ? level + 1u : ceiling;
             quietNs = 0;
-        } else if (pct >= 20u || touchBoost) {
+        } else if (pct >= 20u || touchBoost || dispBoost) {
             if (pct >= 35u && level < kMediumLevel && level < ceiling) target = level + 1u;
             else if (level < uiFloor) target = uiFloor;
             else if (downshiftNs >= kDownshiftNs) target = level - 1u;
@@ -2103,6 +2115,11 @@ extern "C" void tb710fu_a750_start(void)
     }
     gReachedStage = 9u;
     printf("TB710FU A750: GRAPHICS %s (AGXAccelerator live, chip=0x43051401 gmem=0x01000000/3MiB)\n", gRepGraphics);
+}
+
+extern "C" void native_adreno_display_fence_wait(void)
+{
+    __atomic_store_n(&gDcvsDisplayWaitMach, mach_absolute_time(), __ATOMIC_RELAXED);
 }
 
 extern "C" void tb710fu_a750_report(void)

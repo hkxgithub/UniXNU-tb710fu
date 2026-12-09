@@ -2003,4 +2003,8 @@ extern "C" void native_adreno_arm_display_watch(uint32_t r0Target, uint32_t r1Ta
 extern "C" void native_adreno_disarm_display_watch(void)
 {
 }
+
+extern "C" void native_adreno_display_fence_wait(void)
+{
+}
 #endif /* !XNU_TB710FU_A750 */

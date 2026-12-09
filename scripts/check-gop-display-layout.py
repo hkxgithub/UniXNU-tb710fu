@@ -28,7 +28,12 @@ def check_generated_display():
         '#include "GopDisplayLayout.h"',
         '#include "GopDisplayTiming.h"',
         'tb710fu_vsync_tick(now,edge,vsyncInterval,lastVsync,&vsyncNext)',
-        'native_legacy_vsync_notify(this,stamp,continuous-(now-stamp),vsyncInterval)',
+        'native_legacy_vsync_notify(this,stamp,continuous-(now-stamp),effInterval)',
+        'tbApplyVigScaling(fw,fh,sx,sy,sw,sh)',
+        'tbRestoreVigScaling()',
+        'native_legacy_copy_scaled_scanout(',
+        'native_adreno_display_fence_wait()',
+        'setProperty("PreferredTimingElements",preferredTimings)',
         'if(latchRequest && latchTimer && mdp && tbDirectLatchReady())',
         'if(mdp[tbDirectCtlFlush[c]/4u]&tbDirectFlushMask)return false;',
         'if(pending){latchTimer->setTimeoutUS(late?8000:150);return;}',
@@ -48,7 +53,7 @@ def check_generated_display():
         'native_legacy_surface_base_offset(surface)',
         'sourceAddress+sourceOffset',
         'sourceBytes,sourceStride,width,height',
-        'flip(planeIova,uint32_t(sourceStride))',
+        'flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3])',
         'sourceOffset+uint64_t(y)*shownStride',
     )
     missing = [marker for marker in required if marker not in transformed]
@@ -81,7 +86,7 @@ def check_generated_display():
         'if(directScanout) {',
         'const int slot=directSlot(surface,memory);',
         'if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr)) {transferred=true;return;}',
-        'flip(planeIova,uint32_t(sourceStride))',
+        'flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3])',
     )
     index = 0
     for marker in direct_order:
@@ -90,7 +95,7 @@ def check_generated_display():
             raise SystemExit('direct scanout must check the fence before flipping')
         index = position + len(marker)
     direct_start = transformed.find('if(directScanout) {')
-    flip_pos = transformed.find('flip(planeIova,uint32_t(sourceStride))', direct_start)
+    flip_pos = transformed.find('flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3])', direct_start)
     if 'native_legacy_prepare_scanout()' in transformed[direct_start:flip_pos]:
         raise SystemExit('direct scanout must not busy-spin in native_legacy_prepare_scanout before flip')
     return len(required) + 2
