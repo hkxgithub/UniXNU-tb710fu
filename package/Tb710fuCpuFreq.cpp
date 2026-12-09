@@ -542,12 +542,12 @@ void governorThread(void *, wait_result_t) {
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
             // A GPU submission or touch can boost a CPU domain doing work for the frame.
-            // Avoid slamming idle Prime/Gold clusters to 75% on every touch.
-            if (framing && (busy[d] >= 50 || (touchBoost && d <= 1))) {
-                const unsigned minP = touchBoost ? 50u : 45u;
+            // Include A720-high (d3) on touch when lightly active, without slamming idle Prime (d2).
+            if (framing && (busy[d] >= 50 || (touchBoost && (d <= 1 || (d == 3 && busy[d] >= 20))))) {
+                const unsigned minP = touchBoost ? 60u : 55u;
                 const unsigned floorPct = (d > 0 && (busy[d] >= 200 || (touchBoost && busy[d] >= 50)))
                                               ? (gFramePct > minP ? gFramePct : minP)
-                                              : (touchBoost ? 45u : gFramePct);
+                                              : (touchBoost ? 50u : gFramePct);
                 while (want + 1 < l.count &&
                        static_cast<uint64_t>(l.khz[want]) * 100 < static_cast<uint64_t>(l.khz[l.count - 1]) * floorPct) {
                     ++want;
@@ -566,9 +566,11 @@ void governorThread(void *, wait_result_t) {
                 ++changes[d];
             } else if (want < cur[d]) {
                 if (++down[d] >= downHold) {
-                    cur[d] = want;
+                    // During active framing, step down gradually to avoid sawtooth frame jitter.
+                    const unsigned next = (framing && cur[d] > want + 2u) ? (cur[d] - 2u) : want;
+                    cur[d] = next;
                     down[d] = 0;
-                    setDomainLevel(d, want);
+                    setDomainLevel(d, next);
                     ++changes[d];
                 }
             } else {
