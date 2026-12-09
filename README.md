@@ -117,9 +117,9 @@ python3 scripts/check-gop-display-layout.py
 
 <img src="assets/sponsor/reward-qrcode.png" alt="赞赏码 · 无名" width="220">
 
-Native macOS bring-up is paid for in **spare hardware, CI minutes, and nights of serial-console triage** — every arm64e native build, strict prelink, and GPU addon run burns GitHub Actions time, and hardware claims only count after a real flash-and-boot cycle.
+Native macOS bring-up is paid for in spare hardware, CI time, and nights of serial-console triage — every arm64e native build, strict prelink, and GPU addon run burns CI cycles (public-repo workflows don't consume runner minutes, but they still take time and can hit concurrency limits), and hardware claims only count after a real flash-and-boot cycle.
 
-If this port saved you time, scan the QR code to send a tip of any amount. It is **entirely voluntary**: it buys no priority, no private patches, and no support, and the repository stays fully open regardless. Bug reports and hardware-verified PRs help far more than money — open an [Issue](https://github.com/limingerf/UniXNU-tb710fu/issues) instead.
+If this port saved you time, scan the QR code to send a tip of any amount. It is entirely voluntary: it buys no priority, no private patches, and no support, and the repository stays fully open regardless. Bug reports and hardware-verified PRs help far more than money — open an Issue instead.
 
 扫码赞赏，金额随意；赞赏纯属自愿，不换功能排期或技术支持。完整说明见 [`docs/SPONSOR.md`](docs/SPONSOR.md)。
 
