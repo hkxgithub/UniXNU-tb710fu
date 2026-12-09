@@ -4,6 +4,7 @@ Clean-room [UniXNU](https://github.com/UniXNU/UniXNU) device port bringing nativ
 
 > **Authoritative compact status**: see [`STATUS.md`](STATUS.md).
 > **Mainline (`main`)** includes the TB710FU four-speaker fix. Playback was verified on hardware with the signed B-slot image built from `c3a1945`. [Build 48120321586](https://github.com/limingerf/UniXNU-tb710fu/actions/runs/48120321586)
+> **Sponsor this port**: [赞赏码 / reward QR](assets/sponsor/reward-qrcode.png) · [钱花在哪](docs/SPONSOR.md)
 
 ---
 
@@ -58,6 +59,7 @@ Every status below reflects **actual on-device hardware verification** on TB710F
 | --- | --- |
 | `board.toml`, `configs/`, `hardware.toml`, `soc/` | Pinned TB710FU board profile, SM8650Q-AB 6-core facts, canonical boot-args, and XNU defconfig |
 | `assets/verified/` | Hardware-verified `NGPUADD2` runtime addon (`NativeMetal` + ADSP + Touch + Wi-Fi/BT fw + `unixnu-wpa_supplicant`) and TrustCache |
+| `assets/sponsor/` | Donation QR code (`reward-qrcode.png`) used by the sponsor section below |
 | `package/Tb710fuWifi/` | WCN7850 PCIe0 + Stage-1 SMMU + ath12k/MHI/QRTR + `kern_control` + native `IO80211Controller` / `Apple80211` bridge (`libTb710fuWifi.a`) |
 | `package/Tb710fuBluetooth/` | WCN7850 QUP2 SE6 3 Mbaud GENI UART + QCA loader + IBS framing + Apple/Broadcom VSC shim + `/dev/cu.BLTH` tty (`libTb710fuBt.a`) |
 | `package/Tb710fuA750/` | Adreno 750v2 GMU/HFI/SMMU/DCVS kernel driver (`libTb710fuA750.a`) |
@@ -108,3 +110,16 @@ python3 scripts/check-gop-display-layout.py
 - **[UniXNU](https://github.com/UniXNU/UniXNU)** — Core Darwin/XNU ARM64e framework, `GopFramebuffer`, `AppleKeyStoreState`, `SoftwareAES`, `NativeMetal`, and `UniXNU-sheng` Wi-Fi/BT architecture.
 - **[breezeczz/UniXNU-caihong](https://github.com/breezeczz/UniXNU-caihong)** — SM8650 reference for WCN7850 Stage-1 SMMU, QUP2 SE6 UART, and Apple/Broadcom Bluetooth HCI VSC shim.
 - **[fakerUZI/tb710fu-macos](https://github.com/fakerUZI/tb710fu-macos)** — TB710FU hardware-verified GENI SPI polling, 108-byte Novatek NT36532 point-report decoding, and SY7758 GENI I2C backlight diagnostics.
+
+---
+
+## Support This Port / 赞赏
+
+<img src="assets/sponsor/reward-qrcode.png" alt="赞赏码 · 无名" width="220">
+
+Native macOS bring-up is paid for in **spare hardware, CI minutes, and nights of serial-console triage** — every arm64e native build, strict prelink, and GPU addon run burns GitHub Actions time, and hardware claims only count after a real flash-and-boot cycle.
+
+If this port saved you time, scan the QR code to send a tip of any amount. It is **entirely voluntary**: it buys no priority, no private patches, and no support, and the repository stays fully open regardless. Bug reports and hardware-verified PRs help far more than money — open an [Issue](https://github.com/limingerf/UniXNU-tb710fu/issues) instead.
+
+扫码赞赏，金额随意；赞赏纯属自愿，不换功能排期或技术支持。完整说明见 [`docs/SPONSOR.md`](docs/SPONSOR.md)。
+
