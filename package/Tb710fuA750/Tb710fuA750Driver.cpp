@@ -1742,6 +1742,8 @@ void dcvsWorker(void *, wait_result_t)
 {
     constexpr uint32_t kBusyMask = 0x23b0eu, kCtrSel = 0x1f841u, kCtrEn = 0x1f840u, kBusyLo = 0x1f844u;
     constexpr unsigned kTop = (sizeof(kTbGpuMHz) / sizeof(kTbGpuMHz[0])) - 1u;
+    constexpr unsigned kMediumLevel = 6u; // 578 MHz
+    constexpr uint64_t kDownshiftNs = 120000000ull;
     IOMemoryMap *thermal = mapMmio(kTbGpuThermalBase, 0x100);
     if (!thermal) { __atomic_store_n(&gDcvsState, 5u, __ATOMIC_RELAXED); thread_terminate(current_thread()); return; }
     int temp = 0;
@@ -1770,6 +1772,7 @@ void dcvsWorker(void *, wait_result_t)
     PE_parse_boot_argn("gpu-stock-dvfs", &stockDvfs, sizeof(stockDvfs));
     unsigned ceiling = 4u, level = 1u;
     uint64_t prevTime = mach_absolute_time(), quietNs = 0, lastFenceTime = 0;
+    uint64_t downshiftNs = 0;
     uint32_t prevSub = 0, prevRet = 0;
     (void)native_adreno_fences(&prevSub, &prevRet);
     bool cooling = false;
@@ -1833,6 +1836,12 @@ void dcvsWorker(void *, wait_result_t)
         idleSleepMs = (level == 1u && !cooling && !touchBoost && pct < 3u && fenceAgeNs >= 400000000ull)
                           ? 100u
                           : ((stockDvfs == 1u) ? 16u : 32u);
+        const unsigned activeFloor = pct >= 35u ? kMediumLevel : uiFloor;
+        // Downshift only when the next OPP should stay below the 55% ramp-up
+        // threshold. A dwell time avoids reacting to gaps between frames.
+        const bool canDownshift = !cooling && (pct >= 20u || touchBoost) && pct < 55u &&
+            level > activeFloor && busy * kTbGpuMHz[level] * 100u <= ns * kTbGpuMHz[level - 1u] * 50u;
+        downshiftNs = canDownshift ? downshiftNs + ns : 0u;
         unsigned target = level;
         if (cooling) {
             target = (level > 3u) ? 3u : 1u;
@@ -1843,11 +1852,10 @@ void dcvsWorker(void *, wait_result_t)
         } else if (pct >= 55u) {
             target = (level + 1u <= ceiling) ? level + 1u : ceiling;
             quietNs = 0;
-        } else if (pct >= 35u) {
-            if (level < 6u && level < ceiling) target = level + 1u;
-            quietNs = 0;
         } else if (pct >= 20u || touchBoost) {
-            if (level < uiFloor) target = uiFloor;
+            if (pct >= 35u && level < kMediumLevel && level < ceiling) target = level + 1u;
+            else if (level < uiFloor) target = uiFloor;
+            else if (downshiftNs >= kDownshiftNs) target = level - 1u;
             quietNs = 0;
         } else if (pct >= 5u) {
             quietNs += ns;
@@ -1872,6 +1880,7 @@ void dcvsWorker(void *, wait_result_t)
         if (target != level) {
             if (!sendDcvsVote(target)) { native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1u; break; }
             level = target;
+            downshiftNs = 0;
         }
     }
     if (hfiHealthy() && level > 1u) (void)sendDcvsVote(1u);
