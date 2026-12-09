@@ -2,7 +2,7 @@
 """Build & audit arm64e NativeAdrenoMetalV2.bundle (zero Vulkan / zero Turnip / zero m2v) for TB710FU.
 
 Provenance:
-- Userland Metal stack: external/NativeMetal (UniXNU/NativeMetal@e6fc4808, PR #70)
+- Userland Metal stack: external/NativeMetal (UniXNU/NativeMetal@119cfa7b, AIR-to-NIR fix from PR #71)
 - A7xx Mesa IR3 silicon errata: patches/mesa/opd2404-a7xx-ir3-quirks.patch (breezeczz/UniXNU-caihong@53670d21)
 - Link & PAC contract: UniXNU/NativeMetal@e4f9257:scripts/build-native-metal-v2.py +
   scripts/rust-pac-rewrite.py (UniXNU/UniXNU@f383c9fa, arm64e jump-table PAC fix c5e49246)
