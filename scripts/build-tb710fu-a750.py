@@ -310,6 +310,16 @@ def main() -> None:
         pkg / 'ShengGmuVotes.c',
     ]
 
+    # The upstream weak arm64e reference still requires a symbol at static link.
+    # TB710FU does not include Sheng's GPU-client scheduler.
+    gen_publish = make_compile_view(out, adreno / 'NativeAdrenoPublish.cpp', {
+        'extern "C" void sheng_sched_note_gpu_client_thread(void) __attribute__((weak_import));\n': '',
+        '        if((method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest) &&\n'
+        '           !status && !connection->kernel_ && !isRenderServer(connection->name_,sizeof(connection->name_)) &&\n'
+        '           &sheng_sched_note_gpu_client_thread)\n'
+        '            sheng_sched_note_gpu_client_thread();\n': '',
+    })
+
     cpp_sources = [
         adreno / 'NativeAdrenoSha256.cpp',
         adreno / 'NativeAdrenoCpInit.cpp',
@@ -325,7 +335,7 @@ def main() -> None:
         adreno / 'NativeAdrenoVm.cpp',
         adreno / 'NativeAdrenoSubmit.cpp',
         adreno / 'NativeAdrenoUserClient.cpp',
-        adreno / 'NativeAdrenoPublish.cpp',
+        gen_publish,
         adreno / 'NativeAdrenoTimer.cpp',
         pkg / 'Tb710fuA750Driver.cpp',
     ]

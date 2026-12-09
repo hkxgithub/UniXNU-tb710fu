@@ -3,6 +3,14 @@
 > Authoritative compact status (hard limit: <= 80 lines; enforced by `.githooks/pre-commit`).
 > `main` is the release branch. Functional work is on `dev`.
 
+## 实机修复计划 · 2026-12-09
+
+1. **应用启动和「关于本机」**。先用当前已验证的内核对照 ADT 变更。测 Safari 从发起启动到首个可交互窗口、系统设置从点击到页面可交互。实机已确认缺少 `/chosen/syscfg-v2-data`，芯片为 `Unknown`，序列号未发布。按 caihong 的格式提供空 SysCfg 和芯片名，序列号使用经核实的本机值。验收时分别核对冷／暖启动、芯片和序列号，并独立记录激活锁查询耗时。
+2. **桌面发热和掉帧**。用同一套拖窗、Mission Control、打开设置和浏览器的操作对比更新前后，记录温度、CPU/GPU 占用、GPU fence 等待和送显延迟分布。Adreno740 和 NativeMetal 已更新到官方修订，Metal addon 通过构建，内核需补齐板级链接适配。
+3. **设置侧栏图标和小组件**。记录同一组设置页面在新旧 Metal 下的耗时和缺失图标，保留画面对照。先对照系统的小组件风格设置，再复现桌面／窗口焦点切换，检查变化是否符合选定风格。图标仍缺失时追踪对应 Metal 渲染路径。
+4. **动态锁屏绿带**。保留同素材的桌面播放和静态锁屏对照。DPU 缓冲区保留修复先做回归验证。动态锁屏仍复现时，将异常帧与 DPU 切帧确认和双平面 IOSurface 使用时序对齐。
+5. **Iris 硬解**。复用 UniXNU 组件和 caihong Iris33 协议，按 TB710FU 实测验证 DMA、PAS、HFI 和 VideoToolbox。用强制硬解的 H.264／HEVC Main10 测试与参考帧对照，再核实动态壁纸是否实际使用硬解。
+
 ## Hardware-Verified Progress on `dev` · 2026-12-07
 
 - **`c5b4069` internal speakers (2026-12-09) — HARDWARE VERIFIED**: The PCM converter supplies deinterleaved unpacked PCM before the speaker upmix. Native ARM64e build and strict prelink `48112136970`, AVB verification, and signed B-slot readback passed. After macOS boot, Wi-Fi and persistent SSH recovered, CoreAudio selected TB710FU Speakers, ADSP playback completions advanced to at least 4,741, and amps `0x34`, `0x35`, and `0x37` enabled output (`SYSST=0x0211`). User confirmed audible music on the tablet.
