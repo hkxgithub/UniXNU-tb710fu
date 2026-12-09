@@ -1,7 +1,7 @@
 name: macos-gpu-addon
 
 # Manual only: builds the zero-Vulkan / zero-Turnip / zero-m2v arm64e
-# NativeAdrenoMetalV2.bundle from the external/NativeMetal submodule
+# NativeAdrenoMetalV2.bundle from caihong's PadNativeMetal driver
 # (AIR -> Mesa NIR -> Adreno 750 IR3 + PM4 + NativeAdrenoABI v2) and packs
 # it as an NGPUADD2 GPU addon for /Library/GPUBundles.
 on:
@@ -34,10 +34,18 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 90
     steps:
-      - name: Check out TB710FU repo and external/NativeMetal submodule
+      - name: Check out TB710FU repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          submodules: recursive
+          persist-credentials: false
+
+      - name: Check out pinned caihong GPU driver
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: breezeczz/UniXNU-caihong
+          ref: cc0a82ec2bb4796e007ac712348a45fdab13546a
+          path: .work/caihong
+          sparse-checkout: drivers/PadNativeMetal
           persist-credentials: false
 
       - name: Check out pinned UniXNU framework
@@ -51,9 +59,6 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.13'
-
-      - name: Verify NativeMetal offline schemas
-        run: python3 external/NativeMetal/tools/verify_schemas.py
 
       - name: Install macOS build tools (llvm, bison, ninja, meson, rust 1.98.0)
         run: |
@@ -80,7 +85,7 @@ jobs:
         run: |
           set -euo pipefail
           args=(
-            --source external/NativeMetal
+            --source .work/caihong/drivers/PadNativeMetal
             --framework .work/UniXNU
             --mesa-src .work/mesa-src
             --mesa-build .work/mesa-compiler-macos27

@@ -2,7 +2,7 @@
 """Build & audit arm64e NativeAdrenoMetalV2.bundle (zero Vulkan / zero Turnip / zero m2v) for TB710FU.
 
 Provenance:
-- Userland Metal stack: external/NativeMetal (UniXNU/NativeMetal@119cfa7b, AIR-to-NIR fix from PR #71)
+- Userland Metal stack: breezeczz/UniXNU-caihong (drivers/PadNativeMetal)
 - A7xx Mesa IR3 silicon errata: patches/mesa/opd2404-a7xx-ir3-quirks.patch (breezeczz/UniXNU-caihong@53670d21)
 - Link & PAC contract: UniXNU/NativeMetal@e4f9257:scripts/build-native-metal-v2.py +
   scripts/rust-pac-rewrite.py (UniXNU/UniXNU@f383c9fa, arm64e jump-table PAC fix c5e49246)
@@ -24,6 +24,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+CAIHONG_COMMIT = "cc0a82ec2bb4796e007ac712348a45fdab13546a"
+CAIHONG_DRIVER = "drivers/PadNativeMetal"
 EXPECTED_MESA_COMMIT = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
 TRIPLE = "arm64e-apple-macos27.0"
 RUST_TRIPLE = "arm64e-apple-darwin"
@@ -384,6 +386,13 @@ def build_native_metal_v2(
     publish: bool,
     budget_bytes: int,
 ) -> dict:
+    driver_rev = capture(["git", "-C", source, "rev-parse", "HEAD"])
+    driver_subdir = capture(["git", "-C", source, "rev-parse", "--show-prefix"])
+    require(driver_rev == CAIHONG_COMMIT and driver_subdir == CAIHONG_DRIVER + "/",
+            f"Expected caihong {CAIHONG_COMMIT}:{CAIHONG_DRIVER}, got {driver_rev}:{driver_subdir}")
+    dirty = capture(["git", "-C", source, "status", "--porcelain", "--untracked-files=all", "--", "."])
+    require(not dirty, f"Caihong driver checkout has local changes:\n{dirty}")
+
     tools = resolve_macos_tools(framework)
     prepare_mesa_compiler_archives(framework, mesa_src, mesa_build, tools)
 
@@ -397,8 +406,12 @@ def build_native_metal_v2(
     for req in (rust_manifest, schema_inc, pac_c, mm_file):
         require(req.exists(), f"Missing NativeMetal input: {req}")
 
-    driver_rev = capture(["git", "-C", source, "rev-parse", "HEAD"]) if (source / ".git").exists() else "unknown"
     work.mkdir(parents=True, exist_ok=True)
+
+    schema_test = work / "schema_layout_test"
+    run([tools["clang++"], "-std=c++20", "-I", schema_inc,
+         source / "schema/tests/schema_layout_test.cpp", "-o", schema_test])
+    run([schema_test])
     obj_dir = work / "objs"
     if obj_dir.exists():
         shutil.rmtree(obj_dir)
@@ -409,7 +422,7 @@ def build_native_metal_v2(
     cargo_target = work / "cargo-target"
     run(
         [
-            tools["cargo"], "+1.98.0", "build", "--release",
+            tools["cargo"], "+1.98.0", "build", "--locked", "--release",
             "-Z", "build-std=std,panic_unwind",
             "--target", RUST_TRIPLE,
             "--manifest-path", rust_manifest,
@@ -497,7 +510,7 @@ def build_native_metal_v2(
 
     # Upstream PR #67 (1478ebd2) left `descriptor` instead of `desc` in
     # `renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc`.
-    # Stage a clean compile-time view under `work/` so `external/NativeMetal` stays unmodified.
+    # Stage a clean compile-time view under `work/` if the source contains the typo.
     mm_compile_file = mm_file
     mm_text = mm_file.read_text(encoding="utf-8")
     pr67_bug = (
@@ -601,6 +614,8 @@ def build_native_metal_v2(
         "board": "tb710fu",
         "chip_id": "0x43051401",
         "driver": "NativeAdrenoMetalV2",
+        "driver_repository": "https://github.com/breezeczz/UniXNU-caihong",
+        "driver_subdir": CAIHONG_DRIVER,
         "driver_rev": driver_rev,
         "target": "macos27",
         "mesa_compiler_commit": EXPECTED_MESA_COMMIT,
@@ -657,7 +672,7 @@ def build_native_metal_v2(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--source", type=Path, default=Path("external/NativeMetal"), help="NativeMetal submodule checkout")
+    ap.add_argument("--source", type=Path, default=Path(".work/caihong") / CAIHONG_DRIVER, help="Pinned caihong PadNativeMetal source")
     ap.add_argument("--framework", type=Path, default=Path(".work/UniXNU"), help="Pinned UniXNU framework checkout")
     ap.add_argument("--mesa-src", type=Path, default=Path(".work/mesa-src"), help="Mesa 85fda3b36405 sparse checkout")
     ap.add_argument("--mesa-build", type=Path, default=Path(".work/mesa-compiler-macos27"), help="Mesa compiler-only arm64e build dir")
