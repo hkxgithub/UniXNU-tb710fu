@@ -16,18 +16,23 @@ enum {kUcsiOffVersion = 0, kUcsiOffCci = 4, kUcsiOffControl = 8, kUcsiOffMessage
 enum : uint32_t {kUcsiCciNotSupported = 1u << 25, kUcsiCciResetComplete = 1u << 27, kUcsiCciBusy = 1u << 28,
                  kUcsiCciAckComplete = 1u << 29, kUcsiCciError = 1u << 30,
                  kUcsiCciCommandComplete = 1u << 31};
-/* ucsi.h: PPM_RESET, ACK_CC_CI, SET_NOTIFICATION_ENABLE with UCSI_ENABLE_NTFY_ALL, GET_CONNECTOR_STATUS of connector 1. */
-static const uint64_t kUcsiReset = 0x01, kUcsiClearReset = 0x05, kUcsiEnableAll = 0x05ull | 0xdbe70000ull,
+/* UCSI commands for the board's single connector. */
+static const uint64_t kUcsiReset = 0x01, kUcsiClearReset = 0x05, kUcsiEnableBasic = 0x05ull | 0x80010000ull,
+                      kUcsiCapability = 0x06, kUcsiConnectorCapability = 0x07ull | 1ull << 16,
                       kUcsiStatus = 0x12ull | 1ull << 16, kUcsiAckCommand = 0x04ull | 1ull << 17,
                       kUcsiAckChange = kUcsiAckCommand | 1ull << 16;
 enum QcomUcsiState {
-    kUcsiIdleOff, kUcsiFirstRead, kUcsiClearing, kUcsiResetting, kUcsiEnabling, kUcsiAckEnable, kUcsiAskStatus, kUcsiAckStatus, kUcsiReady, kUcsiFailed
+    kUcsiIdleOff, kUcsiFirstRead, kUcsiClearing, kUcsiResetting,
+    kUcsiEnablingBasic, kUcsiReadingCapability, kUcsiReadingConnectorCapability,
+    kUcsiReadingInitialStatus, kUcsiEnablingChanges, kUcsiInitAck,
+    kUcsiAskStatus, kUcsiAckStatus, kUcsiReady, kUcsiFailed
 };
 enum {kUcsiPartnerDfp = 1, kUcsiPartnerUfp = 2, kUcsiPartnerCableUfp = 4};
 enum {kUcsiPollMs = 20, kUcsiPollsPerCommand = 250};   /* UCSI_TIMEOUT_MS is 10 s in Linux; 5 s here, as its GLINK wait */
 struct QcomUcsi {
-    int state;
+    int state, init_command;
     uint32_t buffer_bytes, version, cci, status, rdo, polls, polling, changes, errors;
+    uint16_t features;
     int change_pending, change_read;   /* a connector change seen; its status was read and the change waits for its acknowledge */
     int connected, partner, usb, status_valid;   /* the last GET_CONNECTOR_STATUS */
 };
@@ -54,6 +59,25 @@ static inline uint32_t ucsi_command(struct QcomUcsi *u, int state, uint8_t *out,
     u->state = state; u->polls = 0; u->polling = 0;
     return ucsi_write_request(u, out, control);
 }
+static inline uint64_t ucsi_enable_changes(const struct QcomUcsi *u) {
+    /* ucsi_get_supported_notifications: filter the UCSI 1.x mask by PPM capability. */
+    uint64_t command = 0x05ull | 0xdbe70000ull;
+    if (!(u->features & (1u << 2))) command &= ~(1ull << 24);   /* alternate modes */
+    if (!(u->features & (1u << 4))) command &= ~((1ull << 21) | (1ull << 22));   /* PDO details */
+    if (!(u->features & (1u << 6))) command &= ~(1ull << 17);   /* external supply */
+    if (!(u->features & (1u << 7))) command &= ~(1ull << 23);   /* PD reset */
+    if (u->version > 0x0120u) command |= 1ull << 32;   /* sink path status */
+    return command;
+}
+static inline void ucsi_parse_status(struct QcomUcsi *u, const uint8_t *message, uint32_t length) {
+    /* UCSI_CONSTAT: connected bit 19, partner flag USB bit 21, partner type bits 31:29. */
+    u->status = ucsi_get32(message);
+    u->rdo = length >= 8 ? ucsi_get32(message + 4) : 0;
+    u->connected = (u->status >> 19) & 1;
+    u->usb = (u->status >> 21) & 1;
+    u->partner = (int)(u->status >> 29);
+    u->status_valid = 1;
+}
 /* A complete read answer. */
 static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint8_t *buffer) {
     const uint32_t cci = ucsi_get32(buffer + kUcsiOffCci);
@@ -63,7 +87,11 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
     if (cci & kUcsiCciBusy) {u->polling = 1; return 0;}
     if (((cci >> 1) & 0x7fu) == 1 && (!u->change_read ||
         (u->state == kUcsiAckStatus && (cci & kUcsiCciAckComplete))) &&
-        u->state >= kUcsiAskStatus) u->change_pending = 1;
+        (u->state >= kUcsiEnablingChanges)) u->change_pending = 1;
+    const uint32_t length = (cci >> 8) & 0xff;
+    const bool response_ok = !(cci & (kUcsiCciNotSupported | kUcsiCciError)) &&
+                             length <= u->buffer_bytes - kUcsiOffMessageIn;
+    const uint8_t *message = buffer + kUcsiOffMessageIn;
     switch (u->state) {
     case kUcsiFirstRead:
         /* ucsi_reset_ppm: a latched reset completion is cleared first. */
@@ -73,38 +101,61 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
         if (cci & kUcsiCciCommandComplete) return ucsi_command(u, kUcsiResetting, out, kUcsiReset);
         break;
     case kUcsiResetting:
-        if (cci & kUcsiCciResetComplete) return ucsi_command(u, kUcsiEnabling, out, kUcsiEnableAll);
+        if (cci & kUcsiCciResetComplete) return ucsi_command(u, kUcsiEnablingBasic, out, kUcsiEnableBasic);
         break;
-    case kUcsiEnabling:
+    case kUcsiEnablingBasic:
+    case kUcsiReadingCapability:
+    case kUcsiReadingConnectorCapability:
+    case kUcsiReadingInitialStatus:
+    case kUcsiEnablingChanges:
         if (cci & kUcsiCciCommandComplete) {
-            u->errors = (cci & (kUcsiCciNotSupported | kUcsiCciError)) != 0;
-            return ucsi_command(u, kUcsiAckEnable, out, kUcsiAckCommand);
+            bool valid = response_ok;
+            if (valid && u->state == kUcsiReadingCapability) {
+                valid = length >= 16 && (message[4] & 0x7fu) == 1;
+                if (valid) u->features = static_cast<uint16_t>(message[5] | (message[6] << 8));
+            }
+            if (u->state == kUcsiReadingConnectorCapability) valid = valid && length >= 2;
+            if (u->state == kUcsiReadingInitialStatus) {
+                valid = valid && length >= 4;
+                if (valid) ucsi_parse_status(u, message, length);
+            }
+            if (!valid) u->errors++;
+            u->init_command = u->state;
+            return ucsi_command(u, kUcsiInitAck, out, kUcsiAckCommand);
         }
         break;
-    case kUcsiAckEnable:
+    case kUcsiInitAck:
         if (cci & kUcsiCciAckComplete) {
-            if (!u->errors) return ucsi_command(u, kUcsiAskStatus, out, kUcsiStatus);
-            u->state = kUcsiFailed;
+            if (u->errors) {u->state = kUcsiFailed; u->status_valid = 0; return 0;}
+            switch (u->init_command) {
+            case kUcsiEnablingBasic:
+                return ucsi_command(u, kUcsiReadingCapability, out, kUcsiCapability);
+            case kUcsiReadingCapability:
+                return ucsi_command(u, kUcsiReadingConnectorCapability, out, kUcsiConnectorCapability);
+            case kUcsiReadingConnectorCapability:
+                return ucsi_command(u, kUcsiReadingInitialStatus, out, kUcsiStatus);
+            case kUcsiReadingInitialStatus:
+                return ucsi_command(u, kUcsiEnablingChanges, out, ucsi_enable_changes(u));
+            default:
+                u->state = kUcsiReady;
+                break;
+            }
+            if (u->change_pending) {
+                u->change_pending = 0;
+                u->change_read = 1;
+                return ucsi_command(u, kUcsiAskStatus, out, kUcsiStatus);
+            }
             return 0;
         }
         break;
     case kUcsiAskStatus:
         if (cci & kUcsiCciCommandComplete) {
-            const uint32_t length = (cci >> 8) & 0xff;
-            if ((cci & (kUcsiCciNotSupported | kUcsiCciError)) || length < 4 ||
-                length > u->buffer_bytes - kUcsiOffMessageIn) {
+            if (!response_ok || length < 4) {
                 u->errors++;
                 u->status_valid = 0;
                 return ucsi_command(u, kUcsiAckStatus, out, kUcsiAckCommand);
             }
-            /* UCSI_CONSTAT: connected bit 19, partner flag USB bit 21, partner type bits 31:29. */
-            const uint32_t status = ucsi_get32(buffer + kUcsiOffMessageIn);
-            u->status = status;
-            u->rdo = length >= 8 ? ucsi_get32(buffer + kUcsiOffMessageIn + 4) : 0;
-            u->connected = (status >> 19) & 1;
-            u->usb = (status >> 21) & 1;
-            u->partner = (int)(status >> 29);
-            u->status_valid = 1;
+            ucsi_parse_status(u, message, length);
             return ucsi_command(u, kUcsiAckStatus, out, u->change_read ? kUcsiAckChange : kUcsiAckCommand);
         }
         break;
