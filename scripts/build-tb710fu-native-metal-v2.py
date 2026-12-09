@@ -396,6 +396,16 @@ def build_native_metal_v2(
     tools = resolve_macos_tools(framework)
     prepare_mesa_compiler_archives(framework, mesa_src, mesa_build, tools)
 
+    work.mkdir(parents=True, exist_ok=True)
+
+    patch = Path(__file__).resolve().parents[1] / "patches/native-metal/0001-reflect-air-stage-input-attributes.patch"
+    source_view = work / "PadNativeMetal"
+    if source_view.exists():
+        shutil.rmtree(source_view)
+    shutil.copytree(source, source_view)
+    run(["git", "apply", "--no-index", "--check", patch], cwd=source_view)
+    run(["git", "apply", "--no-index", patch], cwd=source_view)
+    source = source_view
     objc_dir = source / "objc/NativeAdrenoMetalV2"
     pm4_dir = source / "cpp/pm4-a740"
     air_dir = source / "cpp/air-to-nir"
@@ -405,8 +415,6 @@ def build_native_metal_v2(
     mm_file = objc_dir / "NativeAdrenoMetalV2.mm"
     for req in (rust_manifest, schema_inc, pac_c, mm_file):
         require(req.exists(), f"Missing NativeMetal input: {req}")
-
-    work.mkdir(parents=True, exist_ok=True)
 
     schema_test = work / "schema_layout_test"
     run([tools["clang++"], "-std=c++20", "-isysroot", tools["sdk"], "-I", schema_inc,
@@ -617,6 +625,7 @@ def build_native_metal_v2(
         "driver_repository": "https://github.com/breezeczz/UniXNU-caihong",
         "driver_subdir": CAIHONG_DRIVER,
         "driver_rev": driver_rev,
+        "driver_patch_sha256": sha256_file(patch),
         "target": "macos27",
         "mesa_compiler_commit": EXPECTED_MESA_COMMIT,
         "m2v_runtime": False,
