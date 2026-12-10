@@ -16,7 +16,14 @@ extern "C" void tb710fu_aks_meta_init(void) __asm__("__GLOBAL__sub_I_NativeKeySt
 extern "C" void tb710fu_aes_meta_init(void) __asm__("__GLOBAL__sub_I_NativeAES.cpp");
 extern "C" void tb710fu_battery_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuBattery.cpp") __attribute__((weak_import));
 extern "C" void tb710fu_battery_start(void) __attribute__((weak_import));
+extern "C" void tb710fu_otg_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuOtg.cpp") __attribute__((weak_import));
+extern "C" void tb710fu_otg_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_adsp_probe(void) __attribute__((weak_import));
+extern "C" int tb710fu_iris_validate_boot_firmware(void) __attribute__((weak_import));
+extern "C" void tb710fu_iris_query_pas(void);
+extern "C" void tb710fu_iris_check_hfi_bootstrap(void);
+extern "C" int tb710fu_iris_prepare_rails(void);
+extern "C" int tb710fu_iris_exercise_clocks(void);
 extern "C" void tb710fu_audio_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuAudioService.cpp") __attribute__((weak_import));
 extern "C" void tb710fu_audio_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpufreq_start(void) __attribute__((weak_import));
@@ -119,6 +126,9 @@ extern "C" void native_tb710fu_services_start(void)
     if (tb710fu_battery_meta_init) {
         tb710fu_battery_meta_init();
     }
+    if (tb710fu_otg_meta_init) {
+        tb710fu_otg_meta_init();
+    }
     /* Tb710fuAudioService's metaclass constructor is deferred by the archive
      * recipe, so the AudioDevice user client can only be registered here, ahead
      * of postModLoad: a class whose metaclass is missing cannot be matched. */
@@ -214,6 +224,27 @@ extern "C" void native_tb710fu_services_start(void)
         tb710fu_a750_prepare_firmware();
     }
 
+    unsigned video = 0;
+    const bool videoRequested = PE_parse_boot_argn("vpu", &video, sizeof(video));
+    if (videoRequested && video == 3) {
+        tb710fu_iris_query_pas();
+        tb710fu_iris_check_hfi_bootstrap();
+    }
+
+    /* Optional VPU firmware was staged separately. Validate its MDT layout
+     * while the boot addon is still accessible. */
+    if (tb710fu_iris_validate_boot_firmware) {
+        const int firmware = tb710fu_iris_validate_boot_firmware();
+        if (videoRequested && (video == 1 || video == 2)) {
+            const int result = firmware ? firmware : tb710fu_iris_prepare_rails();
+            printf("TB710FU Iris: rail bring-up result=%d\n", result);
+            if (!result && video == 2) {
+                const int clocks = tb710fu_iris_exercise_clocks();
+                if (clocks) printf("TB710FU Iris: VideoCC cycle failed, rc=%d\n", clocks);
+            }
+        }
+    }
+
     /* ADSP: reads adsp=1/2 boot-arg, pre-inflates adsp.mbn/adsp_dtb.mbn from the
      * NGPUADD2 RAM addon before launchd exec releases it, and starts GLINK. Runs
      * ahead of the battery so the PMIC GLINK channel can register before open. */
@@ -231,6 +262,10 @@ extern "C" void native_tb710fu_services_start(void)
      * over the ADSP PMIC GLINK transport for lock-screen / menu-bar charge state. */
     if (tb710fu_battery_start) {
         tb710fu_battery_start();
+    }
+
+    if (tb710fu_otg_start) {
+        tb710fu_otg_start();
     }
 
     /* Display bring-up used to run here unconditionally, about 1.5 s before the
