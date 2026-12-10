@@ -398,13 +398,19 @@ def build_native_metal_v2(
 
     work.mkdir(parents=True, exist_ok=True)
 
-    patch = Path(__file__).resolve().parents[1] / "patches/native-metal/0001-reflect-air-stage-input-attributes.patch"
+    patch_dir = Path(__file__).resolve().parents[1] / "patches/native-metal"
+    patches = (
+        "0001-reflect-air-stage-input-attributes.patch",
+        "0002-preserve-deferred-sampler-lod.patch",
+    )
     source_view = work / "PadNativeMetal"
     if source_view.exists():
         shutil.rmtree(source_view)
     shutil.copytree(source, source_view)
-    run(["git", "apply", "--no-index", "--check", patch], cwd=source_view)
-    run(["git", "apply", "--no-index", patch], cwd=source_view)
+    for name in patches:
+        patch = patch_dir / name
+        run(["git", "apply", "--no-index", "--check", patch], cwd=source_view)
+        run(["git", "apply", "--no-index", patch], cwd=source_view)
     source = source_view
     objc_dir = source / "objc/NativeAdrenoMetalV2"
     pm4_dir = source / "cpp/pm4-a740"
