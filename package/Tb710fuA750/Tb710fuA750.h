@@ -24,6 +24,7 @@ extern "C" {
 void tb710fu_a750_prepare_firmware(void);
 void tb710fu_a750_start(void);
 void tb710fu_a750_report(void);
+int tb710fu_a750_temp_deci_c(void);
 
 #ifdef __cplusplus
 }

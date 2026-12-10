@@ -12,6 +12,7 @@
 - dev@8f02fb2 将独立并行 mip 对照错点从 38272 降至 0，但玩家实测树叶仍闪、实体贴图新增闪烁且倒立持续。dev@23d0716 撤回候选，B 槽回退镜像读回与开机驱动哈希通过，内核仍为 13a6cde。实体倒立早于候选，存档资源包和行为包为空。
 - 《我的世界》垂直同步开/关对照呈现间隔中位数均为 16.66 ms，取帧中位数 16.68/16.69 ms。同步设置已恢复，帧率上限仍为 0，透明树叶开启。已回退到 AIR 顶点反射修复版 Metal。锁屏绿块待验。
 - NativeAdrenoMetal 三合一实机验证通过：0002（VFD 整型属性按 AIR 浮点 stage-in 置 `_float=1` 修复实体模型倒立）、0003（`fs_kill` 保持 `A6XX_LATE_Z` 消除树叶白色噪点闪烁）、0004（驱动层通用 `CADisplayLink` 高刷解锁，动态读取 `NSScreen.maximumFramesPerSecond`）。平板原生构建、PAC 重写、4 KiB 签名（CDHash `111345de…`）、B 槽读回与开机驱动哈希（`dea5f254…`）一致；原版 `minecraftpe` 实测模型正立、树叶无噪点，关 VSync 后主世界稳态约 75 FPS。证据在 `out/desktop-adt-check/mc-all3-signed/`。
+- CPU/GPU 温控与调频协同（参考一加 SM8650 `powerhint.json`/`post_boot`）实机验证通过：`Tb710fuCpuFreq` 接入 `tb710fu_a750_temp_deci_c()`，收敛 `highFps` 过激升频并按 78/86°C 分档削减 X4 3.3 GHz/1.09 V 高压尾（交互保持 400 ms、A520 底频 1344 MHz）；`Tb710fuA750` 软降频窗口调至 82–90°C（下限 578 MHz）。平板原生内核（`be12e115…`）+ 三合一 Metal 驱动（`dea5f254…`）B 槽读回与开机通过；《我的世界》实测 GPU 从 366–422 MHz 升至 680 MHz/94%，单帧 GPU 等帧从 10.3 ms 降至 4.39 ms，120 Hz `miss8` 从 69.5% 降至 14.3%，静置 80–90 FPS，零 fault。证据在 `out/desktop-adt-check/thermal-dvfs-v2-signed/`。
 
 
 ## 实机修复计划 · 2026-12-09

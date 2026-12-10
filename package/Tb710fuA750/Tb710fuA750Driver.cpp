@@ -1744,7 +1744,7 @@ void dcvsWorker(void *, wait_result_t)
     constexpr uint32_t kBusyMask = 0x23b0eu, kCtrSel = 0x1f841u, kCtrEn = 0x1f840u, kBusyLo = 0x1f844u;
     constexpr unsigned kTop = (sizeof(kTbGpuMHz) / sizeof(kTbGpuMHz[0])) - 1u;
     constexpr unsigned kMediumLevel = 6u; // 578 MHz
-    constexpr uint64_t kDownshiftNs = 120000000ull;
+    constexpr uint64_t kDownshiftNs = 180000000ull;
     IOMemoryMap *thermal = mapMmio(kTbGpuThermalBase, 0x100);
     if (!thermal) { __atomic_store_n(&gDcvsState, 5u, __ATOMIC_RELAXED); thread_terminate(current_thread()); return; }
     int temp = 0;
@@ -1794,10 +1794,10 @@ void dcvsWorker(void *, wait_result_t)
         prevTime = now;
         const bool ok = ns && ns <= 1000000000ull && busyNs <= ns + 1000000ull &&
                         readGpuTemperature(thermal->getVirtualAddress(), temp);
-        constexpr int kSoftTemp = 720; /* 72.0C: start smooth frequency taper */
-        constexpr int kCoolTemp = 860; /* 86.0C: thermal cool cap (9C below 95C hw trip) */
-        constexpr int kHardCoolTemp = 900; /* 90.0C: emergency 231 MHz floor */
-        constexpr int kResumeTemp = 800; /* 80.0C: exit thermal cool */
+        constexpr int kSoftTemp = 820; /* 82.0C: start smooth frequency taper */
+        constexpr int kCoolTemp = 900; /* 90.0C: thermal cool cap (5C below 95C hw trip) */
+        constexpr int kHardCoolTemp = 925; /* 92.5C: emergency 231 MHz floor */
+        constexpr int kResumeTemp = 840; /* 84.0C: exit thermal cool */
         if (!ok || temp >= kCoolTemp) cooling = true;
         else if (temp <= kResumeTemp) cooling = false;
 
@@ -1845,11 +1845,9 @@ void dcvsWorker(void *, wait_result_t)
          * up to 903 MHz under sustained >= 55-75% load, and taper linearly between
          * 72C and 86C to prevent bang-bang stutter. */
         const bool extended = (stockDvfs == 1u && ceiling == kTop);
-        const unsigned uiFloor = (extended && ok && dispBoost)
-                                     ? 6u /* 578 MHz: display fence wait */
-                                     : ((extended && ok && touchBoost)
-                                            ? 5u /* 500 MHz */
-                                            : ((extended && ok && fenceAgeNs <= 150000000ull) ? 4u /* 422 MHz */ : 1u));
+        const unsigned uiFloor = (extended && ok && (dispBoost || touchBoost))
+                                     ? 6u /* 578 MHz: 120 Hz display fence wait or touch scroll */
+                                     : ((extended && ok && fenceAgeNs <= 150000000ull) ? 4u /* 422 MHz */ : 1u);
         idleSleepMs = (dispBoost && !cooling)
                           ? 12u
                           : ((level == 1u && !cooling && !touchBoost && !dispBoost && pct < 3u && fenceAgeNs >= 400000000ull)
@@ -1864,7 +1862,7 @@ void dcvsWorker(void *, wait_result_t)
         unsigned target = level;
         if (cooling) {
             if (!ok || temp >= kHardCoolTemp) target = 1u;
-            else target = (level > 3u) ? 3u : level;
+            else target = (level > 4u) ? 4u : level;
             quietNs = 0;
         } else if (pct >= 75u) {
             target = (level + 2u <= ceiling) ? level + 2u : ceiling;
@@ -1894,7 +1892,7 @@ void dcvsWorker(void *, wait_result_t)
         if (!cooling && extended && ok && temp > kSoftTemp) {
             const unsigned span = static_cast<unsigned>(kCoolTemp - kSoftTemp);
             const unsigned headroom = (temp < kCoolTemp) ? static_cast<unsigned>(kCoolTemp - temp) : 0u;
-            const unsigned limit = 4u + (ceiling - 4u) * headroom / span;
+            const unsigned limit = 6u + (ceiling - 6u) * headroom / span;
             if (target > limit) target = limit;
         }
         if (target != level) {
@@ -2126,6 +2124,11 @@ extern "C" void tb710fu_a750_start(void)
 extern "C" void native_adreno_display_fence_wait(void)
 {
     __atomic_store_n(&gDcvsDisplayWaitMach, mach_absolute_time(), __ATOMIC_RELAXED);
+}
+
+extern "C" int tb710fu_a750_temp_deci_c(void)
+{
+    return __atomic_load_n(&gDcvsTempDeciC, __ATOMIC_RELAXED);
 }
 
 extern "C" void tb710fu_a750_report(void)

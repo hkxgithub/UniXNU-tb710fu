@@ -29,6 +29,7 @@ extern "C" {
 extern uint64_t tb710fu_cpu_idle_mach(int cpu);
 extern bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 extern uint64_t tb710fu_touch_last_mach(void);
+extern int tb710fu_a750_temp_deci_c(void);
 }
 
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void);
@@ -459,8 +460,8 @@ void governorThread(void *, wait_result_t) {
     uint64_t subWinNs = 0;
     uint32_t subWinCount = 0;
     nanoseconds_to_absolutetime(static_cast<uint64_t>(gFrameMs) * 1000000ull, &frameAbs);
-    nanoseconds_to_absolutetime(250000000ull, &touchBoostAbs);
-    nanoseconds_to_absolutetime(300000000ull, &highFpsHoldAbs);
+    nanoseconds_to_absolutetime(400000000ull, &touchBoostAbs);
+    nanoseconds_to_absolutetime(400000000ull, &highFpsHoldAbs);
     uint32_t submits = 0, retired = 0;
     native_adreno_fences(&submits, &retired);
 
@@ -530,7 +531,19 @@ void governorThread(void *, wait_result_t) {
         }
 
         uint64_t maxPBusy = 0;
-        const unsigned downHold = (!framing && !fastPoll) ? 3u : (highFps ? 8u : (fastPoll ? 6u : 4u));
+        const int gpuTemp = tb710fu_a750_temp_deci_c();
+        // Thermal-aware CPU power cap calibrated to SM8650 (OnePlus powerhint/post_boot):
+        // trim the >1.0 V 3.3 GHz X4 turbo tail at >= 78C (keeping X4 at ~2.96 GHz and
+        // A720s at ~2.75 GHz) so 6-core CPU never starves GPU at 84C steady-state.
+        static constexpr uint32_t kWarmCapKHz[kDomains] = {
+            2016000u, 2745600u, 2956800u, 2745600u
+        };
+        static constexpr uint32_t kHotCapKHz[kDomains] = {
+            1900800u, 2476800u, 2649600u, 2553600u
+        };
+        const uint32_t *thermalCapKHz = (gpuTemp >= 860) ? kHotCapKHz
+                                                         : ((gpuTemp >= 780) ? kWarmCapKHz : nullptr);
+        const unsigned downHold = (!framing && !fastPoll) ? 3u : (highFps ? 5u : (fastPoll ? 5u : 4u));
         IOLockLock(gLock);
         for (unsigned d = 0; d < kDomains; ++d) {
             gCurBusyPm[d] = static_cast<uint32_t>(busy[d]);
@@ -554,18 +567,18 @@ void governorThread(void *, wait_result_t) {
             mhzNs[d] += static_cast<uint64_t>(l.khz[cur[d]] / 1000u) * ns;
             busyNs[d] += busy[d] * ns;
             unsigned want = l.count - 1;
-            const uint64_t topBusy = highFps ? 580u : 650u;
+            const uint64_t topBusy = highFps ? 760u : 720u;
             if (busy[d] < topBusy) {
-                const uint64_t utilMul = highFps ? 160u : 145u;
+                const uint64_t utilMul = highFps ? 132u : 135u;
                 const uint64_t need = static_cast<uint64_t>(l.khz[cur[d]]) * busy[d] * utilMul / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
             if (highFps) {
-                // SM8650 low-voltage efficiency knee across all 4 clusters so single-thread
-                // WindowServer compositing completes in ~1.5 ms even while migrating across cores.
+                // SM8650 low-voltage efficiency knee across all 4 clusters (A520 at
+                // 1344 MHz matching SM8650 hispeed_freq) for crisp 120 Hz UI animations.
                 static constexpr uint32_t kInteractiveFloorKHz[kDomains] = {
-                    1056000u, 1651200u, 1958400u, 2035200u
+                    1344000u, 1651200u, 1958400u, 2035200u
                 };
                 while (want + 1 < l.count && l.khz[want] < kInteractiveFloorKHz[d]) {
                     ++want;
@@ -585,13 +598,17 @@ void governorThread(void *, wait_result_t) {
                     while (want + 1 < l.count && l.khz[want] * 3 < l.khz[l.count - 1]) ++want;
                 }
             }
+            if (thermalCapKHz) {
+                while (want > 0 && l.khz[want] > thermalCapKHz[d]) --want;
+            }
             if (want > cur[d]) {
                 cur[d] = want;
                 down[d] = 0;
                 setDomainLevel(d, want);
                 ++changes[d];
             } else if (want < cur[d]) {
-                if (++down[d] >= downHold) {
+                const bool overThermal = (thermalCapKHz && l.khz[cur[d]] > thermalCapKHz[d]);
+                if (overThermal || ++down[d] >= downHold) {
                     // During active framing, step down gradually to avoid sawtooth frame jitter.
                     const unsigned next = (framing && cur[d] > want + 2u) ? (cur[d] - 2u) : want;
                     cur[d] = next;
@@ -668,6 +685,10 @@ void governorThread(void *, wait_result_t) {
                 } else if (!framing && !sustained) {
                     wantL3 = ceilL3;
                 }
+                if (gpuTemp >= 850) {
+                    const unsigned thermL3 = (gL3Levels.count - 1) * 88u / 100u;
+                    if (wantL3 > thermL3) wantL3 = thermL3;
+                }
                 if (wantL3 > curL3) {
                     curL3 = wantL3;
                     downL3 = 0;
@@ -729,6 +750,9 @@ void governorThread(void *, wait_result_t) {
                 if (highFps) {
                     const unsigned floorDdr = (maxPBusy >= 120u) ? kTopCeilDdr : 4u;
                     if (wantDdr < floorDdr) wantDdr = floorDdr;
+                }
+                if (gpuTemp >= 860 && wantDdr > 8u) {
+                    wantDdr = 8u;
                 }
                 // Never leave a framing window on a reduced tier: if the previous
                 // static window had already dropped the vote, framing must be able
@@ -801,8 +825,10 @@ extern "C" void tb710fu_cpufreq_start(void) {
 }
 
 extern "C" void tb710fu_cpufreq_report(void) {
-    printf("TB710FU cpufreq: mode=%u stage=%u frame=%ums/%u%% d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) d3=%uMHz(%u%%) L3=%uMHz ddr=%u(lvl=%u ok=%u fail=%u)\n",
-           gMode, gStage, gFrameMs, gFramePct,
+    const int gpuTemp = tb710fu_a750_temp_deci_c();
+    const unsigned tcap = (gpuTemp >= 860) ? 2u : ((gpuTemp >= 780) ? 1u : 0u);
+    printf("TB710FU cpufreq: mode=%u stage=%u frame=%ums/%u%% tcap=%u d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) d3=%uMHz(%u%%) L3=%uMHz ddr=%u(lvl=%u ok=%u fail=%u)\n",
+           gMode, gStage, gFrameMs, gFramePct, tcap,
            gDomain[0].votedKHz / 1000u, gCurBusyPm[0] / 10u,
            gDomain[1].votedKHz / 1000u, gCurBusyPm[1] / 10u,
            gDomain[2].votedKHz / 1000u, gCurBusyPm[2] / 10u,
