@@ -1,0 +1,152 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -37038,6 +37038,141 @@
+     return deviceCls;
+ }
+ 
++typedef struct {
++    float minimum;
++    float maximum;
++    float preferred;
++} NMV2CAFrameRateRange;
++
++static NSInteger nm_v2_max_display_fps(void) {
++    NSInteger maxFps = 0;
++    Class nsScreenCls = objc_getClass("NSScreen");
++    if (!nsScreenCls) return 0;
++    SEL screensSel = sel_registerName("screens");
++    SEL maxFpsSel = sel_registerName("maximumFramesPerSecond");
++    if ([nsScreenCls respondsToSelector:screensSel]) {
++        NSArray *screens = ((id (*)(id, SEL))objc_msgSend)(nsScreenCls, screensSel);
++        for (id scr in screens) {
++            if ([scr respondsToSelector:maxFpsSel]) {
++                NSInteger fps = ((NSInteger (*)(id, SEL))objc_msgSend)(scr, maxFpsSel);
++                if (fps > maxFps) maxFps = fps;
++            }
++        }
++    }
++    if (maxFps <= 0) {
++        SEL mainSel = sel_registerName("mainScreen");
++        if ([nsScreenCls respondsToSelector:mainSel]) {
++            id mainScr = ((id (*)(id, SEL))objc_msgSend)(nsScreenCls, mainSel);
++            if (mainScr && [mainScr respondsToSelector:maxFpsSel]) {
++                maxFps = ((NSInteger (*)(id, SEL))objc_msgSend)(mainScr, maxFpsSel);
++            }
++        }
++    }
++    return maxFps;
++}
++
++static IMP sNMV2OrigDLCreate = nullptr;
++static IMP sNMV2OrigDLSetInterval = nullptr;
++static IMP sNMV2OrigDLSetPrefFps = nullptr;
++static IMP sNMV2OrigDLSetPrefRange = nullptr;
++
++static void nm_v2_unlock_display_link(id dl) {
++    if (!dl) return;
++    const NSInteger maxFps = nm_v2_max_display_fps();
++    if (maxFps <= 60) return;
++    const float hi = (float)maxFps;
++    const float lo = (hi > 80.0f) ? 80.0f : hi;
++    NMV2CAFrameRateRange rng = {lo, hi, hi};
++    SEL setRangeSel = sel_registerName("setPreferredFrameRateRange:");
++    if (sNMV2OrigDLSetPrefRange) {
++        ((void (*)(id, SEL, NMV2CAFrameRateRange))sNMV2OrigDLSetPrefRange)(dl, setRangeSel, rng);
++    } else if ([dl respondsToSelector:setRangeSel]) {
++        ((void (*)(id, SEL, NMV2CAFrameRateRange))objc_msgSend)(dl, setRangeSel, rng);
++    }
++    SEL setFpsSel = sel_registerName("setPreferredFramesPerSecond:");
++    if (sNMV2OrigDLSetPrefFps) {
++        ((void (*)(id, SEL, NSInteger))sNMV2OrigDLSetPrefFps)(dl, setFpsSel, maxFps);
++    }
++}
++
++static id nm_v2_swiz_dl_create(id self, SEL _cmd, id target, SEL selector) {
++    id dl = ((id (*)(id, SEL, id, SEL))sNMV2OrigDLCreate)(self, _cmd, target, selector);
++    nm_v2_unlock_display_link(dl);
++    return dl;
++}
++
++static void nm_v2_swiz_dl_set_interval(id self, SEL _cmd, NSInteger interval) {
++    ((void (*)(id, SEL, NSInteger))sNMV2OrigDLSetInterval)(self, _cmd, interval);
++    if (interval <= 1) {
++        nm_v2_unlock_display_link(self);
++    }
++}
++
++static void nm_v2_swiz_dl_set_pref_fps(id self, SEL _cmd, NSInteger fps) {
++    const NSInteger maxFps = nm_v2_max_display_fps();
++    if (maxFps > 60 && (fps == 0 || fps == 60)) {
++        ((void (*)(id, SEL, NSInteger))sNMV2OrigDLSetPrefFps)(self, _cmd, maxFps);
++        if (sNMV2OrigDLSetPrefRange) {
++            const float hi = (float)maxFps;
++            const float lo = (hi > 80.0f) ? 80.0f : hi;
++            NMV2CAFrameRateRange rng = {lo, hi, hi};
++            ((void (*)(id, SEL, NMV2CAFrameRateRange))sNMV2OrigDLSetPrefRange)(
++                self, sel_registerName("setPreferredFrameRateRange:"), rng);
++        }
++        return;
++    }
++    ((void (*)(id, SEL, NSInteger))sNMV2OrigDLSetPrefFps)(self, _cmd, fps);
++}
++
++static void nm_v2_swiz_dl_set_pref_range(id self, SEL _cmd, NMV2CAFrameRateRange range) {
++    const NSInteger maxFps = nm_v2_max_display_fps();
++    if (maxFps > 60 && range.maximum >= 59.0f && range.maximum <= 60.5f &&
++        (range.preferred == 0.0f || range.preferred >= 59.0f)) {
++        range.maximum = (float)maxFps;
++        range.preferred = (float)maxFps;
++        if (range.minimum > range.maximum) range.minimum = range.maximum;
++    }
++    ((void (*)(id, SEL, NMV2CAFrameRateRange))sNMV2OrigDLSetPrefRange)(self, _cmd, range);
++}
++
++static void nm_v2_install_high_fps_unlock_once(void) {
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        const char *disableEnv = getenv("NATIVE_METAL_DISABLE_HIGH_FPS_UNLOCK");
++        if (disableEnv && disableEnv[0] != '\0' && disableEnv[0] != '0') {
++            return;
++        }
++        NSString *bid = NSBundle.mainBundle.bundleIdentifier;
++        if (!bid || bid.length == 0 || [bid hasPrefix:@"com.apple."]) {
++            return;
++        }
++        Class dlCls = objc_getClass("CADisplayLink");
++        if (!dlCls) {
++            return;
++        }
++        Method mRange = class_getInstanceMethod(dlCls, sel_registerName("setPreferredFrameRateRange:"));
++        if (mRange) {
++            sNMV2OrigDLSetPrefRange = method_getImplementation(mRange);
++            method_setImplementation(mRange, (IMP)nm_v2_swiz_dl_set_pref_range);
++        }
++        Method mFps = class_getInstanceMethod(dlCls, sel_registerName("setPreferredFramesPerSecond:"));
++        if (mFps) {
++            sNMV2OrigDLSetPrefFps = method_getImplementation(mFps);
++            method_setImplementation(mFps, (IMP)nm_v2_swiz_dl_set_pref_fps);
++        }
++        Method mInterval = class_getInstanceMethod(dlCls, sel_registerName("setFrameInterval:"));
++        if (mInterval) {
++            sNMV2OrigDLSetInterval = method_getImplementation(mInterval);
++            method_setImplementation(mInterval, (IMP)nm_v2_swiz_dl_set_interval);
++        }
++        Method mCreate = class_getClassMethod(dlCls, sel_registerName("displayLinkWithTarget:selector:"));
++        if (mCreate) {
++            sNMV2OrigDLCreate = method_getImplementation(mCreate);
++            method_setImplementation(mCreate, (IMP)nm_v2_swiz_dl_create);
++        }
++    });
++}
++
+ @implementation NativeAdrenoMetalDevice
+ 
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+@@ -37071,6 +37206,7 @@
+     objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
+                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+     nm_v2_fill_base_limits(deviceObj);
++    nm_v2_install_high_fps_unlock_once();
+     return (NativeAdrenoMetalDevice *)deviceObj;
+ }
+ @end

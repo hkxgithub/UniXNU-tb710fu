@@ -3,17 +3,45 @@
 > Authoritative compact status (hard limit: <= 80 lines; enforced by `.githooks/pre-commit`).
 > `main` is the release branch. Functional work is on `dev`.
 
+## Gemini 接手 · 2026-12-10
+
+- 本地 dev 的 1435efc 记录拖窗约 47 FPS，怀疑 WindowServer 单线程合成受 500–730 MHz CPU 频率限制。候选按 GPU 提交节奏提升 CPU/L3/DDR，并提前推进 DPU 交换队列。续跑平板上的严格预链接已通过。
+- dev@13a6cde 补齐直扫初次提交及预取的 DPU 步幅和 32 MiB 映射检查。平板 Xcode 原生 ARM64e、严格预链接、DarwinBoot、显示 ABI、FAT 与 AVB 均通过。B 槽 vendor_boot_b、vbmeta_b 读回通过，macOS、CDC 与 Wi-Fi SSH 恢复，运行内核 UUID 0BE7638E-6816-3F82-B6CB-9047FF4F23D9。回退镜像对应 fa9bbc2。证据在 out/desktop-adt-check/13a6cde-signed/。
+- 约 48 秒手动拖窗采样含前后区间，显示验证/退帧增量 2502/2501，整段约 53 FPS。超过 8 ms 的 GPU fence 计数无增长，GPU 约 63–65°C 且无 fault；未精确标记手势的 10 秒。日志见 out/stage4-13a6cde/manual-drag-20261210-122809.log。
+- 无触控对照：轻量动画稳定区间 961 次 vblank / 961 帧退帧，整窗程序移动稳定区间 1081 / 1043（约 116 FPS）。现场 WindowServer 主线程 48/53 个栈样本经过 BKHIDDirectTouchEventProcessor，空闲 CPU 约 2%。待用同窗对比实体触屏和鼠标并对齐 HID 报告与提交节奏。证据见 out/stage4-13a6cde/refresh*-cdc.log 和 windowserver-sample.log。
+- dev@8f02fb2 将独立并行 mip 对照错点从 38272 降至 0，但玩家实测树叶仍闪、实体贴图新增闪烁且倒立持续。dev@23d0716 撤回候选，B 槽回退镜像读回与开机驱动哈希通过，内核仍为 13a6cde。实体倒立早于候选，存档资源包和行为包为空。
+- 《我的世界》垂直同步开/关对照呈现间隔中位数均为 16.66 ms，取帧中位数 16.68/16.69 ms。同步设置已恢复，帧率上限仍为 0，透明树叶开启。已回退到 AIR 顶点反射修复版 Metal。锁屏绿块待验。
+- NativeAdrenoMetal 三合一实机验证通过：0002（VFD 整型属性按 AIR 浮点 stage-in 置 `_float=1` 修复实体模型倒立）、0003（`fs_kill` 保持 `A6XX_LATE_Z` 消除树叶白色噪点闪烁）、0004（驱动层通用 `CADisplayLink` 高刷解锁，动态读取 `NSScreen.maximumFramesPerSecond`）。平板原生构建、PAC 重写、4 KiB 签名（CDHash `111345de…`）、B 槽读回与开机驱动哈希（`dea5f254…`）一致；原版 `minecraftpe` 实测模型正立、树叶无噪点，关 VSync 后主世界稳态约 75 FPS。证据在 `out/desktop-adt-check/mc-all3-signed/`。
+
+
 ## 实机修复计划 · 2026-12-09
+
+- **`dev-2` caihong GPU 实机对照**。`edb717d` 固定 `UniXNU-caihong@cc0a82e` 的 `drivers/PadNativeMetal`。平板用 Xcode 27.3 本地构建，schema、arm64e PAC 审计和 4 KiB 签名通过。沿用 `e35df14` 严格预链接内核和身份 ADT，保留 21 个板级 addon 条目。FAT 读回、AVB 和 B 槽两分区读回通过，macOS 启动后 CDC 与 Wi-Fi SSH 自动恢复。候选见 `out/desktop-adt-check/caihong-signed/`，回退见 `out/desktop-adt-check/gpu-signed/`。
+- **《我的世界》对照结果**。进程实际映射的 Metal 驱动 SHA-256 与 caihong 产物一致。12 张呈现前 BGRA 帧各采样 1056 点，全部为不透明黑色，11 帧获有效呈现时间。记录在 `out/desktop-adt-check/caihong-signed/minecraft-frames.log`。动态锁屏和 Iris 硬解未在本轮验证。平板已回到 EDL 9008（COM3）。
+- **`dev-2` GPU 缓存维护对照**。实机内核 `fabdf173` 已有按提交缓存维护和分阶段回收。使用其 `gpu-maint-all=1` 做单变量对照，只改 `unixnu.toml`，FAT、AVB、B 槽读回与 macOS 实际启动参数均通过。游戏连续 300 帧中 279 帧采样全黑，21 帧各有 6–173/9504 个非黑采样点，均有有效呈现时间。确认局部色块在 DPU 扫描前已出现。远程锁屏截图未取得。镜像、读回和采样见 `out/desktop-adt-check/caihong-maint-all/`。
+- **caihong 内核来源核对**。已公开的实机记录使用 `Adreno740@2962e28`，是 TB710FU `fabdf173` 的祖先。v208 的提交说明仅确认用户态变更及运行结果，未指定实机内核源码版本。`fabdf173` 已含映射恢复空指针修复，以及带提交清单的缓存维护和分阶段 fence 回收；`2962e28` 缺少后续的提交清单和 surface generation 接口。内核源码对照尚未构建。
 
 1. **应用启动和「关于本机」**。先用当前已验证的内核对照 ADT 变更。测 Safari 从发起启动到首个可交互窗口、系统设置从点击到页面可交互。实机已确认缺少 `/chosen/syscfg-v2-data`，芯片为 `Unknown`，序列号未发布。按 caihong 的格式提供空 SysCfg 和芯片名，序列号使用经核实的本机值。验收时分别核对冷／暖启动、芯片和序列号，并独立记录激活锁查询耗时。
 2. **桌面发热和掉帧**。用同一套拖窗、Mission Control、打开设置和浏览器的操作对比更新前后，记录温度、CPU/GPU 占用、GPU fence 等待和送显延迟分布。Adreno740 和 NativeMetal 已更新到官方修订，Metal addon 通过构建，内核需补齐板级链接适配。
 3. **设置侧栏图标和小组件**。记录同一组设置页面在新旧 Metal 下的耗时和缺失图标，保留画面对照。先对照系统的小组件风格设置，再复现桌面／窗口焦点切换，检查变化是否符合选定风格。图标仍缺失时追踪对应 Metal 渲染路径。
-4. **动态锁屏绿带**。保留同素材的桌面播放和静态锁屏对照。DPU 缓冲区保留修复先做回归验证。动态锁屏仍复现时，将异常帧与 DPU 切帧确认和双平面 IOSurface 使用时序对齐。
+4. **动态锁屏绿带**。用户报告切换 caihong GPU 用户态后仍有闪绿块；该镜像的内核已含 DPU 缓冲区保留修复 `cf16b3c`。保留同素材的桌面播放和静态锁屏对照，将异常帧与 DPU 切帧确认和双平面 IOSurface 使用时序对齐。caihong 的四个内核 Adreno740 补丁在 TB710FU 实机版本 `fabdf173` 上均无法直接应用。
 5. **Iris 硬解**。复用 UniXNU 组件和 caihong Iris33 协议，按 TB710FU 实测验证 DMA、PAS、HFI 和 VideoToolbox。用强制硬解的 H.264／HEVC Main10 测试与参考帧对照，再核实动态壁纸是否实际使用硬解。
-6. **PlayCover《我的世界》有声黑屏**。已确认游戏分配 IOSurface 并进入 `CAMetalLayer nextDrawable`，NativeMetal 有 fence 等待。用同一版本和存档对照新版 GPU 驱动与 Metal，核对 drawable、提交／完成和可见菜单及游戏帧。
+6. **PlayCover《我的世界》有声黑屏**。1.26.3 黑屏且偶尔闪块。Core Animation IOSurface 压缩和 Adreno UBWC 对照均复现，已恢复默认与原 2× 缩放。独立 Metal 绘制、私有纹理跨通道采样及 drawable 读回在 1080p 和 4K 均通过。在平板用 Xcode 27.3 编译临时 arm64e 诊断库，游戏进程内采样 12 张普通 BGRA drawable，呈现前每帧 1056 个像素均为不透明黑色，11 帧随后获有效呈现时间。多个通道直接写入同一 drawable，含一次黑色清屏；临时禁用深度／模板状态后仍全黑。继续检查清屏后的具体绘制与片元输入。
+
+   - 以 drawable ID 关联菜单索引绘制和呈现。只换成恒定亮色片元着色器时，12 帧仍全黑。再换成已知屏幕坐标的顶点着色器后，12 帧均有 841/1056 个采样点写出颜色。原始管线没有有效的顶点属性，槽 0 的共享缓冲区在绑定时为零，提交后有数据。关闭 CPU 标记优化、提交前显式标记三个共享缓冲区，以及关闭 SS6 间接常量加载，均未恢复颜色。游戏已恢复普通启动。
+   - `b44047f` 通过 AIR 元数据实现 Metal 顶点属性反射，补齐游戏使用的索引 0、2、3。平板原生编译及签名，FAT、AVB、B 槽读回和 macOS 启动通过。运行内核仍是 `48295166241`，已核对游戏映射的新 Metal bundle。诊断启动中前 3 帧黑屏，随后连续 297 帧有颜色和有效呈现时间，用户也确认普通启动有画面。
+   - 游戏操作高延迟，用户报告树叶闪烁。主菜单每档比较 340 帧，PlayCover 2×（3840×2160）与 1×（1920×1080）的 drawable 获取到呈现中位耗时分别为 52.25 和 30.90 ms，帧间隔 p95 为 33.25 和 25.05 ms。1× 仍有 516.53 ms 最大帧间隔。已只为游戏设为 1× 并普通启动，原设置已备份。存档内延迟和叶片修复待验证。原始帧日志见 `out/desktop-adt-check/caihong-reflection-signed/minecraft-scale-timing.log`。
+
+   - 存档转视角时 GPU 达 82.2°C，DCVS 从 422 MHz 降到 231 MHz，占用持续 99–100%，待完成 fence 从最多 1 个升至 5 个，无 GPU/GMU fault。现行温控在 82°C 进入冷却，76°C 退出。现场采样见 `minecraft-world-gpu.log` 和 `minecraft-world-cpu.log`。
+   - 调频实验 `exp/pl160-gpu-dcvs@b0cf2e6` 基于当前实机内核对应的 `e35df14`。持续中低负载下，软件按下一档 OPP 的预期占用进行降频，保留 82°C／76°C 温控阈值。主机策略断言通过。游戏配置仍未设帧率上限，透明树叶仍开启。
+   - `b0cf2e6` 的云构建 `48375536555` 完成 ARM64e、严格预链接和 DarwinBoot 解析。内核单变量签名镜像通过 FAT 和 AVB 校验，B 槽两分区实机读回成功，主备 GPT 与 `boot_b` 校验通过。macOS 运行内核 UUID `1C17692F-B08D-3F8E-B611-7F2EBC310699`，CDC 与 Wi-Fi SSH 恢复，Metal 二进制哈希匹配上一版。
+   - 同一离屏负载进入中负载阶段，旧版停留在 770 MHz／36–38%，新版回落到 629 MHz／45–49%，4 秒完成量 4367 对 4483，平均提交至完成 0.64 对 0.70 ms。两次起始温度不同，未以此比较散热效果。新版透明纹理和双 pass 深度测试仍为零像素错误。签名、刷入和串口证据见 `out/desktop-adt-check/pl160-signed/`。平板本地构建因网络取依赖超时，本轮实机使用云产物。
+   - 本轮实机测试后，已确认平板处于 Qualcomm 9008 EDL（COM3）。
+   - 树叶诊断：双 pass、纹理 alpha 丢弃、深度清除后跨 pass 保留的独立 Metal 测试，在默认和禁用 LRZ 两组均为零错像素。当前尚无存档内的叶片修复。记录见 `minecraft-cutout-atlas.log`。
+   - 上游 NativeMetal PR #71（`3298298`）尚未合并。候选为 AIR-to-NIR 未定义值循环修复 `119cfa7` 和间接图形常量同步 `afb24c3`，上游验收有 caihong 的 PlayCover《原神》，尚无《我的世界》结果。当前 `e6fc480` 已含 UBO 延迟拷贝 `b65246f` 和顶点缓冲区重绑 `0f1c043`。
 
 - **实机进展**。带空 SysCfg、芯片名和设备 USB 序列号的 ADT 已通过 AVB、B 槽读回及 macOS 启动验证。`system_profiler` 显示 Qualcomm Snapdragon 8 Gen 3 和本机序列号。Safari 与设置的首个可交互画面耗时待测。
-- **新 GPU 构建**。内核 `48295166241` 严格预链接与 DarwinBoot 解析通过，Metal `48293441526` 构建通过。两项已合并签名、B 槽读回并启动 macOS，CDC 和 Wi-Fi SSH 可用。《我的世界》映射的 Metal 可执行文件 SHA-256 与产物一致。GPU fence 持续完成且无硬件 fault，游戏画面待确认。该轮开机后曾测到 GPU 82.6°C／99% 占用，不能用于确认操作发热已经改善。
+- **新 GPU 构建**。内核 `48295166241` 严格预链接与 DarwinBoot 解析通过，Metal `48293441526` 构建通过。两项已合并签名、B 槽读回并启动 macOS，CDC 和 Wi-Fi SSH 可用。《我的世界》映射的 Metal 可执行文件 SHA-256 与产物一致。GPU fence 持续完成且无硬件 fault。该轮开机后曾测到 GPU 82.6°C／99% 占用，交互时的温度待测。
 
 ## Hardware-Verified Progress on `dev` · 2026-12-07
 

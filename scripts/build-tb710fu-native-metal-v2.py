@@ -37,6 +37,13 @@ MESA_COMPILER_PATCHES = (
     "patches/mesa/ir3-fragment-consts-leave-pipeline-space.patch",
 )
 
+DEVICE_NATIVE_METAL_PATCHES = (
+    "patches/native-metal/0001-reflect-air-stage-input-attributes.patch",
+    "patches/native-metal/0002-vfd-convert-int-vertex-attr-to-float-stage-in.patch",
+    "patches/native-metal/0003-a750-use-late-z-for-fs-kill-draws.patch",
+    "patches/native-metal/0004-universal-high-refresh-rate-displaylink-unlock.patch",
+)
+
 DEVICE_MESA_COMPILER_PATCHES = (
     "patches/mesa/opd2404-a7xx-ir3-quirks.patch",
 )
@@ -398,13 +405,17 @@ def build_native_metal_v2(
 
     work.mkdir(parents=True, exist_ok=True)
 
-    patch = Path(__file__).resolve().parents[1] / "patches/native-metal/0001-reflect-air-stage-input-attributes.patch"
+    device_root = Path(__file__).resolve().parents[1]
+    patches = [device_root / rel for rel in DEVICE_NATIVE_METAL_PATCHES]
+    for patch in patches:
+        require(patch.is_file(), f"Missing NativeMetal patch: {patch}")
     source_view = work / "PadNativeMetal"
     if source_view.exists():
         shutil.rmtree(source_view)
     shutil.copytree(source, source_view)
-    run(["git", "apply", "--no-index", "--check", patch], cwd=source_view)
-    run(["git", "apply", "--no-index", patch], cwd=source_view)
+    for patch in patches:
+        run(["git", "apply", "--no-index", "--check", patch], cwd=source_view)
+        run(["git", "apply", "--no-index", patch], cwd=source_view)
     source = source_view
     objc_dir = source / "objc/NativeAdrenoMetalV2"
     pm4_dir = source / "cpp/pm4-a740"
@@ -625,7 +636,8 @@ def build_native_metal_v2(
         "driver_repository": "https://github.com/breezeczz/UniXNU-caihong",
         "driver_subdir": CAIHONG_DRIVER,
         "driver_rev": driver_rev,
-        "driver_patch_sha256": sha256_file(patch),
+        "driver_patches": {rel: sha256_file(device_root / rel) for rel in DEVICE_NATIVE_METAL_PATCHES},
+        "driver_patch_sha256": sha256_file(patches[0]),
         "target": "macos27",
         "mesa_compiler_commit": EXPECTED_MESA_COMMIT,
         "m2v_runtime": False,

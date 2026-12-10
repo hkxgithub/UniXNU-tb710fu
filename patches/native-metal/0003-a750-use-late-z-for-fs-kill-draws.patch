@@ -1,0 +1,22 @@
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -3596,15 +3596,10 @@
+         if (lrz.ds_is_s8_only || (ds_test_enable && lrz.pipe_force_late_z)) {
+             want_z_mode = A6XX_LATE_Z;
+         } else if (fs_kill) {
+-            const bool z_always_or_never =
+-                z_test && (ds.depth_compare_func == NM_COMPARE_ALWAYS ||
+-                           ds.depth_compare_func == NM_COMPARE_NEVER);
+-            if (!lrz.has_depth_plane || !ds_test_enable || f_on_dfail || b_on_dfail ||
+-                lrz.pipe_sample_shading || (!z_write && !sten_writes && z_always_or_never)) {
+-                want_z_mode = A6XX_LATE_Z;
+-            } else {
+-                want_z_mode = A6XX_EARLY_Z_LATE_Z;
+-            }
++            // A750 (TB710FU) produces white-noise speckles on alpha-tested/discard geometry
++            // under A6XX_EARLY_Z_LATE_Z; keep opaque draws on EARLY_Z and use LATE_Z for fs_kill.
++            (void)sten_writes;
++            want_z_mode = A6XX_LATE_Z;
+         }
+         const uint32_t want_z_u32 = static_cast<uint32_t>(want_z_mode);
+         if (!lrz.last_z_mode_valid || lrz.last_z_mode != want_z_u32) {
