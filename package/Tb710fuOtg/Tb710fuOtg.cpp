@@ -644,7 +644,8 @@ public:
                       uint32_t mf1, uint32_t mf2, uint32_t smmuFsr, uint32_t smmuFarLo,
                       uint32_t smmuSctlr, uint32_t dwcGctl, uint32_t dwcGsts,
                       uint32_t dwcGusb2, uint32_t dwcGuctl, uint32_t dwcGuctl1,
-                      uint32_t dwcGfladj, uint32_t qsGen, uint32_t qsHs)
+                      uint32_t dwcGfladj, uint32_t qsGen, uint32_t qsHs,
+                      uint32_t capLen, uint32_t portpmsc1)
     {
         setProperty("Tb710fuOtgMode", static_cast<uint64_t>(mode), 32);
         setProperty("Tb710fuOtgRole", role == kRoleHost ? "host" : "device");
@@ -677,6 +678,8 @@ public:
         setProperty("Tb710fuOtgPortsc1BlockedU3", static_cast<uint64_t>(gPortsc1BlockedU3), 32);
         setProperty("Tb710fuOtgLastPortsc1Write", static_cast<uint64_t>(gLastPortsc1Write), 32);
         setProperty("Tb710fuOtgLastPortpmsc1Write", static_cast<uint64_t>(gLastPortpmsc1Write), 32);
+        setProperty("Tb710fuOtgXhciCapLen", static_cast<uint64_t>(capLen), 32);
+        setProperty("Tb710fuOtgXhciPortpmsc1", static_cast<uint64_t>(portpmsc1), 32);
     }
 };
 OSDefineMetaClassAndStructors(Tb710fuOtgStatus, IOService)
@@ -697,20 +700,40 @@ static IOService *gHostCtrl = nullptr;
 static Tb710fuOtgStatus *gStatusSvc = nullptr;
 static MmioRegion gXhciRegs = {};
 
+static void pinUsbPortsOn()
+{
+    static const char *const kPortClasses[2] = { "AppleUSB20XHCIPort", "AppleUSB30XHCIPort" };
+    for (unsigned c = 0; c < 2; ++c) {
+        OSDictionary *match = IOService::serviceMatching(kPortClasses[c]);
+        OSIterator *it = match ? IOService::getMatchingServices(match) : nullptr;
+        while (OSObject *obj = it ? it->getNextObject() : nullptr) {
+            if (IOService *port = OSDynamicCast(IOService, obj)) {
+                (void)port->changePowerStateTo(3);
+                (void)port->changePowerStateToPriv(3);
+            }
+        }
+        OSSafeReleaseNULL(it);
+        OSSafeReleaseNULL(match);
+    }
+}
+
 static void updateHostTelemetry()
 {
     uint32_t usbcmd = 0, usbsts = 0, p1 = 0, p2 = 0, hcs1 = 0, devCount = 0, lastVidPid = 0;
     uint32_t mf1 = 0, mf2 = 0, smmuFsr = 0, smmuFarLo = 0, smmuSctlr = 0;
     uint32_t dwcGctl = 0, dwcGsts = 0, dwcGusb2 = 0, dwcGuctl = 0, dwcGuctl1 = 0, dwcGfladj = 0;
-    uint32_t qsGen = 0, qsHs = 0;
+    uint32_t qsGen = 0, qsHs = 0, capLen = 0, portpmsc1 = 0;
     if (gRoleApplied == kRoleHost && gXhciRegs.va) {
+        pinUsbPortsOn();
         const uint32_t cap = gXhciRegs.va[0];
-        const volatile uint32_t *op = gXhciRegs.va + ((cap & 0xffu) / 4);
+        capLen = cap & 0xffu;
+        const volatile uint32_t *op = gXhciRegs.va + (capLen / 4);
         const uint32_t rtsoff = gXhciRegs.va[0x18 / 4] & ~0x1fu;
         hcs1 = gXhciRegs.va[1];
         usbcmd = op[0];
         usbsts = op[1];
         p1 = op[0x400 / 4];
+        portpmsc1 = op[0x404 / 4];
         p2 = op[0x410 / 4];
         if (rtsoff < 0x4000u) {
             mf1 = gXhciRegs.va[rtsoff / 4];
@@ -761,7 +784,8 @@ static void updateHostTelemetry()
         gStatusSvc->publishState(static_cast<int>(gOtgMode), gRoleApplied, gOtgStage,
                                  gLastUcsiStatus, usbcmd, usbsts, p1, p2, hcs1, devCount, lastVidPid,
                                  mf1, mf2, smmuFsr, smmuFarLo, smmuSctlr,
-                                 dwcGctl, dwcGsts, dwcGusb2, dwcGuctl, dwcGuctl1, dwcGfladj, qsGen, qsHs);
+                                 dwcGctl, dwcGsts, dwcGusb2, dwcGuctl, dwcGuctl1, dwcGfladj, qsGen, qsHs,
+                                 capLen, portpmsc1);
     }
 }
 
@@ -847,6 +871,7 @@ static void enterHostMode()
     if (started) {
         gHostNub = nub;
         gOtgStage = 20;
+        pinUsbPortsOn();
         printf("TB710FU OTG: AppleUSBXHCI host controller STARTED on usb-host0!\n");
     } else {
         gOtgStage = -20;
