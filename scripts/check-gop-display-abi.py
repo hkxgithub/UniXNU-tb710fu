@@ -112,6 +112,7 @@ def check_fixture(fixture):
     for label, slot in methods.items():
         assert label in fixture['names'], f'{label}: named slot has no reviewed name'
 
+    prototypes = fixture.get('prototypes', {})
     names = fixture['names']
     for base, (name, suffix) in names.items():
         if base in methods:
@@ -119,7 +120,8 @@ def check_fixture(fixture):
         else:
             assert base.startswith('opaque'), f'{base}: unreviewed name key'
             slot = int(base[len('opaque'):])
-        mangled = f'_ZN25IOMobileFramebufferLegacy{len(name)}{name}{suffix}'
+        cv = 'K' if prototypes.get(base, '').endswith(' const') else ''
+        mangled = f'_ZN{cv}25IOMobileFramebufferLegacy{len(name)}{name}{suffix}'
         assert discriminator(mangled) == slots[slot][1], f'{base}: reviewed name has slot {slot} diversity'
 
     display, request = fixture['display'], fixture['request']

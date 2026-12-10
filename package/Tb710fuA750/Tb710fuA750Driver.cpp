@@ -1772,7 +1772,7 @@ void dcvsWorker(void *, wait_result_t)
     unsigned stockDvfs = 0;
     PE_parse_boot_argn("gpu-stock-dvfs", &stockDvfs, sizeof(stockDvfs));
     unsigned ceiling = 4u, level = 1u;
-    uint64_t prevTime = mach_absolute_time(), quietNs = 0, lastFenceTime = 0;
+    uint64_t prevTime = mach_absolute_time(), quietNs = 0, lastFenceTime = 0, highRateTime = 0;
     uint64_t downshiftNs = 0;
     uint32_t prevSub = 0, prevRet = 0;
     (void)native_adreno_fences(&prevSub, &prevRet);
@@ -1810,12 +1810,18 @@ void dcvsWorker(void *, wait_result_t)
         }
         uint32_t curSub = 0, curRet = 0;
         if (native_adreno_fences(&curSub, &curRet) && curSub != prevSub) {
+            const uint32_t subDelta = curSub - prevSub;
             prevSub = curSub;
             lastFenceTime = now;
+            if (subDelta >= 2u) highRateTime = now;
         }
         uint64_t fenceAgeNs = 1000000000ull;
         if (lastFenceTime && now >= lastFenceTime) {
             absolutetime_to_nanoseconds(now - lastFenceTime, &fenceAgeNs);
+        }
+        uint64_t highRateAgeNs = 1000000000ull;
+        if (highRateTime && now >= highRateTime) {
+            absolutetime_to_nanoseconds(now - highRateTime, &highRateAgeNs);
         }
         uint64_t touchAgeNs = 1000000000ull;
         const uint64_t lastTouch = tb710fu_touch_last_mach();
@@ -1828,7 +1834,7 @@ void dcvsWorker(void *, wait_result_t)
         if (lastDispWait && now >= lastDispWait) {
             absolutetime_to_nanoseconds(now - lastDispWait, &displayWaitAgeNs);
         }
-        const bool dispBoost = (displayWaitAgeNs <= 120000000ull);
+        const bool dispBoost = (displayWaitAgeNs <= 120000000ull) || (highRateAgeNs <= 160000000ull);
         const uint64_t busy = ok ? (busyNs < ns ? busyNs : ns) : 0u;
         const unsigned pct = ok ? static_cast<unsigned>((busy * 100u) / ns) : 0u;
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);

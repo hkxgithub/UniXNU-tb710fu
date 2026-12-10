@@ -1967,6 +1967,7 @@
   "notifyCrcReady": 463,
   "setDisplayDevice": 289,
   "setDigitalOutMode": 291,
+  "getDigitalModeBlock": 333,
   "setGammaTable": 307,
   "setColorRemapMode": 312,
   "getColorRemapMode": 313,
@@ -1997,6 +1998,7 @@
   "notifyCrcReady": "IOReturn notifyCrcReady(uint32_t)=0",
   "setDisplayDevice": "IOReturn setDisplayDevice(uint32_t)",
   "setDigitalOutMode": "IOReturn setDigitalOutMode(uint32_t,uint32_t)",
+  "getDigitalModeBlock": "IOReturn getDigitalModeBlock(task_t,uint32_t,uint32_t,const uint64_t *,uint32_t,uint8_t *,size_t) const",
   "setGammaTable": "IOReturn setGammaTable(void *)",
   "setColorRemapMode": "IOReturn setColorRemapMode(uint32_t)",
   "getColorRemapMode": "IOReturn getColorRemapMode(uint32_t *)",
@@ -2306,9 +2308,9 @@
    "opaque332_156573",
    "Ev"
   ],
-  "opaque333": [
-   "opaque333_112619",
-   "Ev"
+  "getDigitalModeBlock": [
+   "opaque333_35712",
+   "EP4taskjjPKyjPhm"
   ],
   "opaque334": [
    "opaque334_114864",

@@ -33,6 +33,8 @@ def check_generated_display():
         'tbRestoreVigScaling()',
         'native_legacy_copy_scaled_scanout(',
         'native_adreno_display_fence_wait()',
+        'getDigitalModeBlock(task_t,uint32_t block',
+        'tbCommitPendingSwap(request)',
         'setProperty("PreferredTimingElements",preferredTimings)',
         'if(latchRequest && latchTimer && mdp && tbDirectLatchReady())',
         'if(mdp[tbDirectCtlFlush[c]/4u]&tbDirectFlushMask)return false;',

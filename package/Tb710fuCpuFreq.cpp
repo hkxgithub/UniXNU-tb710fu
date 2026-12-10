@@ -153,8 +153,8 @@ Levels gLevels[kDomains], gL3Levels;
 unsigned gMode = 4;
 uint32_t gCapKHz = 0;
 uint32_t gFloorKHz = 0;
-unsigned gFrameMs = 80;
-unsigned gFramePct = 35;
+unsigned gFrameMs = 250;
+unsigned gFramePct = 42;
 IOLock *gLock = nullptr;
 unsigned gStarted = 0;
 volatile uint32_t gStage = 0;
@@ -455,9 +455,12 @@ void governorThread(void *, wait_result_t) {
     unsigned curL3 = 0;
     unsigned downL3 = 0;
 
-    uint64_t frameAbs = 0, frameEnd = 0, touchBoostAbs = 0;
+    uint64_t frameAbs = 0, frameEnd = 0, touchBoostAbs = 0, highFpsHoldAbs = 0, highFpsEnd = 0;
+    uint64_t subWinNs = 0;
+    uint32_t subWinCount = 0;
     nanoseconds_to_absolutetime(static_cast<uint64_t>(gFrameMs) * 1000000ull, &frameAbs);
     nanoseconds_to_absolutetime(250000000ull, &touchBoostAbs);
+    nanoseconds_to_absolutetime(300000000ull, &highFpsHoldAbs);
     uint32_t submits = 0, retired = 0;
     native_adreno_fences(&submits, &retired);
 
@@ -483,18 +486,37 @@ void governorThread(void *, wait_result_t) {
         lastT = t;
         if (!dt) continue;
 
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(dt, &ns);
+        winNs += ns;
+
         if (frameAbs) {
             uint32_t now = 0, retNow = 0;
             if (native_adreno_fences(&now, &retNow)) {
-                if (now != submits) {
+                const uint32_t delta = now - submits;
+                if (delta != 0u) {
                     frameEnd = t + frameAbs;
+                    subWinCount += delta;
                 }
                 submits = now;
+            }
+            subWinNs += ns;
+            if (subWinCount >= 4u) {
+                // >= 4 GPU fence submissions within <= 250 ms (>= 16 FPS continuous UI drag,
+                // mouse/trackpad movement, scrolling, video, or 3D): hold SM8650 low-voltage
+                // efficiency-knee CPU + L3 + DDR floors so WindowServer never stalls at ~600 MHz.
+                highFpsEnd = t + highFpsHoldAbs;
+                subWinNs = 0;
+                subWinCount = 0;
+            } else if (subWinNs >= 250000000ull) {
+                subWinNs = 0;
+                subWinCount = 0;
             }
         }
         const uint64_t lastTouch = tb710fu_touch_last_mach();
         const bool touchBoost = (lastTouch != 0 && t >= lastTouch && (t - lastTouch) < touchBoostAbs);
-        const bool framing = (t < frameEnd) || touchBoost;
+        const bool highFps = (t < highFpsEnd) || touchBoost;
+        const bool framing = (t < frameEnd) || highFps;
         if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
 
         uint64_t busy[kDomains] = {};
@@ -507,12 +529,8 @@ void governorThread(void *, wait_result_t) {
             if (b > busy[d]) busy[d] = b;
         }
 
-        uint64_t ns = 0;
-        absolutetime_to_nanoseconds(dt, &ns);
-        winNs += ns;
-
         uint64_t maxPBusy = 0;
-        const unsigned downHold = (!framing && !fastPoll) ? 3u : (fastPoll ? 6u : 4u);
+        const unsigned downHold = (!framing && !fastPoll) ? 3u : (highFps ? 8u : (fastPoll ? 6u : 4u));
         IOLockLock(gLock);
         for (unsigned d = 0; d < kDomains; ++d) {
             gCurBusyPm[d] = static_cast<uint32_t>(busy[d]);
@@ -536,18 +554,26 @@ void governorThread(void *, wait_result_t) {
             mhzNs[d] += static_cast<uint64_t>(l.khz[cur[d]] / 1000u) * ns;
             busyNs[d] += busy[d] * ns;
             unsigned want = l.count - 1;
-            if (busy[d] < 650) {
-                const uint64_t need = static_cast<uint64_t>(l.khz[cur[d]]) * busy[d] * 145 / 100000;
+            const uint64_t topBusy = highFps ? 580u : 650u;
+            if (busy[d] < topBusy) {
+                const uint64_t utilMul = highFps ? 160u : 145u;
+                const uint64_t need = static_cast<uint64_t>(l.khz[cur[d]]) * busy[d] * utilMul / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
-            // A GPU submission or touch can boost a CPU domain doing work for the frame.
-            // Include A720-high (d3) on touch when lightly active, without slamming idle Prime (d2).
-            if (framing && (busy[d] >= 50 || (touchBoost && (d <= 1 || (d == 3 && busy[d] >= 20))))) {
-                const unsigned minP = touchBoost ? 60u : 55u;
-                const unsigned floorPct = (d > 0 && (busy[d] >= 200 || (touchBoost && busy[d] >= 50)))
-                                              ? (gFramePct > minP ? gFramePct : minP)
-                                              : (touchBoost ? 50u : gFramePct);
+            if (highFps) {
+                // SM8650 low-voltage efficiency knee across all 4 clusters so single-thread
+                // WindowServer compositing completes in ~1.5 ms even while migrating across cores.
+                static constexpr uint32_t kInteractiveFloorKHz[kDomains] = {
+                    1056000u, 1651200u, 1958400u, 2035200u
+                };
+                while (want + 1 < l.count && l.khz[want] < kInteractiveFloorKHz[d]) {
+                    ++want;
+                }
+            } else if (framing && busy[d] >= 40) {
+                const unsigned floorPct = (d > 0 && busy[d] >= 160)
+                                              ? (gFramePct > 55u ? gFramePct : 55u)
+                                              : gFramePct;
                 while (want + 1 < l.count &&
                        static_cast<uint64_t>(l.khz[want]) * 100 < static_cast<uint64_t>(l.khz[l.count - 1]) * floorPct) {
                     ++want;
@@ -600,7 +626,7 @@ void governorThread(void *, wait_result_t) {
         // like - must not count as deep idle. Slowing the governor to 24 ms while
         // d0 is loaded would delay the boost that a drag needs by up to three
         // 120 Hz frames, so d0 gates this tier too.
-        const bool allDomainsQuiet = maxPBusy < kDeepIdleBusyPm && busy[0] < kDeepIdleBusyPm;
+        const bool allDomainsQuiet = !highFps && !framing && maxPBusy < kDeepIdleBusyPm && busy[0] < kDeepIdleBusyPm;
         if (allDomainsQuiet) {
             if (deepIdleTicks < kDeepIdleTicks) ++deepIdleTicks;
         } else {
@@ -608,7 +634,7 @@ void governorThread(void *, wait_result_t) {
         }
         deepIdle = deepIdleTicks >= kDeepIdleTicks;
 
-        fastPoll = framing || maxPBusy >= 350;
+        fastPoll = highFps || framing || maxPBusy >= 350;
 
         if (gL3.va && (rd32(gL3.va, kRegEnable) & 1)) {
             if (!l3Ready) {
@@ -630,8 +656,12 @@ void governorThread(void *, wait_result_t) {
                 const unsigned ceilL3 = (gL3Levels.count - 1) * 60u / 100u;
                 if (maxPBusy < 650) {
                     wantL3 = static_cast<unsigned>(maxPBusy * (gL3Levels.count - 1) / 650);
-                    if (framing) {
-                        const unsigned floorL3 = (gL3Levels.count - 1) * 30u / 100u;
+                    if (highFps) {
+                        while (wantL3 + 1 < gL3Levels.count && gL3Levels.khz[wantL3] < 1344000u) {
+                            ++wantL3;
+                        }
+                    } else if (framing) {
+                        const unsigned floorL3 = (gL3Levels.count - 1) * 35u / 100u;
                         if (wantL3 < floorL3) wantL3 = floorL3;
                     }
                     if (!framing && !sustained && wantL3 > ceilL3) wantL3 = ceilL3;
@@ -696,6 +726,10 @@ void governorThread(void *, wait_result_t) {
                 } else if (framing || maxPBusy >= 80u || busy[0] >= 500u) {
                     wantDdr = 2u;
                 }
+                if (highFps) {
+                    const unsigned floorDdr = (maxPBusy >= 120u) ? kTopCeilDdr : 4u;
+                    if (wantDdr < floorDdr) wantDdr = floorDdr;
+                }
                 // Never leave a framing window on a reduced tier: if the previous
                 // static window had already dropped the vote, framing must be able
                 // to climb back immediately (upgrade path is unconditional below).
@@ -724,7 +758,7 @@ extern "C" void tb710fu_cpufreq_start(void) {
     unsigned expected = 0;
     if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
 
-    unsigned mode = 4, capMHz = 0, minMHz = 0, frameMs = 50, framePct = 30;
+    unsigned mode = 4, capMHz = 0, minMHz = 0, frameMs = 250, framePct = 42;
     PE_parse_boot_argn("tb710fu-cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("tb710fu-cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("tb710fu-cpufreq-min", &minMHz, sizeof(minMHz));
