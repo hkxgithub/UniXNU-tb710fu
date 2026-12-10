@@ -611,7 +611,11 @@ class Tb710fuOtgStatus : public IOService {
 public:
     void publishState(int mode, int role, int stage, uint32_t ucsiStatus,
                       uint32_t usbcmd, uint32_t usbsts, uint32_t portsc1, uint32_t portsc2,
-                      uint32_t hcsparams1, uint32_t devCount, uint32_t lastVidPid)
+                      uint32_t hcsparams1, uint32_t devCount, uint32_t lastVidPid,
+                      uint32_t mf1, uint32_t mf2, uint32_t smmuFsr, uint32_t smmuFarLo,
+                      uint32_t smmuSctlr, uint32_t dwcGctl, uint32_t dwcGsts,
+                      uint32_t dwcGusb2, uint32_t dwcGuctl, uint32_t dwcGuctl1,
+                      uint32_t dwcGfladj, uint32_t qsGen, uint32_t qsHs)
     {
         setProperty("Tb710fuOtgMode", static_cast<uint64_t>(mode), 32);
         setProperty("Tb710fuOtgRole", role == kRoleHost ? "host" : "device");
@@ -625,6 +629,21 @@ public:
         setProperty("Tb710fuOtgDevices", static_cast<uint64_t>(devCount), 32);
         setProperty("Tb710fuOtgLastVidPid", static_cast<uint64_t>(lastVidPid), 32);
         setProperty("Tb710fuOtgIrqCount", static_cast<uint64_t>(__atomic_load_n(&gOtgIrqCount, __ATOMIC_RELAXED)), 32);
+        setProperty("Tb710fuOtgMfindex1", static_cast<uint64_t>(mf1), 32);
+        setProperty("Tb710fuOtgMfindex2", static_cast<uint64_t>(mf2), 32);
+        setProperty("Tb710fuOtgSmmuFsr", static_cast<uint64_t>(smmuFsr), 32);
+        setProperty("Tb710fuOtgSmmuFarLo", static_cast<uint64_t>(smmuFarLo), 32);
+        setProperty("Tb710fuOtgSmmuSctlr", static_cast<uint64_t>(smmuSctlr), 32);
+        setProperty("Tb710fuOtgDwcGctl", static_cast<uint64_t>(dwcGctl), 32);
+        setProperty("Tb710fuOtgDwcGsts", static_cast<uint64_t>(dwcGsts), 32);
+        setProperty("Tb710fuOtgDwcGusb2", static_cast<uint64_t>(dwcGusb2), 32);
+        setProperty("Tb710fuOtgDwcGuctl", static_cast<uint64_t>(dwcGuctl), 32);
+        setProperty("Tb710fuOtgDwcGuctl1", static_cast<uint64_t>(dwcGuctl1), 32);
+        setProperty("Tb710fuOtgDwcGfladj", static_cast<uint64_t>(dwcGfladj), 32);
+        setProperty("Tb710fuOtgQscratchGen", static_cast<uint64_t>(qsGen), 32);
+        setProperty("Tb710fuOtgQscratchHs", static_cast<uint64_t>(qsHs), 32);
+        setProperty("Tb710fuOtgRead64Count", static_cast<uint64_t>(gRead64Count), 32);
+        setProperty("Tb710fuOtgWrite64Count", static_cast<uint64_t>(gWrite64Count), 32);
     }
 };
 OSDefineMetaClassAndStructors(Tb710fuOtgStatus, IOService)
@@ -648,14 +667,48 @@ static MmioRegion gXhciRegs = {};
 static void updateHostTelemetry()
 {
     uint32_t usbcmd = 0, usbsts = 0, p1 = 0, p2 = 0, hcs1 = 0, devCount = 0, lastVidPid = 0;
+    uint32_t mf1 = 0, mf2 = 0, smmuFsr = 0, smmuFarLo = 0, smmuSctlr = 0;
+    uint32_t dwcGctl = 0, dwcGsts = 0, dwcGusb2 = 0, dwcGuctl = 0, dwcGuctl1 = 0, dwcGfladj = 0;
+    uint32_t qsGen = 0, qsHs = 0;
     if (gRoleApplied == kRoleHost && gXhciRegs.va) {
         const uint32_t cap = gXhciRegs.va[0];
         const volatile uint32_t *op = gXhciRegs.va + ((cap & 0xffu) / 4);
+        const uint32_t rtsoff = gXhciRegs.va[0x18 / 4] & ~0x1fu;
         hcs1 = gXhciRegs.va[1];
         usbcmd = op[0];
         usbsts = op[1];
         p1 = op[0x400 / 4];
         p2 = op[0x410 / 4];
+        if (rtsoff < 0x4000u) {
+            mf1 = gXhciRegs.va[rtsoff / 4];
+            IODelay(2000);
+            mf2 = gXhciRegs.va[rtsoff / 4];
+        }
+        MmioRegion gbl = {}, scratch = {}, smmu = {};
+        if (mapMmio(gbl, kDwc3GlobalBase, 0x1000)) {
+            dwcGctl = gbl.va[0x110 / 4];
+            dwcGsts = gbl.va[0x118 / 4];
+            dwcGusb2 = gbl.va[0x200 / 4];
+            dwcGuctl = gbl.va[0x12c / 4];
+            dwcGuctl1 = gbl.va[0x11c / 4];
+            dwcGfladj = gbl.va[0x630 / 4];
+            unmapMmio(gbl);
+        }
+        if (mapMmio(scratch, kQscratchBase & ~0xfffULL, 0x1000)) {
+            volatile uint32_t *qs = scratch.va + ((kQscratchBase & 0xfffULL) / 4);
+            qsGen = qs[0x8 / 4];
+            qsHs = qs[0x10 / 4];
+            unmapMmio(scratch);
+        }
+        if (gSmmuBank != 0xffffffffu && mapMmio(smmu, kSmmuBase, kSmmuBytes)) {
+            const uint32_t idr1 = smmu.va[0x24 / 4];
+            const unsigned pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+            volatile uint32_t *cb = smmu.va + (pages + gSmmuBank) * 1024u;
+            smmuSctlr = cb[kCbSctlr / 4];
+            smmuFsr = cb[kCbFsr / 4];
+            smmuFarLo = cb[0x60 / 4];
+            unmapMmio(smmu);
+        }
 
         OSDictionary *match = IOService::serviceMatching("IOUSBHostDevice");
         OSIterator *it = match ? IOService::getMatchingServices(match) : nullptr;
@@ -673,7 +726,9 @@ static void updateHostTelemetry()
     }
     if (gStatusSvc) {
         gStatusSvc->publishState(static_cast<int>(gOtgMode), gRoleApplied, gOtgStage,
-                                 gLastUcsiStatus, usbcmd, usbsts, p1, p2, hcs1, devCount, lastVidPid);
+                                 gLastUcsiStatus, usbcmd, usbsts, p1, p2, hcs1, devCount, lastVidPid,
+                                 mf1, mf2, smmuFsr, smmuFarLo, smmuSctlr,
+                                 dwcGctl, dwcGsts, dwcGusb2, dwcGuctl, dwcGuctl1, dwcGfladj, qsGen, qsHs);
     }
 }
 
@@ -721,7 +776,7 @@ static void enterHostMode()
     gOtgStage = 14;
 
     if (!gXhciRegs.va) {
-        mapMmio(gXhciRegs, kDwc3Base, 0x1000);
+        mapMmio(gXhciRegs, kDwc3Base, 0x4000);
     }
 
     // Create Nub + Tb710fuXhci (AppleUSBXHCI subclass)
