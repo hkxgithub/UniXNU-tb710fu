@@ -372,6 +372,10 @@ static void *gXhciVtable[tb710fu_otg_abi::kXhciSlotCount] __attribute__((aligned
 static bool gXhciVtableReady = false;
 static uint64_t gRead64Count = 0;
 static uint64_t gWrite64Count = 0;
+static uint32_t gPortsc1WriteCount = 0;
+static uint32_t gPortsc1BlockedU3 = 0;
+static uint32_t gLastPortsc1Write = 0;
+static uint32_t gLastPortpmsc1Write = 0;
 
 // Slot 7: getMetaClass()
 static const OSMetaClass *tb710fu_xhci_getMetaClass(const void *)
@@ -397,6 +401,30 @@ static uint64_t tb710fu_xhci_regRead64(void *, uint64_t base, uint32_t offset)
                (unsigned long long)gRead64Count, (unsigned long long)base, offset, (unsigned long long)val);
     }
     return val;
+}
+
+// Slot 420: regWrite32(uint64_t base, uint32_t offset, uint32_t value)
+// Enforce snps,usb2-lpm-disable (clear PORTPMSC1.HLE) and prevent USB2 Port 1 from
+// entering U3 suspend (PLS=3) during enumeration.
+static void tb710fu_xhci_regWrite32(void *, uint64_t base, uint32_t offset, uint32_t value)
+{
+    const uint32_t pageOff = static_cast<uint32_t>((base + offset) & 0xfffu);
+    if (pageOff == 0x424u) {
+        // PORTPMSC1: disable USB2 Hardware LPM (HLE bit 3) per SM8650 DTB snps,usb2-lpm-disable
+        gLastPortpmsc1Write = value;
+        value &= ~(1u << 3);
+    } else if (pageOff == 0x420u) {
+        // PORTSC1: block U3 suspend transitions (LWS=1, PLS=3) so EP0 transfers run in U0
+        ++gPortsc1WriteCount;
+        gLastPortsc1Write = value;
+        if ((value & (1u << 16)) && (((value >> 5) & 0xfu) == 3u)) {
+            ++gPortsc1BlockedU3;
+            value &= ~((1u << 16) | (0xfu << 5));
+        }
+    }
+    volatile uint32_t *at = reinterpret_cast<volatile uint32_t *>(base + offset);
+    *at = value;
+    barrier();
 }
 
 // Slot 421: regWrite64(uint64_t base, uint32_t offset, uint64_t value) -> hi-lo quirk
@@ -505,10 +533,11 @@ static bool buildXhciVtable(const OSMetaClass *appleXhciMeta)
     installOverride(kSlotGetMetaClass, reinterpret_cast<void *>(&tb710fu_xhci_getMetaClass));
     installOverride(kSlotDefaultPowerState, reinterpret_cast<void *>(&tb710fu_xhci_defaultPowerState));
     installOverride(kSlotRegRead64, reinterpret_cast<void *>(&tb710fu_xhci_regRead64));
+    installOverride(420u, reinterpret_cast<void *>(&tb710fu_xhci_regWrite32));
     installOverride(kSlotRegWrite64, reinterpret_cast<void *>(&tb710fu_xhci_regWrite64));
 
     gXhciVtableReady = true;
-    printf("TB710FU OTG: cloned AppleUSBXHCI vtable (427 slots verified, 4 overrides installed)\n");
+    printf("TB710FU OTG: cloned AppleUSBXHCI vtable (427 slots verified, 5 overrides installed)\n");
     return true;
 }
 
@@ -644,6 +673,10 @@ public:
         setProperty("Tb710fuOtgQscratchHs", static_cast<uint64_t>(qsHs), 32);
         setProperty("Tb710fuOtgRead64Count", static_cast<uint64_t>(gRead64Count), 32);
         setProperty("Tb710fuOtgWrite64Count", static_cast<uint64_t>(gWrite64Count), 32);
+        setProperty("Tb710fuOtgPortsc1Writes", static_cast<uint64_t>(gPortsc1WriteCount), 32);
+        setProperty("Tb710fuOtgPortsc1BlockedU3", static_cast<uint64_t>(gPortsc1BlockedU3), 32);
+        setProperty("Tb710fuOtgLastPortsc1Write", static_cast<uint64_t>(gLastPortsc1Write), 32);
+        setProperty("Tb710fuOtgLastPortpmsc1Write", static_cast<uint64_t>(gLastPortpmsc1Write), 32);
     }
 };
 OSDefineMetaClassAndStructors(Tb710fuOtgStatus, IOService)
