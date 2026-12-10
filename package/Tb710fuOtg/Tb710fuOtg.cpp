@@ -336,18 +336,13 @@ bool switchDwc3Role(bool host)
     gbl.va[0x2c0 / 4] = gbl.va[0x2c0 / 4] & ~(1u << 17);
     barrier();
 
-    // Set PRTCAPDIR (1=Host, 2=Device) and Qualcomm Host transfer quirks
+    // Set PRTCAPDIR (1=Host, 2=Device) per mainline Linux dwc3 on SM8650
+    // Leave GSBUSCFG0/1, GRXTHRCFG, GUCTL1, GFLADJ at stock hardware defaults so
+    // non-EP0 Bulk/Interrupt FIFOs and schedulers are not disturbed.
     if (host) {
-        // Disable internal clock gating (DSBLCLKGTNG) and scale-down in Host mode
-        *gctl = ((*gctl & ~((3u << 12) | (3u << 4))) | (1u << 12) | 1u);
+        *gctl = (*gctl & ~((3u << 12) | (3u << 4))) | (1u << 12);
         barrier();
-        // Qualcomm UsbConfigDxe / dwc3-qcom Host bus, RX threshold, ParkMode disable, auto-retry, and SOF GFLADJ
-        gbl.va[0x100 / 4] = (gbl.va[0x100 / 4] & ~0xffu) | 0x0eu; // GSBUSCFG0: INCR4/8/16
-        gbl.va[0x104 / 4] = gbl.va[0x104 / 4] | 0x1e00u;          // GSBUSCFG1: PIPE trans limit
-        gbl.va[0x10c / 4] = gbl.va[0x10c / 4] | 0x04630000u;      // GRXTHRCFG
-        gbl.va[0x11c / 4] = gbl.va[0x11c / 4] | (1u << 16) | (1u << 17) | (1u << 21) | (1u << 22); // GUCTL1: disable HS/SS park mode
-        gbl.va[0x12c / 4] = gbl.va[0x12c / 4] | (1u << 14);       // GUCTL: HSTINAUTORETRY
-        gbl.va[0x630 / 4] = (gbl.va[0x630 / 4] & ~0x3fu) | 0x20u | (1u << 7); // GFLADJ: 30MHz SOF calib
+        gbl.va[0x12c / 4] = gbl.va[0x12c / 4] | (1u << 14); // GUCTL: HSTINAUTORETRY
         barrier();
         for (unsigned i = 0; i < 100 && (gbl.va[0x118 / 4] & 3u) != 1u; ++i) IODelay(100);
     } else {
@@ -700,9 +695,13 @@ static IOService *gHostCtrl = nullptr;
 static Tb710fuOtgStatus *gStatusSvc = nullptr;
 static MmioRegion gXhciRegs = {};
 
+static bool gPortsPinned = false;
+
 static void pinUsbPortsOn()
 {
+    if (gPortsPinned) return;
     static const char *const kPortClasses[2] = { "AppleUSB20XHCIPort", "AppleUSB30XHCIPort" };
+    unsigned pinned = 0;
     for (unsigned c = 0; c < 2; ++c) {
         OSDictionary *match = IOService::serviceMatching(kPortClasses[c]);
         OSIterator *it = match ? IOService::getMatchingServices(match) : nullptr;
@@ -710,10 +709,14 @@ static void pinUsbPortsOn()
             if (IOService *port = OSDynamicCast(IOService, obj)) {
                 (void)port->changePowerStateTo(3);
                 (void)port->changePowerStateToPriv(3);
+                ++pinned;
             }
         }
         OSSafeReleaseNULL(it);
         OSSafeReleaseNULL(match);
+    }
+    if (pinned > 0) {
+        gPortsPinned = true;
     }
 }
 
@@ -871,6 +874,7 @@ static void enterHostMode()
     if (started) {
         gHostNub = nub;
         gOtgStage = 20;
+        gPortsPinned = false;
         pinUsbPortsOn();
         printf("TB710FU OTG: AppleUSBXHCI host controller STARTED on usb-host0!\n");
     } else {
@@ -886,6 +890,7 @@ static void enterHostMode()
 
 static void leaveHostMode()
 {
+    gPortsPinned = false;
     if (gHostNub) {
         Tb710fuUsbHostNub::route(nullptr);
         gHostNub->terminate(kIOServiceSynchronous);
