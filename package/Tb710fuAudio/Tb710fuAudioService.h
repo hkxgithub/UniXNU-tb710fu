@@ -44,6 +44,16 @@ void tb710fu_fw_close(void *) __attribute__((weak_import));
 extern volatile int32_t native_tb710fu_audio_stats[16];
 extern volatile int32_t native_tb710fu_audio_pins[4];
 extern char native_tb710fu_audio_text[TB710FU_AUDIO_TEXT_BYTES];
+/* What the user-space side has actually asked of this service, one slot per observable. Without
+ * these a silent HAL failure (a refused memory map, a StartIO that never arrived) looks exactly
+ * like a DSP that never answers. See tb710fu_audio_report() for the slot order. */
+extern volatile int32_t native_tb710fu_audio_client[20];
+/* What the HAL plugin saw CoreAudio ask, copied from the shared header's reserved words. A refused
+ * query with its selector is the one fact user space cannot report back by itself. */
+extern volatile int32_t native_tb710fu_audio_hal[8];
+/* Pid of the last process that opened the user client, rendered as text. "open=2" alone cannot
+ * tell coreaudiod from a probe that merely looked the device up and left. */
+extern char native_tb710fu_audio_owner[32];
 }
 
 /* Hardware facts, each from one device tree node (see docs/AUDIO_AW88461_ADSP.md):
@@ -132,6 +142,7 @@ public:
     IOLock *stateLock = nullptr;
     IOMemoryDescriptor *shared = nullptr;
     IOMemoryMap *sharedMap = nullptr;
+    IOMemoryMap *playbackMap = nullptr;
     Tb710fuAudioSharedHeader *sharedHeader = nullptr;
     uint32_t sharedBytes = 0;
     uint64_t sharedPhysical = 0;
@@ -143,6 +154,7 @@ public:
     uint32_t streamMask = 0;
     uint32_t ampEnableAttempts = 0;
     uint64_t ampEnableAfterUs = 0;
+    uint32_t speakerClockToken = 0;
     bool ioAudioFamily = false;   // looked up by name at start; never a link symbol
 
     bool setup();
@@ -151,6 +163,7 @@ public:
     void enablePlaybackAmps(uint64_t now);
     bool loadAcf();
     bool bringUpGraph();
+    void requestSpeakerClock();
     bool startGraph(bool allowStreaming);
     bool mapBuffer();
     void tickOnce();

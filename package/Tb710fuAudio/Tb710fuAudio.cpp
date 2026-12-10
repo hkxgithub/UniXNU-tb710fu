@@ -54,6 +54,18 @@ extern "C" {
 volatile int32_t native_tb710fu_audio_stats[16];
 volatile int32_t native_tb710fu_audio_pins[4];   // TLMM GPIO_CFG of the four reset lines, as read
 char native_tb710fu_audio_text[TB710FU_AUDIO_TEXT_BYTES];
+/* Slot order (see tb710fu_audio_report): 0 opens, 1 closes, 2 maps granted, 3 maps refused,
+ * 4 GetStatus calls, 5 Start calls, 6 Stop calls, 7 CommitPlayback calls, 8 CommitPlayback
+ * rejections, 9 SetVolume calls, 10 SetMute calls, 11 GetText calls, 12 unsupported selectors,
+ * 13 shared->produced, 14 shared->consumed, 15 streamMask, 16 clientDied calls, 17 clients whose
+ * start() attached to the device. */
+volatile int32_t native_tb710fu_audio_client[20];
+char native_tb710fu_audio_owner[32];
+/* The plugin's counters, copied out of the shared header's reserved words by tickOnce so the
+ * free-standing report can print them. Slot order matches the kTrace enum in the HAL:
+ * 0 HasProperty, 1 GetPropertyDataSize, 2 GetPropertyData, 3 StartIO, 4 StopIO, 5 refused
+ * queries, 6 the last refused selector, 7 reserved. */
+volatile int32_t native_tb710fu_audio_hal[8];
 uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value) __attribute__((weak_import));
 vm_offset_t tb710fu_cdc_smmu_va(void) __attribute__((weak_import));
 }
@@ -296,10 +308,18 @@ static void configureI2cHub4PinsAndResetAmps()
            sdaBefore, sdaAfter, sclBefore, sclAfter);
 
     /* Release AW88461 RSTN: drive output LOW for 2ms, then HIGH for 3ms. */
+    constexpr uint32_t kGpioMuxMask = 0xfu << 2;
+    constexpr uint32_t kGpioOutputEnable = 1u << 9;
+    constexpr uint32_t kExtendedGpioPresent = 1u << 11;
+    constexpr uint32_t kExtendedGpioEnable = 1u << 12;
     for (uint32_t i = 0; i < kAmpCount; ++i) {
         const uint32_t off = kResetPin[i] * kTlmmPinStride;
+        auto *cfg = reinterpret_cast<volatile uint32_t *>(base + off);
+        uint32_t control = *cfg;
+        // Like Linux pinctrl, claim eGPIO-capable pads before driving them from TLMM.
+        if (control & kExtendedGpioPresent) control |= kExtendedGpioEnable;
         *(volatile uint32_t *)(base + off + 4u) = 0u; /* GPIO_IN_OUT: OUT=0 */
-        *(volatile uint32_t *)(base + off) = 0x00000200u; /* GPIO_CFG: OE=1, func=0, no-pull */
+        *cfg = (control & ~kGpioMuxMask) | kGpioOutputEnable;
     }
     IODelay(2000);
     for (uint32_t i = 0; i < kAmpCount; ++i) {
@@ -310,6 +330,61 @@ static void configureI2cHub4PinsAndResetAmps()
     map->release();
 }
 
+/*
+ * The board DTS applies tdm1_default through the sndcard node's pinctrl-0, which macOS has no
+ * driver for, so nothing on this side ever muxed gpio121..124 away from GPIO mode. The AW88461
+ * parts then see no bit clock and report SYSST.NOCLKS (bit 5), which blocks their unmute.
+ *
+ * sm8650-lenovo-tb710fu.dts, all four groups identical in the properties that matter:
+ *   clk-pins  gpio121 i2s1_sck    drive-strength 8, bias-disable
+ *   ws-pins   gpio123 i2s1_ws     drive-strength 8, bias-disable
+ *   din-pins  gpio122 i2s1_data0  drive-strength 8, bias-disable
+ *   dout-pins gpio124 i2s1_data1  drive-strength 8, bias-disable
+ *
+ * msm_pinmux_set_mux() writes the index of the requested function inside the pin's funcs array,
+ * not the enum id: pinctrl-sm8650.c lists gpio first and i2s1_* second for all four pins, so the
+ * value is 1. mux_bit is 2, drv_bit is 6, and msm_regval_to_drive(v) is (v + 1) * 2, so 8 mA is 3.
+ * bias-disable leaves pull at 0. The DTS sets no output-high/output-low on any of them, so OE
+ * (bit 9) stays clear and the LPASS block, not the TLMM pad driver, owns the direction.
+ */
+static bool configureTdmPins()
+{
+    constexpr uint32_t kFuncI2s1 = 1u;
+    constexpr uint32_t kMuxShift = 2u;
+    constexpr uint32_t kDriveShift = 6u;
+    constexpr uint32_t kDrive8mA = 3u;
+    struct Pin {
+        uint32_t gpio;
+        const char *name;
+    };
+    const Pin pins[] = {
+        {121u, "sck"},
+        {123u, "ws"},
+        {122u, "data0"},
+        {124u, "data1"},
+    };
+    IOMemoryDescriptor *tlmm =
+        IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)kTlmmBase, kTlmmBytes, kIODirectionInOut);
+    IOMemoryMap *map = tlmm ? tlmm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (tlmm) tlmm->release();
+    if (!map) {
+        tb710fu_audio_note("tdm: TLMM did not map\n");
+        return false;
+    }
+    uint8_t *base = (uint8_t *)map->getVirtualAddress();
+    const uint32_t cfg = (kFuncI2s1 << kMuxShift) | (kDrive8mA << kDriveShift);
+    for (unsigned i = 0; i < sizeof pins / sizeof pins[0]; ++i) {
+        volatile uint32_t *ctl = (volatile uint32_t *)(base + pins[i].gpio * kTlmmPinStride);
+        const uint32_t before = *ctl;
+        *ctl = cfg;
+        const uint32_t after = *ctl;
+        printf("TB710FU audio: tdm pin gpio%u %s cfg=%08x->%08x\n", pins[i].gpio, pins[i].name, before, after);
+    }
+    map->release();
+    tb710fu_audio_note("tdm pins muxed (i2s1 sck/ws/data0/data1)\n");
+    return true;
+}
+
 bool Tb710fuAudioDevice::bringUpI2c()
 {
     if (!enableI2cHub4Clocks()) {
@@ -317,6 +392,7 @@ bool Tb710fuAudioDevice::bringUpI2c()
         return false;
     }
     configureI2cHub4PinsAndResetAmps();
+    configureTdmPins();   // the sndcard's pinctrl-0 has no driver here; without it the amps see no bclk
     if (!i2c.mapRegisters()) {
         tb710fu_audio_note("i2c: i2c_hub_4 at 0x%08x did not map\n", kI2cBase);
         lastError = Tb710fuAudioErrorI2c;
@@ -441,7 +517,11 @@ bool Tb710fuAudioDevice::bringUpAmps()
 
 void Tb710fuAudioDevice::enablePlaybackAmps(uint64_t now)
 {
-    constexpr uint32_t kAttempts = 20;
+    /* The amplifier only reports BSTS/CLKS/PLLS once the TDM bit clock is running, which happens
+     * when the DSP's hardware endpoint actually starts streaming - later than the first write.
+     * Keep polling for half a minute instead of giving up after one second; the earlier window
+     * expired long before the clock appeared and left the parts muted for the whole session. */
+    constexpr uint32_t kAttempts = 600;
     constexpr uint64_t kRetryUs = 50000u;
     if (!graph.write_done || ampEnableAttempts >= kAttempts || now < ampEnableAfterUs) return;
     ampEnableAfterUs = now + kRetryUs;
@@ -459,6 +539,33 @@ void Tb710fuAudioDevice::enablePlaybackAmps(uint64_t now)
         }
     }
     if (!pending) ampEnableAttempts = kAttempts;
+}
+
+/* Vote for the secondary interface's internal bit clock before opening the speaker graph. */
+void Tb710fuAudioDevice::requestSpeakerClock()
+{
+    uint8_t packet[kMessage];
+    /* One bclk per slot bit: rate x slots x slot_width, from the same TDM frame the endpoint runs. */
+    const uint32_t slots = graphConfig.tdm.slots ? graphConfig.tdm.slots : options.speakerChannels;
+    const uint32_t slotBits = graphConfig.tdm.slot_bits ? graphConfig.tdm.slot_bits : options.speakerBits;
+    const uint32_t hz = options.rate * slots * slotBits;
+    const uint32_t clock = graphConfig.tdm.use_tdm ? TB710FU_AR_CLK_SEC_TDM_IBIT : TB710FU_AR_CLK_SEC_I2S_IBIT;
+    const uint32_t bytes = tb710fu_ar_prm_clock(packet, sizeof packet, &graph.gpr, 0, clock, hz);
+    if (!bytes) {
+        tb710fu_audio_note("prm: bclk request did not encode\n");
+        return;
+    }
+    /* The builder wrote token 0; give it a real one so a completion can be told apart. */
+    const uint32_t token = graph.gpr.next_token + 1u;
+    graph.gpr.next_token = token;
+    packet[16] = (uint8_t)token;
+    packet[17] = (uint8_t)(token >> 8);
+    packet[18] = (uint8_t)(token >> 16);
+    packet[19] = (uint8_t)(token >> 24);
+    graph.gpr.sent++;
+    const int rc = pushPacket(packet, bytes);
+    printf("TB710FU audio: prm bclk request clock=0x%x hz=%u token=%u rc=%d\n", clock, hz, token, rc);
+    if (!rc) speakerClockToken = token;
 }
 
 bool Tb710fuAudioDevice::bringUpGraph()
@@ -487,22 +594,24 @@ bool Tb710fuAudioDevice::bringUpGraph()
     graphConfig.tdm.interface = options.tdmInterface;
     graphConfig.tdm.sd_line = options.tdmSd;
     graphConfig.tdm.ws_source = options.tdmWs;
-    graphConfig.tdm.slots = options.speakerChannels;
-    graphConfig.tdm.slot_bits = options.speakerBits;
+    // The working board topology uses slots 0..3 of an eight-slot DSP_B frame.
+    graphConfig.tdm.slots = options.tdmParam ? 8u : options.speakerChannels;
+    graphConfig.tdm.slot_bits = options.tdmParam ? 32u : options.speakerBits;
     graphConfig.tdm.channels = options.speakerChannels;
-    graphConfig.tdm.send_tdm_parameter = (int)options.tdmParam;
+    graphConfig.tdm.use_tdm = (int)options.tdmParam;
     graphConfig.mic.lpaif = 1;
     graphConfig.mic.codec_dma_index = 4;   // TX_CODEC_DMA_TX_3
     graphConfig.mic.channel_mask = options.captureChannels > 1 ? 0x3u : 0x1u;
     graphConfig.open_capture = options.enableCapture;
-    graphConfig.map_buffer = shared != nullptr;
+    graphConfig.map_buffer = playbackMap != nullptr;
     graphConfig.buffer_address = sharedDspAddress;
-    graphConfig.buffer_bytes = shared ? static_cast<uint32_t>(shared->getLength()) : 0;
+    graphConfig.buffer_bytes = playbackMap ? static_cast<uint32_t>(playbackMap->getLength()) : 0;
     const Tb710fuAudioPort port = {&Tb710fuAudioDevice::portSend, this};
     tb710fu_graph_init(&graph, &port, &graphConfig);
-    tb710fu_audio_note("graph armed spk=%uch@%u/%ubit tdm intf=%u sd=%u ws=%u cap=%uch gpr=%u->%u\n",
-                       options.speakerChannels, options.rate, options.speakerBits, options.tdmInterface,
-                       options.tdmSd, options.tdmWs, options.enableCapture ? options.captureChannels : 0, options.gprSrc, options.gprDst);
+    tb710fu_audio_note("graph armed spk=%uch@%u/%ubit %s intf=%u slots=%u width=%u cap=%uch gpr=%u->%u\n",
+                       options.speakerChannels, options.rate, options.speakerBits, options.tdmParam ? "TDM" : "I2S",
+                       options.tdmInterface, graphConfig.tdm.slots, graphConfig.tdm.slot_bits,
+                       options.enableCapture ? options.captureChannels : 0, options.gprSrc, options.gprDst);
     stage = Tb710fuAudioGraphOpen;
     return true;
 }
@@ -656,14 +765,17 @@ bool Tb710fuAudioDevice::mapBuffer()
 {
     const uint32_t bytes = TB710FU_AUDIO_SHARED_HEADER + TB710FU_AUDIO_SHARED_BYTES;
     const uint32_t mappedBytes = (bytes + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
+    const uint32_t playbackBytes = TB710FU_GRAPH_DATA_DEPTH * TB710FU_AUDIO_CHUNK_BYTES;
+    const uint32_t playbackMappedBytes = (playbackBytes + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
+    const uint32_t reservedBytes = mappedBytes + playbackMappedBytes;
     // AudioReach takes a 32-bit address tagged with the stream index in bits [35:32].
     // Keep the write-combined buffer in the low-DRAM reservation in board.toml.
     constexpr uint64_t kBufferStart = 0xd0000000ULL;
     constexpr uint64_t kBufferEnd = kBufferStart + 0x10000u;
     uint64_t pa = kBufferStart;
     PE_parse_boot_argn("audio-pa", &pa, sizeof pa);
-    if (mappedBytes > kBufferEnd - kBufferStart || (pa & (PAGE_SIZE - 1u)) ||
-        pa < kBufferStart || pa > kBufferEnd - mappedBytes) {
+    if (reservedBytes > kBufferEnd - kBufferStart || (pa & (PAGE_SIZE - 1u)) ||
+        pa < kBufferStart || pa > kBufferEnd - reservedBytes) {
         tb710fu_audio_note("buffer: invalid low-DRAM pa 0x%llx\n", pa);
         lastError = Tb710fuAudioErrorBuffer;
         return false;
@@ -684,12 +796,28 @@ bool Tb710fuAudioDevice::mapBuffer()
         buf->release();
         return false;
     }
+    // Keep HAL staging separate from periods that the DSP still owns.
+    const uint64_t playbackPa = pa + mappedBytes;
+    IOMemoryDescriptor *playback = IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)playbackPa, (IOByteCount)playbackMappedBytes, kIODirectionOutIn);
+    IOMemoryMap *dma = playback ? playback->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+    if (playback) playback->release();
+    if (!dma || !dma->getVirtualAddress()) {
+        tb710fu_audio_note("buffer: playback DMA map failed at 0x%llx\n", playbackPa);
+        lastError = Tb710fuAudioErrorBuffer;
+        if (dma) dma->release();
+        map->release();
+        buf->release();
+        return false;
+    }
+
     printf("TB710FU audio: configuring ADSP stream routes\n");
     const char *routeError = setupAudioSmmu();
     if (routeError) {
         tb710fu_audio_note("buffer: %s\n", routeError);
         printf("TB710FU audio: %s\n", routeError);
         lastError = Tb710fuAudioErrorBuffer;
+        dma->release();
         map->release();
         buf->release();
         return false;
@@ -697,18 +825,20 @@ bool Tb710fuAudioDevice::mapBuffer()
     tb710fu_audio_clear_dma(static_cast<volatile uint32_t *>(address), mappedBytes / sizeof(uint32_t));
     shared = buf;
     sharedMap = map;
+    playbackMap = dma;
     sharedBytes = bytes;
-    sharedPhysical = pa;
-    sharedDspAddress = pa | (1ULL << 32); /* stream index 1 (0x1001 & 0xf) */
+    sharedPhysical = playbackPa;
+    sharedDspAddress = playbackPa | (1ULL << 32); /* stream index 1 (0x1001 & 0xf) */
     sharedHeader = static_cast<Tb710fuAudioSharedHeader *>(address);
     sharedHeader->magic = TB710FU_AUDIO_ABI_MAGIC;
     sharedHeader->version = TB710FU_AUDIO_ABI_VERSION;
     sharedHeader->bytes = bytes;
     sharedHeader->chunk_bytes = TB710FU_AUDIO_CHUNK_BYTES;
     sharedHeader->chunks = TB710FU_AUDIO_CHUNKS;
-    printf("TB710FU audio: low-DRAM buffer %u bytes (%u mapped) pa=0x%llx dsp=0x%llx\n",
-           bytes, mappedBytes, sharedPhysical, sharedDspAddress);
-    tb710fu_audio_note("buffer %u bytes pa=0x%llx dsp=0x%llx\n", bytes, sharedPhysical, sharedDspAddress);
+    printf("TB710FU audio: low-DRAM playback %u bytes (%u mapped) pa=0x%llx dsp=0x%llx\n",
+           playbackBytes, playbackMappedBytes, sharedPhysical, sharedDspAddress);
+    tb710fu_audio_note("buffer %u bytes pa=0x%llx dsp=0x%llx\n",
+                       playbackBytes, sharedPhysical, sharedDspAddress);
     return true;
 }
 
@@ -754,8 +884,6 @@ bool Tb710fuAudioDevice::linkReady()
 int Tb710fuAudioDevice::pushPacket(const uint8_t *packet, uint32_t bytes)
 {
     if (!linkReady() || !tb710fu_power_link_send) return -1;
-    // Complete writes to the write-combined DSP buffer before sending a DMA command.
-    __asm__ volatile("dsb oshst" ::: "memory");
     return tb710fu_power_link_send(link, packet, bytes) ? -1 : 0;
 }
 
@@ -772,11 +900,20 @@ void Tb710fuAudioDevice::serviceRing()
         ringHead = (ringHead + 1) % kRing;
         ringCount--;
         IOSimpleLockUnlock(ringLock);
+        Tb710fuArAnswer answer;
+        const int kind = tb710fu_ar_parse(packet, length, &answer);
+        if (speakerClockToken && answer.token == speakerClockToken && answer.src_port == TB710FU_GPR_PORT_PRM &&
+            ((kind == Tb710fuArPrmDone && answer.opcode == TB710FU_AR_OP_PRM_REQUEST_DONE) ||
+             (kind == Tb710fuArBasicResult && answer.result_opcode == TB710FU_AR_OP_PRM_REQUEST))) {
+            printf("TB710FU audio: prm bclk response opcode=0x%x status=0x%x\n", answer.opcode, answer.status);
+            continue;
+        }
+        const uint32_t activeStep = graph.step;
         if (tb710fu_graph_packet(&graph, packet, length) < 0) {
             lastError = Tb710fuAudioErrorGraph;
             native_tb710fu_audio_stats[9] = (int32_t)graph.step;
             native_tb710fu_audio_stats[10] = (int32_t)graph.last_status;
-            printf("TB710FU audio: graph stopped at step %u status 0x%x\n", graph.step, graph.last_status);
+            printf("TB710FU audio: graph refused step %u status 0x%x\n", activeStep, graph.last_status);
             tb710fu_audio_note("graph stopped at step %u status 0x%x\n", graph.step, graph.last_status);
         } else {
             native_tb710fu_audio_stats[9] = (int32_t)graph.step;
@@ -803,20 +940,12 @@ void Tb710fuAudioDevice::tickOnce()
         }
         // Start command deadlines only when the remote GLINK channel can answer.
         if (graph.step != Tb710fuGraphFailed && linkReady()) {
+            if (graphConfig.tdm.interface == 1u && graphConfig.tdm.ws_source == 1u &&
+                !speakerClockToken && graph.step != Tb710fuGraphSpfProbe)
+                requestSpeakerClock();
             serviceRing();
             (void)tb710fu_graph_timeout(&graph, now);
             (void)tb710fu_graph_pump(&graph, now);
-            if (graph.step == Tb710fuGraphRunning && graph.handle && !graph.waiting && sharedHeader) {
-                const uint32_t consumed = sharedHeader->consumed;
-                const uint32_t produced = sharedHeader->produced;
-                if (consumed < produced) {
-                    const uint32_t chunk = consumed % TB710FU_AUDIO_CHUNKS;
-                    const uint64_t offset = TB710FU_AUDIO_SHARED_HEADER + chunk * TB710FU_AUDIO_CHUNK_BYTES;
-                    if (!tb710fu_graph_write(&graph, offset, TB710FU_AUDIO_CHUNK_BYTES, now)) {
-                        sharedHeader->consumed = consumed + 1u;
-                    }
-                }
-            }
         }
         if (graph.step == Tb710fuGraphFailed) {
             lastError = graph.last_error ? graph.last_error : Tb710fuAudioErrorGraph;
@@ -824,14 +953,20 @@ void Tb710fuAudioDevice::tickOnce()
             static uint32_t reportedStep = 0xffffffffu;
             if (reportedStep != graph.step) {
                 reportedStep = graph.step;
-                printf("TB710FU audio: graph did not pass its step (status 0x%x, timeouts %u)\n", graph.last_status,
-                       graph.timeouts);
+                printf("TB710FU audio: graph failed err=0x%x status=0x%x timeouts=%u rx=%u foreign=%u\n",
+                       lastError, graph.last_status, graph.timeouts, graph.gpr.received, graph.foreign);
+                if (graph.data_completion)
+                    printf("TB710FU audio: outstanding PCM result=%d token=%u addr=0x%llx handle=0x%x bytes=%u\n",
+                           graph.data_completion, graph.token, (unsigned long long)graph.data_address,
+                           graph.handle, graph.data_bytes);
                 tb710fu_audio_note("graph failed status=0x%x timeouts=%u\n", graph.last_status, graph.timeouts);
             }
         }
         native_tb710fu_audio_stats[6] = (int32_t)graph.gpr.sent;
         native_tb710fu_audio_stats[7] = (int32_t)graph.answers;
         native_tb710fu_audio_stats[8] = (int32_t)graph.timeouts;
+        native_tb710fu_audio_stats[9] = (int32_t)graph.step;
+        native_tb710fu_audio_stats[10] = (int32_t)graph.last_status;
         native_tb710fu_audio_stats[13] = (int32_t)graph.write_done;
         native_tb710fu_audio_stats[14] = (int32_t)graph.read_done;
         if (graph.step == Tb710fuGraphRunning)
@@ -839,6 +974,12 @@ void Tb710fuAudioDevice::tickOnce()
         if (stage == Tb710fuAudioStreaming && graph.step == Tb710fuGraphRunning)
             enablePlaybackAmps(now);
     }
+    /* Sampled outside the link branch so a dropped GLINK channel cannot hide the ring's state. */
+    native_tb710fu_audio_client[13] = sharedHeader ? (int32_t)sharedHeader->produced : -1;
+    native_tb710fu_audio_client[14] = sharedHeader ? (int32_t)sharedHeader->consumed : -1;
+    native_tb710fu_audio_client[15] = (int32_t)streamMask;
+    for (unsigned i = 0; i < 8u; ++i)
+        native_tb710fu_audio_hal[i] = sharedHeader ? (int32_t)sharedHeader->reserved[i] : -1;
     IOLockUnlock(stateLock);
     native_tb710fu_audio_stats[0] = (int32_t)stage;
 }
@@ -851,14 +992,17 @@ void tb710fu_audio_parse_options(Tb710fuAudioBootOptions *o)
     memset(o, 0, sizeof *o);
     uint32_t value = 0;
     o->rate = 48000;
-    o->speakerBits = 16;
-    o->speakerChannels = 2;      // I2S_SINK on single SD0 line (hardware-verified stage=4/4)
+    /* The board DTS's "Secondary TDM0 Playback" link is dai-tdm-slot-num 4, dai-tdm-slot-width 32,
+     * dai-tdm-slot-rx-mask <1 1 1 1>, with one AW88461 per slot. A 2-channel/16-bit endpoint makes
+     * the DSP feed a stereo stream into that four-slot frame, which plays as silence. */
+    o->speakerBits = 32;
+    o->speakerChannels = 4;
     o->captureBits = 16;
     o->captureChannels = 2;
     o->tdmInterface = 1;         // secondary: SECONDARY_TDM_RX_0
     o->tdmSd = 1;                // I2S_SD0 (1-based in AudioReach)
     o->tdmWs = 1;                // internal
-    o->tdmParam = 0;
+    o->tdmParam = 1;
     o->gprDst = TB710FU_GPR_DOMAIN_ADSP;
     o->gprSrc = TB710FU_GPR_DOMAIN_APPS;
     strlcpy(o->acfPath, kAcfDefault, sizeof o->acfPath);
@@ -927,6 +1071,29 @@ extern "C" void tb710fu_audio_report(void)
            native_tb710fu_audio_stats[9], (unsigned)native_tb710fu_audio_stats[10],
            native_tb710fu_audio_stats[11], native_tb710fu_audio_stats[12],
            native_tb710fu_audio_stats[13], native_tb710fu_audio_text);
+    /* What user space asked for. open/close/map-refused locate a HAL that never attached;
+     * start/commit locate one that attached but was never driven; produced/consumed show whether
+     * the ring moved at all. */
+    printf("TB710FU audio-client: open=%d close=%d died=%d attached=%d map=%d/%d status=%d start=%d stop=%d "
+           "commit=%d/%d volume=%d mute=%d text=%d unsup=%d produced=%d consumed=%d streams=%d owner=%s\n",
+           native_tb710fu_audio_client[0], native_tb710fu_audio_client[1],
+           native_tb710fu_audio_client[16], native_tb710fu_audio_client[17],
+           native_tb710fu_audio_client[2], native_tb710fu_audio_client[3],
+           native_tb710fu_audio_client[4], native_tb710fu_audio_client[5],
+           native_tb710fu_audio_client[6], native_tb710fu_audio_client[7],
+           native_tb710fu_audio_client[8], native_tb710fu_audio_client[9],
+           native_tb710fu_audio_client[10], native_tb710fu_audio_client[11],
+           native_tb710fu_audio_client[12], native_tb710fu_audio_client[13],
+           native_tb710fu_audio_client[14], native_tb710fu_audio_client[15],
+           native_tb710fu_audio_owner);
+    /* The plugin's view of CoreAudio, sampled from the reserved words of the shared header by
+     * tickOnce. An all-zero row means the bundle never reached a property query; a refused count
+     * with a selector names the query that made CoreAudio drop the device. */
+    printf("TB710FU audio-hal: has=%d size=%d data=%d startio=%d stopio=%d refused=%d last=0x%x\n",
+           native_tb710fu_audio_hal[0], native_tb710fu_audio_hal[1],
+           native_tb710fu_audio_hal[2], native_tb710fu_audio_hal[3],
+           native_tb710fu_audio_hal[4], native_tb710fu_audio_hal[5],
+           (unsigned)native_tb710fu_audio_hal[6]);
 }
 
 bool Tb710fuAudioDevice::setup()

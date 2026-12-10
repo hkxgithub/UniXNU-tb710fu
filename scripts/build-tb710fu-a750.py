@@ -27,7 +27,7 @@ import sys
 import tempfile
 
 TARGET = 'arm64e-apple-ios27.0'
-ADRENO740_COMMIT = 'a8a41de8c65c903887083ad7e02ef2b69ab8cbde'
+ADRENO740_COMMIT = 'fabdf173f4de125f4e5d09c961539658694e95f6'
 FORBIDDEN_SYMBOLS = (
     'metal2vulkan',
     'libvulkan_freedreno',
@@ -310,6 +310,34 @@ def main() -> None:
         pkg / 'ShengGmuVotes.c',
     ]
 
+    # The upstream weak arm64e reference still requires a symbol at static link.
+    # TB710FU does not include Sheng's GPU-client scheduler.
+    gen_publish = make_compile_view(out, adreno / 'NativeAdrenoPublish.cpp', {
+        'extern "C" void sheng_sched_note_gpu_client_thread(void) __attribute__((weak_import));\n': '',
+        '        if((method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest) &&\n'
+        '           !status && !connection->kernel_ && !isRenderServer(connection->name_,sizeof(connection->name_)) &&\n'
+        '           &sheng_sched_note_gpu_client_thread)\n'
+        '            sheng_sched_note_gpu_client_thread();\n': '',
+    })
+
+    # Caihong's retirement path synchronizes imported writes while the job
+    # still holds its mapping references. Apply that ordering to the R16
+    # synchronous path, which retains its per-submit access manifest.
+    gen_submit = make_compile_view(out, adreno / 'NativeAdrenoSubmit.cpp', {
+        '    for(size_t i=0;i<job.count;++i) {\n'
+        '        IOReturn retired=vm->retireJobAfterCompletion(job.handles[i]);\n'
+        '        if(retired)status=retired;else ++stats_.references_retired;\n'
+        '    }\n'
+        '    if(status)return poison();\n'
+        '    if(acquire_imports && vm->acquireImportedScoped(job.manifest,job.is_ws))return poison();\n':
+        '    if(acquire_imports && vm->acquireImportedScoped(job.manifest,job.is_ws))return poison();\n'
+        '    for(size_t i=0;i<job.count;++i) {\n'
+        '        IOReturn retired=vm->retireJobAfterCompletion(job.handles[i]);\n'
+        '        if(retired)status=retired;else ++stats_.references_retired;\n'
+        '    }\n'
+        '    if(status)return poison();\n',
+    })
+
     cpp_sources = [
         adreno / 'NativeAdrenoSha256.cpp',
         adreno / 'NativeAdrenoCpInit.cpp',
@@ -323,9 +351,9 @@ def main() -> None:
         adreno / 'NativeAdrenoSmmuContext.cpp',
         gen_gpu_ctx,
         adreno / 'NativeAdrenoVm.cpp',
-        adreno / 'NativeAdrenoSubmit.cpp',
+        gen_submit,
         adreno / 'NativeAdrenoUserClient.cpp',
-        adreno / 'NativeAdrenoPublish.cpp',
+        gen_publish,
         adreno / 'NativeAdrenoTimer.cpp',
         pkg / 'Tb710fuA750Driver.cpp',
     ]

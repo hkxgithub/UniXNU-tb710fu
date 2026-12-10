@@ -152,6 +152,36 @@ static void test_capacity_fallback(void)
     CHECK(s.percent == 72);  /* 7240 hundredths of a percent, rounded */
 }
 
+static void test_pd_input_and_net_discharge(void)
+{
+    Tb710fuBattmgr bm;
+    Tb710fuBatterySnapshot s;
+    tb710fu_battmgr_init(&bm);
+    tb710fu_battmgr_refresh(&bm, 1);
+    runCycle(&bm, 0);
+    bm.value[BmUsbType] = 1;  /* USB class differs from the adapter type. */
+    bm.value[BmUsbCurrent] = 500000;
+    bm.value[BmUsbMax] = 500000;
+    bm.value[BmUsbLimit] = 500000;
+    bm.value[BmPdVerified] = 0;
+    bm.value[BmCurrent] = 700000;
+    tb710fu_battmgr_snapshot(&bm, &s);
+    CHECK(s.external && !s.charging && s.current_ma == -700);
+    CHECK(s.adapter_type == 6 && s.source_watts == 18);
+    CHECK(s.adapter_ma == 500 && s.usb_max_ua == 500000 && s.usb_limit_ua == 500000);
+    CHECK(s.pd_verified == 0);
+
+    bm.value[BmCurrent] = -700000;
+    tb710fu_battmgr_snapshot(&bm, &s);
+    CHECK(s.charging);  /* Standard PD can charge without vendor verification. */
+    bm.value[BmInputSuspend] = 1;
+    tb710fu_battmgr_snapshot(&bm, &s);
+    CHECK(!s.charging && s.input_suspended == 1);
+    bm.valid &= ~(1u << BmInputSuspend);
+    tb710fu_battmgr_snapshot(&bm, &s);
+    CHECK(s.charging && s.input_suspended == -1);
+}
+
 static void test_error_retention_and_timeout(void)
 {
     /* Cycle A: the charger is unplugged (USB online 0, status 2). */
@@ -252,6 +282,9 @@ static void test_notification_info_is_slow(void)
     note[12] = 0x81;  /* battery information changed: model, design/full capacity, cycle count */
     CHECK(tb710fu_battmgr_receive(&bm, note, 16) == BmNotified);
     CHECK(bm.refresh_wanted == 2);  /* the cycle that follows also reads the slow fields */
+    note[12] = 0x80;
+    CHECK(tb710fu_battmgr_receive(&bm, note, 16) == BmNotified);
+    CHECK(bm.refresh_wanted == 2);
     /* a status notification (0x80) asks for an ordinary cycle only */
     bm.refresh_wanted = 0;
     note[12] = 0x80;
@@ -334,6 +367,7 @@ int main(void)
     printf("TB710FU battery codec host test\n");
     test_full_cycle();
     test_capacity_fallback();
+    test_pd_input_and_net_discharge();
     test_error_retention_and_timeout();
     test_notification_and_enable();
     test_notification_info_is_slow();

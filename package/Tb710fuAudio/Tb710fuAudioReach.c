@@ -21,9 +21,15 @@
 #define PROP_CONT_DOMAIN 0x08001014u
 #define PROP_PORT_INFO 0x08001015u
 #define PARAM_I2S_INTF 0x08001019u
-#define PARAM_I2S_TDM 0x0800101Au   /* TB710FU addition, unverified: only sent when asked */
+#define PARAM_TDM_INTF 0x0800101Bu
+#define PARAM_MFC_OUTPUT 0x08001024u
 #define PARAM_HW_EP_MF 0x08001017u
 #define PARAM_FRAME_SIZE_FACTOR 0x08001018u
+/* The hardware endpoint's DMA alignment. The board's own AudioReach client (caihong's OPD2404
+ * PadAudioReach.c) sends this after the frame-size factor with the value 2, "MSB aligned
+ * (32-bit TDM)". Without it the sink accepted the graph and never rendered a period, so the
+ * shared-memory writer never answered a WRITE_DATA. */
+#define PARAM_DMA_DATA_ALIGN 0x0800106Au
 #define PARAM_PCM_OUTPUT 0x08001008u
 #define PARAM_MEDIA_FORMAT 0x0800100Cu
 #define PARAM_CODEC_DMA_INTF 0x08001063u
@@ -202,25 +208,29 @@ static uint32_t graph_open(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gp
     return finish(&w);
 }
 
-uint32_t tb710fu_ar_open_speaker(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr, uint32_t token)
+uint32_t tb710fu_ar_open_speaker(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr, uint32_t token, int use_tdm)
 {
     static const Sg sg = {TB710FU_AR_SG_SPEAKER, PERF_LOW_LATENCY, DIR_TX, SCENARIO_PLAYBACK};
     static const Container c = {TB710FU_AR_SG_SPEAKER, POS_STREAM};
-    static const Module m[] = {{TB710FU_AR_MOD_I2S_SINK, TB710FU_AR_IID_SPEAKER_I2S, 1, 0}};
+    const Module m[] = {{use_tdm ? TB710FU_AR_MOD_TDM_SINK : TB710FU_AR_MOD_I2S_SINK,
+                         TB710FU_AR_IID_SPEAKER_I2S, 1, 0}};
     return graph_open(out, capacity, gpr, token, &sg, &c, m, 1, NULL, 0);
 }
 
-uint32_t tb710fu_ar_open_playback(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr, uint32_t token)
+uint32_t tb710fu_ar_open_playback(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr, uint32_t token, int use_tdm)
 {
     static const Sg sg = {TB710FU_AR_SG_PLAY, PERF_LOW_LATENCY, DIR_RX, SCENARIO_PLAYBACK};
     static const Container c = {TB710FU_AR_SG_PLAY, POS_STREAM};
     static const Module m[] = {{TB710FU_AR_MOD_WR_SHMEM, TB710FU_AR_IID_PLAY_SHMEM, 0, 1},
                                {TB710FU_AR_MOD_PCM_DEC, TB710FU_AR_IID_PLAY_DEC, 1, 1},
-                               {TB710FU_AR_MOD_PCM_CNV, TB710FU_AR_IID_PLAY_CNV, 1, 1}};
-    static const Link l[] = {{TB710FU_AR_IID_PLAY_SHMEM, TB710FU_AR_IID_PLAY_DEC},
-                             {TB710FU_AR_IID_PLAY_DEC, TB710FU_AR_IID_PLAY_CNV},
-                             {TB710FU_AR_IID_PLAY_CNV, TB710FU_AR_IID_SPEAKER_I2S}};
-    return graph_open(out, capacity, gpr, token, &sg, &c, m, 3, l, 3);
+                               {TB710FU_AR_MOD_PCM_CNV, TB710FU_AR_IID_PLAY_CNV, 1, 1},
+                               {TB710FU_AR_MOD_MFC, TB710FU_AR_IID_PLAY_MFC, 1, 1}};
+    const Link l[] = {{TB710FU_AR_IID_PLAY_SHMEM, TB710FU_AR_IID_PLAY_DEC},
+                      {TB710FU_AR_IID_PLAY_DEC, TB710FU_AR_IID_PLAY_CNV},
+                      {TB710FU_AR_IID_PLAY_CNV, use_tdm ? TB710FU_AR_IID_PLAY_MFC : TB710FU_AR_IID_SPEAKER_I2S},
+                      {TB710FU_AR_IID_PLAY_MFC, TB710FU_AR_IID_SPEAKER_I2S}};
+    const unsigned modules = use_tdm ? 4u : 3u;
+    return graph_open(out, capacity, gpr, token, &sg, &c, m, modules, l, modules);
 }
 
 uint32_t tb710fu_ar_open_microphone(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr, uint32_t token)
@@ -263,7 +273,11 @@ static void frame_size_factor(W *w, uint32_t iid)
 
 static void channel_map(W *w, unsigned channels)
 {
-    for (unsigned i = 0; i < channels; ++i) put8(w, i + 1);   /* FL = 1, FR = 2, then the TDM slots */
+    /* The board's four AW88461 parts hang off TDM slots 0..3 in the order left, right, left,
+     * right (sm8650-lenovo-tb710fu.dts: awinic,audio-channel 0..3 with dai-tdm-slot-rx-mask
+     * <1 1 1 1>). The default FL, FR, LS, RS mapping silences slots 2 and 3, so a four-channel
+     * backend must repeat the front pair instead. */
+    for (unsigned i = 0; i < channels; ++i) put8(w, i + 1u);
 }
 
 uint32_t tb710fu_ar_config_speaker(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr, uint32_t token,
@@ -272,20 +286,40 @@ uint32_t tb710fu_ar_config_speaker(uint8_t *out, uint32_t capacity, const Tb710f
     W w;
     begin(&w, out, capacity, gpr, TB710FU_AR_APM_IID, token, TB710FU_AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
-    uint32_t at = param_begin(&w, TB710FU_AR_IID_SPEAKER_I2S, PARAM_I2S_INTF);
-    put32(&w, tdm->lpaif);
-    put32(&w, tdm->interface);
-    put16(&w, tdm->sd_line);
-    put16(&w, tdm->ws_source);
-    param_end(&w, at);
-    if (tdm->send_tdm_parameter) {
-        at = param_begin(&w, TB710FU_AR_IID_SPEAKER_I2S, PARAM_I2S_TDM);
-        put32(&w, tdm->slots);
-        put32(&w, tdm->slot_bits);
+    if (tdm->use_tdm) {
+        if (!format->channels || format->channels > tdm->slots || tdm->slots > 8u) return 0;
+        const uint32_t at = param_begin(&w, TB710FU_AR_IID_SPEAKER_I2S, PARAM_TDM_INTF);
+        put32(&w, tdm->lpaif);
+        put32(&w, tdm->interface);
+        put16(&w, tdm->ws_source);
+        put16(&w, 1u);  /* drive data out */
+        put32(&w, (1u << format->channels) - 1u);
+        put16(&w, tdm->slots);
+        put16(&w, tdm->slot_bits);
+        put16(&w, 0u);  /* short sync */
+        put16(&w, 0u);  /* active-high frame sync */
+        put16(&w, 0u);  /* DSP_B data starts with frame sync */
+        put16(&w, 0u);
+        const uint32_t payload = w.n - at - PARAM_HEADER;
+        param_end(&w, at);
+        set32(&w, at + 8, payload);
+    } else {
+        const uint32_t at = param_begin(&w, TB710FU_AR_IID_SPEAKER_I2S, PARAM_I2S_INTF);
+        put32(&w, tdm->lpaif);
+        put32(&w, tdm->interface);
+        put16(&w, tdm->sd_line);
+        put16(&w, tdm->ws_source);
         param_end(&w, at);
     }
     hw_ep_mf(&w, TB710FU_AR_IID_SPEAKER_I2S, format);
     frame_size_factor(&w, TB710FU_AR_IID_SPEAKER_I2S);
+    if (tdm->use_tdm) {
+        /* 2 = MSB aligned. The endpoint refuses to render a 32-bit TDM frame without it, so no
+         * WRITE_DATA ever completed and the amplifiers stayed muted. */
+        const uint32_t align = param_begin(&w, TB710FU_AR_IID_SPEAKER_I2S, PARAM_DMA_DATA_ALIGN);
+        put32(&w, 2u);
+        param_end(&w, align);
+    }
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }
@@ -329,13 +363,25 @@ static void pcm_output(W *w, uint32_t iid, const Tb710fuFormat *f, uint32_t inte
 }
 
 uint32_t tb710fu_ar_config_playback(uint8_t *out, uint32_t capacity, const Tb710fuGpr *gpr, uint32_t token,
-                                    const Tb710fuFormat *client, const Tb710fuFormat *speaker)
+                                    const Tb710fuFormat *client, const Tb710fuFormat *speaker, int use_tdm)
 {
     W w;
     begin(&w, out, capacity, gpr, TB710FU_AR_APM_IID, token, TB710FU_AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
     pcm_output(&w, TB710FU_AR_IID_PLAY_DEC, client, INTERLEAVED);
-    pcm_output(&w, TB710FU_AR_IID_PLAY_CNV, speaker, DEINTERLEAVED_UNPACKED);
+    if (use_tdm) {
+        /* The TB710FU topology converts interleaved PCM to planar PCM before the MFC upmix. */
+        pcm_output(&w, TB710FU_AR_IID_PLAY_CNV, client, DEINTERLEAVED_UNPACKED);
+        const uint32_t at = param_begin(&w, TB710FU_AR_IID_PLAY_MFC, PARAM_MFC_OUTPUT);
+        put32(&w, speaker->rate);
+        put16(&w, speaker->bits);
+        put16(&w, speaker->channels);
+        for (unsigned slot = 0; slot < speaker->channels; ++slot)
+            put16(&w, 1u + (slot & 1u));
+        param_end(&w, at);
+    } else {
+        pcm_output(&w, TB710FU_AR_IID_PLAY_CNV, speaker, DEINTERLEAVED_UNPACKED);
+    }
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }

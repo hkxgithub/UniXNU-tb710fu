@@ -48,6 +48,7 @@ int tb710fu_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void tb710fu_fw_close(void *handle);
 }
 
+extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t, uint32_t, uint32_t) __attribute__((weak_import));
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 // [0] stage (see Stage; negative: the step that failed), [1] last error, [2] IPCC interrupts, [3] the DSP's slave-kernel bits (-1 no
@@ -119,6 +120,7 @@ struct Tb710fuPowerLink {
     QcomGlinkChannel *glink;
     Message *queue;  // kQueue slots
     uint32_t head, count;
+    uint32_t tx_data, tx_done; // Snapshots for the report, protected by gClientLock.
 };
 
 namespace {
@@ -269,8 +271,16 @@ int gTcs = -1;
 // 0 to 2 (tcs-config lists the active type first); a request whose done interrupt is not seen still counts (bit 15 of [15]).
 int vote(uint32_t lcx, uint32_t lmx) {
     if (gTcs < 0) {
+        constexpr uint32_t bit = 1u << 1;
+        if (tb710fu_rpmh_irq_update) {
+            if (tb710fu_rpmh_irq_update(reinterpret_cast<uintptr_t>(gRsc.va) + kRscTcs,
+                                       bit, bit) == UINT32_MAX)
+                return -EIO;
+        } else {
+            wr(gRsc, kRscTcs, rd(gRsc, kRscTcs) | bit);
+        }
         gTcs = 1;
-        gRscIrqBits = 1u << gTcs;
+        gRscIrqBits = bit;
     }
     const uint32_t addresses[2] = {gLcx.address, gLmx.address}, values[2] = {lcx, lmx};
     QcomRpmhWrite writes[16];
@@ -466,7 +476,15 @@ void serviceGlink() {
     qcom_glink_poll(&gGlink);
     pumpSends();
     uint32_t up = 0;
-    for (unsigned i = 0; i < gClientCount; ++i) if (gClients[i].glink && gClients[i].glink->up) up |= 1u << i;
+    IOLockLock(gClientLock);
+    for (unsigned i = 0; i < gClientCount; ++i) {
+        Tb710fuPowerLink &c = gClients[i];
+        if (!c.glink) continue;
+        if (c.glink->up) up |= 1u << i;
+        c.tx_data = c.glink->tx_data;
+        c.tx_done = c.glink->tx_done;
+    }
+    IOLockUnlock(gClientLock);
     native_tb710fu_adsp_stats[9] = (int32_t)gGlink.rx_messages;
     native_tb710fu_adsp_stats[10] = (int32_t)gGlink.tx_messages;
     native_tb710fu_adsp_stats[11] = (int32_t)(up | (uint32_t)gGlink.version_agreed << 14 | (uint32_t)gGlink.broken << 15);
@@ -713,12 +731,14 @@ void adspThread(void *, wait_result_t) {
     survey();
     stage(StSurveyed);
     if (mode < 2 || !start() || !startGlink()) return;
-    // From here on the thread only answers doorbells and client sends; with nothing pending it sleeps without a deadline, except while
-    // a send waits for an intent or FIFO room (then it looks again every second).
+    // Retry a queued send well within the audio client's 250 ms command deadline.
+    // Leave the worker idle when no client needs room or an intent.
     for (;;) {
         bool pending = false;
+        IOLockLock(gClientLock);
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
-        service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
+        IOLockUnlock(gClientLock);
+        service(waitEvents(pending ? 20u : 3600u * 1000u) | (pending ? kEvSend : 0));
     }
 }
 }  // namespace
@@ -767,6 +787,21 @@ extern "C" void tb710fu_adsp_report(void) {
            __atomic_load_n(&gRscIrqCount, __ATOMIC_RELAXED),
            __atomic_load_n(&gRscForeign, __ATOMIC_RELAXED),
            __atomic_load_n(&gIpccForeign, __ATOMIC_RELAXED));
+    if (!gClientLock) return;
+    uint32_t queued = 0, sent = 0, done = 0;
+    bool found = false;
+    IOLockLock(gClientLock);
+    for (unsigned i = 0; i < gClientCount; ++i) {
+        const Tb710fuPowerLink &c = gClients[i];
+        if (strcmp(c.name, "adsp_apps")) continue;
+        queued = c.count;
+        sent = c.tx_data;
+        done = c.tx_done;
+        found = true;
+        break;
+    }
+    IOLockUnlock(gClientLock);
+    if (found) printf("TB710FU ADSP: adsp_apps queued=%u sent=%u rx_done=%u\n", queued, sent, done);
 }
 
 extern "C" void tb710fu_adsp_probe(void) {

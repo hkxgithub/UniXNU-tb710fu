@@ -86,6 +86,7 @@ typedef struct {
     int time_to_empty_min, time_to_full_min;  /* -1 unknown */
     int adapter_type;             /* POWER_SUPPLY_USB_TYPE, 0 unknown */
     int adapter_mv, adapter_ma, adapter_watts;
+    int usb_limit_ua, usb_max_ua, source_watts, pd_verified, input_suspended; /* -1 unavailable */
     int ctrl_limit_ua;            /* BATT_CHG_CTRL_LIM, the charger's charge current limit, 0 unknown */
 } Tb710fuBatterySnapshot;
 

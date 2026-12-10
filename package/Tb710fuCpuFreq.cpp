@@ -31,6 +31,9 @@ extern bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 extern uint64_t tb710fu_touch_last_mach(void);
 }
 
+extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void);
+extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t, uint32_t, uint32_t);
+
 namespace {
 constexpr unsigned kDomains = 4;
 constexpr unsigned kCpus = 6;
@@ -289,22 +292,30 @@ bool initCpuDdrVoter() {
 
 bool sendCpuDdrVote(unsigned level) {
     if (!gDdr.ready || !gDdr.rscVa || !gDdr.count || level >= kDdrLevels) return false;
+    IOLock *lock = tb710fu_rpmh_tcs2_lock();
+    if (!lock) { ++gDdr.votesFail; return false; }
+    IOLockLock(lock);
+
     const QcomRscLayout layout = qcom_rsc_layout(rd32(gDdr.rscVa, 0u));
     const uint32_t bit = 1u << kOwnedTcs;
     const uint32_t own = kRscTcs + kOwnedTcs * layout.tcs_stride;
-
-    const uint32_t irqEn = rd32(gDdr.rscVa, kRscTcs);
-    if (irqEn == UINT32_MAX || (rd32(gDdr.rscVa, kRscTcs + layout.irq_status) & bit) ||
+    QcomRpmhWrite ops[32];
+    unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, gDdr.addrs, gDdr.words[level], gDdr.count, ops, 32u);
+    const uint32_t waitMask = rd32(gDdr.rscVa, own + layout.wait_for_cmpl);
+    if (!n || waitMask == UINT32_MAX || (rd32(gDdr.rscVa, kRscTcs + layout.irq_status) & bit) ||
         rd32(gDdr.rscVa, own + layout.status) != 1u) {
         ++gDdr.votesFail;
+        IOLockUnlock(lock);
         return false;
     }
 
-    QcomRpmhWrite ops[32];
-    unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, gDdr.addrs, gDdr.words[level], gDdr.count, ops, 32u);
-    if (!n) { ++gDdr.votesFail; return false; }
-
-    wr32(gDdr.rscVa, kRscTcs, irqEn | bit);
+    const uintptr_t irqReg = gDdr.rscVa + kRscTcs;
+    const uint32_t irqEn = tb710fu_rpmh_irq_update(irqReg, bit, bit);
+    if (irqEn == UINT32_MAX) {
+        ++gDdr.votesFail;
+        IOLockUnlock(lock);
+        return false;
+    }
     for (unsigned i = 0; i < n; ++i) wr32(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
     bool done = false;
     for (unsigned i = 0; i < 3000u; ++i) {
@@ -321,7 +332,8 @@ bool sendCpuDdrVote(unsigned level) {
     wr32(gDdr.rscVa, own + layout.wait_for_cmpl, 0u);
     // Always clear our TCS IRQ enable bit after polling finishes so we never
     // leave TCS 2 armed on the shared APPS RSC GIC SPI 5 line.
-    wr32(gDdr.rscVa, kRscTcs, rd32(gDdr.rscVa, kRscTcs) & ~bit);
+    (void)tb710fu_rpmh_irq_update(irqReg, bit, 0u);
+    IOLockUnlock(lock);
 
     if (done) {
         gDdr.curLevel = level;
@@ -530,12 +542,12 @@ void governorThread(void *, wait_result_t) {
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
             // A GPU submission or touch can boost a CPU domain doing work for the frame.
-            // Avoid slamming idle Prime/Gold clusters to 75% on every touch.
-            if (framing && (busy[d] >= 50 || (touchBoost && d <= 1))) {
-                const unsigned minP = touchBoost ? 50u : 45u;
+            // Include A720-high (d3) on touch when lightly active, without slamming idle Prime (d2).
+            if (framing && (busy[d] >= 50 || (touchBoost && (d <= 1 || (d == 3 && busy[d] >= 20))))) {
+                const unsigned minP = touchBoost ? 60u : 55u;
                 const unsigned floorPct = (d > 0 && (busy[d] >= 200 || (touchBoost && busy[d] >= 50)))
                                               ? (gFramePct > minP ? gFramePct : minP)
-                                              : (touchBoost ? 45u : gFramePct);
+                                              : (touchBoost ? 50u : gFramePct);
                 while (want + 1 < l.count &&
                        static_cast<uint64_t>(l.khz[want]) * 100 < static_cast<uint64_t>(l.khz[l.count - 1]) * floorPct) {
                     ++want;
@@ -554,9 +566,11 @@ void governorThread(void *, wait_result_t) {
                 ++changes[d];
             } else if (want < cur[d]) {
                 if (++down[d] >= downHold) {
-                    cur[d] = want;
+                    // During active framing, step down gradually to avoid sawtooth frame jitter.
+                    const unsigned next = (framing && cur[d] > want + 2u) ? (cur[d] - 2u) : want;
+                    cur[d] = next;
                     down[d] = 0;
-                    setDomainLevel(d, want);
+                    setDomainLevel(d, next);
                     ++changes[d];
                 }
             } else {

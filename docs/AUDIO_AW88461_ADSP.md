@@ -67,6 +67,36 @@ q6apm (APM) ── SECONDARY_TDM_RX_0 ── I2S/TDM, 4 slots × 32 bit ──�
 - All four amplifiers share one I2C controller, one ACF file and one `awinic,sync-flag` group. There is no per-amp
   TDM slot property in the DTS: slot order follows `awinic,audio-channel`.
 
+### What the amplifiers gate their unmute on
+
+The AW88461 `SYSST` register (0x01) reports `NOCLKS` in bit 5, `CLKS` in bit 4, `BSTS` in bit 9 and `PLLS` in
+bit 0. `tb710fu_amp_enable()` requires `BSTS | CLKS | PLLS` and treats `NOCLKS` as a fault, so a part that has not
+seen a bit clock stays muted no matter what the DSP does. On hardware the parts reported `SYSST=0x0020` — `NOCLKS`
+alone — which is the board saying "no bclk", not a broken amplifier.
+
+Three things on this side have to be true for the clock to exist, and none of them were:
+
+1. **The pads must be muxed to the I2S function.** `tdm1_default` in `sm8650-lenovo-tb710fu.dts` is applied
+   through the sndcard node's `pinctrl-0`, which macOS has no driver for, so `gpio121` (i2s1_sck), `gpio123`
+   (i2s1_ws), `gpio122` (i2s1_data0) and `gpio124` (i2s1_data1) stayed in GPIO mode. `configureTdmPins()` in
+   `Tb710fuAudio.cpp` writes the mux now. The value written is the **index inside the pin's `funcs` array**, not
+   the `msm_mux_*` enum: `pinctrl-sm8650.c` lists `gpio` first and `i2s1_*` second, so it is 1. `mux_bit` is 2,
+   `drv_bit` is 6, `msm_regval_to_drive(v)` is `(v + 1) * 2` (so 8 mA is 3), and `bias-disable` leaves pull at 0.
+   The DTS sets no `output-high`/`output-low`, so OE (bit 9) stays clear and the LPASS block owns direction.
+2. **The bit clock must be voted for.** `sm8650.dtsi`'s `dai@40` carries
+   `clocks = <&q6prmcc LPASS_CLK_ID_SEC_TDM_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>`; Linux gets it from `q6prm`,
+   which is a GPR client on PRM port 2. Nothing here ever voted, so `requestTdmClock()` now sends
+   `tb710fu_ar_prm_clock()` for `TB710FU_AR_CLK_SEC_TDM_IBIT` (37, from `qcom,q6dsp-lpass-ports.h`) at
+   `rate × slots × slot_width` Hz. The reply is not awaited: it would land in the ring as a foreign completion.
+3. **The endpoint must be the four-slot frame.** A 2-channel/16-bit backend makes the DSP feed a stereo stream
+   into a four-slot TDM frame, which plays as silence. Defaults are now 4 channels of 32 bits, matching the DTS
+   link, and `channel_map()` repeats `FL, FR` for the four slots instead of the default `FL, FR, LS, RS` — the
+   board's amplifiers are wired left, right, left, right, so slots 2 and 3 would otherwise be silent.
+
+The stream side of the shared buffer stays stereo 16-bit (the format the HAL writes); the PCM converter expands
+it. `TB710FU_AUDIO_FRAMES_PER_CHUNK` follows the client format, not the speaker format: 4096 B at 2ch/16-bit is
+1024 frames, 21.33 ms at 48 kHz.
+
 ## Capture topology
 
 The DSP-side default is codec-DMA index **4** (`TX_CODEC_DMA_TX_3`), with two channels and mask `0x3`.
@@ -202,8 +232,9 @@ The ABI (`Tb710fuAudioAbi.h`):
 - `clientMemoryForType(0)` returns one physically contiguous region of
   `64 (header) + 4 × 4096` bytes; the header (`Tb710fuAudioSharedHeader`, exactly 64 bytes, asserted) carries
   magic/version/sizes and four counters (`produced`, `consumed`, `captured`, `fetched`).
-- Chunks are 4,096 bytes = 512 frames of 4 channels × 16 bit; the DSP side is 32-bit TDM, so the service's fader
-  and the DSP's converter are what bridge 16-bit client audio to the 32-bit slots.
+- Chunks are 4,096 bytes = 1024 frames of 2 channels × 16 bit (21.33 ms at 48 kHz); the DSP side is 32-bit TDM,
+  so the service's fader and the DSP's converter are what bridge 16-bit stereo client audio to the four 32-bit
+  slots. `TB710FU_AUDIO_FRAMES_PER_CHUNK` derives from the client format for exactly this reason.
 - Selectors: 0 `GetStatus` (`Tb710fuAudioStatus` out), 1 `SetVolume` (dB, 0..-96), 2 `SetMute`, 3 `Start`
   (1 playback, 2 capture, 3 both), 4 `Stop`, 5 `CommitPlayback` (chunk index: applies gain, copies into the DSP
   buffer, sends a WRITE), 6 `FetchCapture` (reserved, returns unsupported), 7 `GetText` (the last bring-up line, 256 bytes).
@@ -265,10 +296,12 @@ client to the DSP. Audible playback also needs the TDM output and unmuted amplif
 | Open item | How it is settled |
 |---|---|
 | AW88461 wire byte order (address and value MSB-first) | `audio=1`: if all four probes read `0000`/`FFFF` nonsense, flip to LSB-first |
-| Amplifier clocks and startup mute | `audio=4`: check the `output enabled` or `remains muted` line for each amplifier after playback starts |
+| Amplifier clocks and startup mute | `audio=4`: check the `output enabled` or `remains muted` line for each amplifier after playback starts. `SYSST=0x0020` means `NOCLKS`: the part is fine and the bit clock is missing, so look at the TDM pin mux and the PRM vote before touching the amplifier |
+| TDM pin mux | `audio=1`: each of `gpio121/122/123/124` prints its `GPIO_CFG` before and after; the new value must have function bits 1 and drive bits 3, with bit 9 clear |
 | GPR domains 3→2 | `audio=3`: a wrong domain shows up as `gpr_answers == 0` and every step timing out; override with `audio-gpr-src`/`-dst` |
 | TDM selectors (interface 1, SD 0, WS internal) | `audio=3` answers, but silence means the DSP's I2S module wants different selectors; override with `audio-tdm-intf/-sd/-ws` |
 | The TDM parameter `0x0800101A` | off by default; `audio-tdm-param=1` only after the selectors are confirmed |
+| The PRM clock vote | `audio=3`: `prm bclk request ... rc=0` means it left; a refusal shows up as a PRM completion with a non-zero status. There is no retry, so check the ring's foreign count if playback is still silent |
 | Native microphone routing | With the default two DSP channels, check the codec and SoundWire host port, then record a reference tone on each channel |
 
 `native_tb710fu_audio_stats[]` is the bisect surface: `[0]` stage, `[1]` requested stage, `[2]` amps present,

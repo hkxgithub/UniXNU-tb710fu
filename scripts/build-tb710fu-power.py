@@ -204,7 +204,7 @@ def main():
         'framework_revision': revision,
         'objects': {obj.name: sha(obj) for obj in objects},
         'sources': {reported(path): sha(path) for path in C_SOURCES + CPP_SOURCES +
-                    [PACKAGE / 'Tb710fuBattmgr.h', PACKAGE / 'Tb710fuPowerLink.h']},
+                    [PACKAGE / 'Tb710fuBattmgr.h', PACKAGE / 'Tb710fuPowerLink.h', PACKAGE / 'QcomUcsi.h']},
         'compile_commands_sha256': {name: hashlib.sha256(json.dumps(cmd).encode()).hexdigest()
                                     for name, cmd in commands.items()},
         'codec_host_checks': 'scripts/check-tb710fu-power-host.py',

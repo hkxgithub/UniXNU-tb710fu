@@ -25,6 +25,7 @@
 #include <libkern/zlib.h>
 
 #include "Tb710fuAddon.h"
+#include "../Tb710fuIris/Tb710fuIrisFirmware.h"
 
 /* Only the two data-heap entry points from IOKit are needed here.  Including <IOKit/IOLib.h> pulls
  * <IOKit/system.h> and the whole mach_interface.h server surface, whose generated headers need the
@@ -51,6 +52,7 @@ int tb710fu_fw_open_addon(const char *name, void **handle, uint64_t *size);
 int tb710fu_fw_open_addon_path(const char *path, void **handle, uint64_t *size);
 int tb710fu_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void tb710fu_fw_close(void *handle);
+int tb710fu_iris_validate_boot_firmware(void);
 
 /* NativeRamBlock.cpp publishes the loader's addon (already bounds checked against the physical window). Weak: a kernel built
  * without that driver has no addon and falls back to the Data volume. */
@@ -215,4 +217,28 @@ void tb710fu_fw_close(void *handle)
     if (fw->vnode) vnode_close(fw->vnode, FREAD, vfs_context_kernel());
     if (fw->owned && fw->bytes) IOFreeData((uint8_t *)fw->bytes, (vm_size_t)fw->size);
     IOFreeData(fw, sizeof *fw);
+}
+
+int tb710fu_iris_validate_boot_firmware(void)
+{
+    void *handle = NULL;
+    uint64_t size = 0;
+    int error = tb710fu_fw_open_addon_path(TB710FU_IRIS_ADDON_PATH, &handle, &size);
+    if (error == ENOENT) return ENOENT;
+    if (error) {
+        printf("TB710FU Iris firmware: addon error %d\n", error);
+        return error;
+    }
+
+    struct tb710fu_iris_firmware_layout layout;
+    const int result = tb710fu_iris_firmware_layout(&layout, size, tb710fu_fw_read, handle);
+    tb710fu_fw_close(handle);
+    if (result) {
+        printf("TB710FU Iris firmware: MDT layout error %d\n", result);
+        return EFTYPE;
+    }
+    printf("TB710FU Iris firmware: phdrs=%u load=%u span=%llu metadata=%llu\n",
+           layout.program_headers, layout.load_segments, (unsigned long long)layout.span,
+           (unsigned long long)layout.metadata_bytes);
+    return 0;
 }

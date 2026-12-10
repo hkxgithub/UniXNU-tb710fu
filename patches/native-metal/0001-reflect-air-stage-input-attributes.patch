@@ -1,0 +1,155 @@
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -515,6 +515,13 @@
+     uint32_t is_multisampled;
+ } NmAirReflArgument;
+ 
++typedef struct NmAirStageInputAttribute {
++    char name[128];
++    uint32_t index;
++    uint32_t data_type;  /* MTLDataType */
++    uint32_t active;
++} NmAirStageInputAttribute;
++
+ typedef struct NmAirInspectedReflection {
+     uint32_t                stage;        /* NmAirShaderStage */
+     NmAirReflArgument      *arguments;
+@@ -523,6 +530,8 @@
+     uint32_t                type_count;
+     NmAirReflStructMember  *members;
+     uint32_t                member_count;
++    NmAirStageInputAttribute *stage_inputs;
++    uint32_t                 stage_input_count;
+ } NmAirInspectedReflection;
+ 
+ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -1375,8 +1375,21 @@
+     ReflArenaBuilder arena{mod, {}, {}};
+     std::vector<NmAirReflArgument> args_out;
+     args_out.reserve(entry->inputs.size());
++    std::vector<NmAirStageInputAttribute> stage_inputs;
+ 
+     for (const auto &raw_a : entry->inputs) {
++        if (raw_a.kind == nm::air::AirArgKind::VertexInput) {
++            NmAirStageInputAttribute attr{};
++            std::snprintf(attr.name, sizeof(attr.name), "%s", raw_a.arg_name.c_str());
++            attr.index = raw_a.location_index;
++            eval_fc_global_u32(mod, fc_map, raw_a.location_index_global_val_id, attr.index);
++            attr.data_type = parse_mtl_data_type_name(raw_a.type_name);
++            uint32_t predicate = 1;
++            eval_fc_global_u32(mod, fc_map, raw_a.fc_pred_global_val_id, predicate);
++            attr.active = !raw_a.unused && predicate != 0;
++            stage_inputs.push_back(attr);
++            continue;
++        }
+         if (raw_a.kind != nm::air::AirArgKind::Buffer &&
+             raw_a.kind != nm::air::AirArgKind::ArgumentBuffer &&
+             raw_a.kind != nm::air::AirArgKind::Texture &&
+@@ -1505,6 +1518,7 @@
+     out_refl->arguments = dup_vec(args_out, &out_refl->argument_count, oom);
+     out_refl->types = dup_vec(arena.types, &out_refl->type_count, oom);
+     out_refl->members = dup_vec(arena.members, &out_refl->member_count, oom);
++    out_refl->stage_inputs = dup_vec(stage_inputs, &out_refl->stage_input_count, oom);
+     if (oom) {
+         nm_air_free_inspected_reflection(out_refl);
+         return NM_AIR_ERR_OUT_OF_MEMORY;
+@@ -1517,6 +1531,7 @@
+     std::free(refl->arguments);
+     std::free(refl->types);
+     std::free(refl->members);
++    std::free(refl->stage_inputs);
+     std::memset(refl, 0, sizeof(*refl));
+ }
+ 
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -8888,6 +8888,7 @@
+     // Pipeline reflection arguments from AIR metadata, built on first request (guarded by _lock).
+     NSArray<NMV2Argument *> *_airReflectionArguments;
+     BOOL _hasAirReflectionArguments;
++    NSArray *_airStageInputAttributes;
+     NSData *_ir3Bytecode;  // Must be non-empty compiled A740 IR3 before PSO creation (Contract 7)
+     NSData *_immWordsData; // Optional IR3 immediate constant words (multiple of 4B)
+     uint32_t _immConstOffsetVec4;
+@@ -16951,6 +16952,18 @@
+ };
+ #endif
+ 
++@interface NMV2StageInputAttribute : NSObject
++@property(nonatomic, copy) NSString *name;
++@property(nonatomic) NSUInteger attributeIndex;
++@property(nonatomic) MTLDataType attributeType;
++@property(nonatomic, getter=isActive) BOOL active;
++@property(nonatomic, getter=isPatchData) BOOL patchData;
++@property(nonatomic, getter=isPatchControlPointData) BOOL patchControlPointData;
++@end
++
++@implementation NMV2StageInputAttribute
++@end
++
+ @implementation NMV2Function
+ + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLFunction"; }
+ - (instancetype)init {
+@@ -16988,8 +17001,16 @@
+ - (MTLFunctionOptions)options { return _options; }
+ - (MTLPatchType)patchType { return MTLPatchTypeNone; }
+ - (NSInteger)patchControlPointCount { return 0; }
+-- (NSArray<MTLAttribute *> *)stageInputAttributes { return @[]; }
+-- (NSArray<MTLVertexAttribute *> *)vertexAttributes { return @[]; }
++- (NSArray<MTLAttribute *> *)stageInputAttributes {
++    [self _airReflectionArguments];
++    NMV2_LOCK(self) {
++        return _airStageInputAttributes ?: @[];
++    }
++}
++- (NSArray<MTLVertexAttribute *> *)vertexAttributes {
++    if (_functionType != MTLFunctionTypeVertex) return @[];
++    return (NSArray<MTLVertexAttribute *> *)[self stageInputAttributes];
++}
+ - (NSData *)_pluginReturnDataLocked {
+     NMV2_LOCK(self) {
+         return _pluginReturnData;
+@@ -17156,6 +17177,7 @@
+         fcSnap = _constantValuesSnapshot;
+     }
+     NSArray<NMV2Argument *> *built = @[];
++    NSArray *stageInputs = @[];
+ #if NM_V2_HAS_AIR_COMPILER
+     if (mlData.length > 0 && fnName.length > 0) {
+         std::vector<NmAirFuncConstValue> fcBuf;
+@@ -17172,6 +17194,17 @@
+             return @[];
+         }
+         built = NMV2ReflectionObjectBuilder(inspected).arguments();
++        NSMutableArray *attributes = [NSMutableArray arrayWithCapacity:inspected.stage_input_count];
++        for (uint32_t i = 0; i < inspected.stage_input_count; ++i) {
++            const auto &input = inspected.stage_inputs[i];
++            NMV2StageInputAttribute *attribute = [NMV2StageInputAttribute new];
++            attribute.name = [NSString stringWithUTF8String:input.name] ?: @"";
++            attribute.attributeIndex = input.index;
++            attribute.attributeType = (MTLDataType)input.data_type;
++            attribute.active = input.active != 0;
++            [attributes addObject:attribute];
++        }
++        stageInputs = [attributes copy];
+         nm_air_free_inspected_reflection(&inspected);
+     }
+ #else
+@@ -17182,6 +17215,7 @@
+     NMV2_LOCK(self) {
+         if (!_hasAirReflectionArguments) {
+             _airReflectionArguments = built;
++            _airStageInputAttributes = stageInputs;
+             _hasAirReflectionArguments = YES;
+         }
+         return _airReflectionArguments ?: @[];
+@@ -17745,6 +17779,7 @@
+         fn->_stitchReturnType = src->_stitchReturnType;
+         fn->_airReflectionArguments = src->_airReflectionArguments;
+         fn->_hasAirReflectionArguments = src->_hasAirReflectionArguments;
++        fn->_airStageInputAttributes = src->_airStageInputAttributes;
+     }
+     fn->_ir3Bytecode = src->_ir3Bytecode;
+     fn->_immWordsData = src->_immWordsData;

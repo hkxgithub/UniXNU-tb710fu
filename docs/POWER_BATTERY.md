@@ -156,7 +156,16 @@ Boot arguments:
   `/private/var/firmware/qcom/sm8650/xiaoxin/gt`.
 - `usb-sdp-ma=N` — input current limit for a standard host port, 0..3000 mA. Default 0: the firmware's limit is
   left alone, which is also what the DSP does when no host asks for more.
-- `battery` sets no other charger state; charging stays autonomous in the PMIC/DSP firmware.
+- `tb710fu-ucsi=0` disables the USB-C port manager client. By default, `battery=1` initializes the
+  UCSI mailbox on the same PMIC GLINK channel and refreshes charger readings on connector changes.
+  The PMIC/DSP firmware negotiates PD and controls battery charging.
+
+For a third-party PD charger, collect `ioreg -r -c Tb710fuBattery -w0` over Wi-Fi with the charger
+connected directly. `Tb710fuUcsiStatusValid` qualifies the connector status and request data object
+(`Tb710fuUcsiRDO`). The `Tb710fuUsb*` properties report source watts, measured USB voltage and current,
+and the firmware's current limits. An unsigned value of 4294967295 denotes an unavailable reading.
+`InstantAmperage` is the signed battery current in mA. The CDC `power` command reports USB input and
+net battery power in mW. A negative battery reading indicates discharge.
 
 ## Host verification
 

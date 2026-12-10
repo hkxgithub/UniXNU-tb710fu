@@ -2,6 +2,20 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>AudioServerPlugIn_IOKitUserClients</key>
+	<array>
+		<string>Tb710fuAudioUserClient</string>
+	</array>
+	<key>AudioServerPlugIn_LoadingConditions</key>
+	<dict>
+		<key>IOService Matching</key>
+		<array>
+			<dict>
+				<key>IOProviderClass</key>
+				<string>Tb710fuAudioDevice</string>
+			</dict>
+		</array>
+	</dict>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleExecutable</key>
@@ -16,6 +30,8 @@
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>1.0</string>
+	<key>CFBundleSignature</key>
+	<string>????</string>
 	<key>CFBundleSupportedPlatforms</key>
 	<array>
 		<string>MacOSX</string>
@@ -34,6 +50,8 @@
 			<string>9B2D7E41-6C3A-4F82-A510-3E7D1B9C4A62</string>
 		</array>
 	</dict>
+	<key>LSMinimumSystemVersion</key>
+	<string>27.3</string>
 	<key>MinimumOSVersion</key>
 	<string>14.0</string>
 </dict>
