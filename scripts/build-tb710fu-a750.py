@@ -189,6 +189,19 @@ def main() -> None:
     if adreno_override.is_dir():
         actual_adreno = revision(adreno_override)
         if actual_adreno != ADRENO740_COMMIT:
+            print(
+                f'Adreno740 override revision {actual_adreno[:12]} != pinned {ADRENO740_COMMIT[:12]}; fetching pinned commit...',
+                flush=True,
+            )
+            subprocess.check_call([
+                'git', '-C', str(adreno_override), 'fetch', '--depth', '1',
+                'https://github.com/UniXNU/Adreno740.git', ADRENO740_COMMIT,
+            ])
+            subprocess.check_call([
+                'git', '-C', str(adreno_override), 'checkout', '-f', 'FETCH_HEAD',
+            ])
+            actual_adreno = revision(adreno_override)
+        if actual_adreno != ADRENO740_COMMIT:
             raise SystemExit(
                 f'Adreno740 override revision {actual_adreno[:12]} != pinned {ADRENO740_COMMIT[:12]}'
             )
