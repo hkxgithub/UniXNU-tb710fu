@@ -1894,6 +1894,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '           !tb710fu_gop_plane_span(sourceBaseOffset,sourceStride,srcEndH,memory->getLength(),&planeOffset,&planeBytes) ||\n'
          '           native_legacy_surface_width(surface)<srcEndW || native_legacy_surface_height(surface)<srcEndH ||\n'
          '           !nativeBgra(format,planes))return;\n'
+         '        if(!tb710fu_gop_direct_layout(sourceStride,memory->getLength()))return;\n'
          '        const int slot=directSlot(surface,memory);\n'
          '        uint32_t planeIova=0;\n'
          '        if(slot<0 || slot==shownSlot || slot==pendingSlot ||\n'
@@ -2364,7 +2365,9 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '           !tb710fu_gop_plane_span(sourceBaseOffset,sourceStride,srcEndH,memory->getLength(),nullptr,nullptr) ||\n'
          '           native_legacy_surface_width(surface)<srcEndW || native_legacy_surface_height(surface)<srcEndH ||\n'),
         ('        const bool directScanout=directOn && !half && !gpuBypass && !latchRequest;\n',
-         '        const bool directScanout=directOn && !half && !gpuBypass && !latchRequest && (!isScaled || tbVigSavedCount==4u);\n'),
+         '        const bool directScanout=directOn && !half && !gpuBypass && !latchRequest &&\n'
+         '            tb710fu_gop_direct_layout(sourceStride,memory->getLength()) &&\n'
+         '            (!isScaled || tbVigSavedCount==4u);\n'),
         ('            if(slot>=0 && tb710fu_gop_plane_iova(directSlots[slot].iova,sourceBaseOffset,memory->getLength(),&planeIova) &&\n'
          '               tb710fu_gop_plane_span(sourceBaseOffset,sourceStride,height,memory->getLength(),&planeOffset,&planeBytes)) {\n'
          '                tbEnsureDirectCoherent(slot,planeOffset,planeBytes);\n'

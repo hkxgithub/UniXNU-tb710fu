@@ -20,6 +20,14 @@ static inline int tb710fu_gop_plane_span(uint64_t base_offset, uint64_t stride,
     return 1;
 }
 
+/* The direct mapper accepts at most 8192 4 KiB pages per slot.
+ * The SSPP stride occupies only the low 16 bits of its register. */
+static inline int tb710fu_gop_direct_layout(uint64_t stride, uint64_t descriptor_bytes)
+{
+    return stride != 0u && stride <= UINT16_MAX &&
+           descriptor_bytes != 0u && descriptor_bytes <= 8192ull * 4096u;
+}
+
 /* The direct display path maps the complete descriptor and then starts the
  * DPU at the plane base. Keep the narrow hardware address conversion checked. */
 static inline int tb710fu_gop_plane_iova(uint64_t iova, uint64_t base_offset,
