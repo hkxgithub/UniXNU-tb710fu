@@ -236,7 +236,7 @@ bool ensureSmmuCoherent(bool enable)
             gSmmuSavedSctlr = cb[kCbSctlr / 4];
         }
         smmu.va[(0x1800 + 4 * gSmmuBank) / 4] = 1u;                             // CBA2R: VA64
-        smmu.va[(0x1000 + 4 * gSmmuBank) / 4] = (1u << 16) | (0xfu << 12) | (3u << 8); // CBAR: S1 + S2 bypass
+        smmu.va[(0x1000 + 4 * gSmmuBank) / 4] = (1u << 16) | (0xfu << 12) | (2u << 8); // CBAR: S1 + S2 bypass, ISH
         cb[kCbTcr2 / 4] = 2u | (7u << 15);                                      // 40-bit PA, sign-extend
         cb[kCbTcr / 4] = 28u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23);// T0SZ=28 (64G), WB-ISH walk, 4K, EPD1
         cb[kCbTtbr0 / 4] = static_cast<uint32_t>(tablePa);
@@ -251,7 +251,7 @@ bool ensureSmmuCoherent(bool enable)
         barrier();
         for (unsigned i = 0; i < 1000 && (cb[kCbTlbStatus / 4] & 1u); ++i) IODelay(10);
         cb[kCbFsr / 4] = cb[kCbFsr / 4];
-        cb[kCbSctlr / 4] = 1u | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 12); // M, TRE, AFE, CFRE, ASIDPNE
+        cb[kCbSctlr / 4] = 1u | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 8) | (1u << 12); // M, TRE, AFE, CFRE, HUPCF, ASIDPNE
         barrier();
         gSmmuCoherentActive = (cb[kCbSctlr / 4] & 1u) != 0;
         printf("TB710FU OTG: SMMU slot=%u bank=%u coherent=%u sctlr=%08x\n",
@@ -337,11 +337,11 @@ bool switchDwc3Role(bool host)
     barrier();
 
     // Set PRTCAPDIR (1=Host, 2=Device) per mainline Linux dwc3 on SM8650
-    // Leave GSBUSCFG0/1, GRXTHRCFG, GUCTL1, GFLADJ at stock hardware defaults so
-    // non-EP0 Bulk/Interrupt FIFOs and schedulers are not disturbed.
+    // Set GSBUSCFG0[31:16] = 0xbbbb (cacheable AXI reqinfo for dma-coherent Host DMA).
     if (host) {
         *gctl = (*gctl & ~((3u << 12) | (3u << 4))) | (1u << 12);
         barrier();
+        gbl.va[0x100 / 4] = (gbl.va[0x100 / 4] & 0x0000ffffu) | 0xbbbb0000u; // GSBUSCFG0: coherent AXI reqinfo
         gbl.va[0x12c / 4] = gbl.va[0x12c / 4] | (1u << 14); // GUCTL: HSTINAUTORETRY
         barrier();
         for (unsigned i = 0; i < 100 && (gbl.va[0x118 / 4] & 3u) != 1u; ++i) IODelay(100);
@@ -712,6 +712,7 @@ static void pinUsbPortsOn()
         OSIterator *it = match ? IOService::getMatchingServices(match) : nullptr;
         while (OSObject *obj = it ? it->getNextObject() : nullptr) {
             if (IOService *port = OSDynamicCast(IOService, obj)) {
+                (void)port->setIdleTimerPeriod(0);
                 if (port->getPowerState() != 3ul) {
                     (void)port->changePowerStateTo(3);
                     (void)port->changePowerStateToPriv(3);
@@ -991,13 +992,22 @@ static void otgWorker(void *, wait_result_t)
 
     for (;;) {
         IOLockLock(gRoleLock);
+        uint32_t idleTicks = 0;
         while (gRoleWanted == gRoleApplied) {
             uint64_t deadline;
-            clock_interval_to_deadline(2, kSecondScale, &deadline);
+            const uint32_t intervalMs = (gRoleApplied == kRoleHost) ? 150u : 2000u;
+            clock_interval_to_deadline(intervalMs, kMillisecondScale, &deadline);
             IOLockSleepDeadline(gRoleLock, &gRoleWanted, deadline, THREAD_UNINT);
             if (gRoleWanted == gRoleApplied) {
                 IOLockUnlock(gRoleLock);
-                updateHostTelemetry();
+                if (gRoleApplied == kRoleHost) {
+                    pinUsbPortsOn();
+                    if ((++idleTicks % 13u) == 0u) {
+                        updateHostTelemetry();
+                    }
+                } else {
+                    updateHostTelemetry();
+                }
                 IOLockLock(gRoleLock);
             }
         }
