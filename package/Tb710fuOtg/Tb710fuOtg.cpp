@@ -51,7 +51,8 @@ constexpr uint64_t kSpmiCnfgBase = 0x0c42d000ULL;
 constexpr uint64_t kSpmiChnBase = 0x0c500000ULL;
 constexpr uint32_t kUsbIrq = 133u + 32u; // GIC SPI 133 -> INTID 165
 constexpr uint32_t kUsbSid = 0x40u;
-constexpr uint64_t kGicDistributor = 0x17000000ULL;
+// /arm-io translates intc's 0x100000 offset through its 0x17000000 range.
+constexpr uint64_t kGicDistributor = 0x17100000ULL;
 
 constexpr uint32_t kCbSctlr = 0x000u;
 constexpr uint32_t kCbTtbr0 = 0x020u;
