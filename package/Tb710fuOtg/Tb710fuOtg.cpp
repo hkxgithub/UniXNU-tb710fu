@@ -51,6 +51,7 @@ constexpr uint64_t kSpmiCnfgBase = 0x0c42d000ULL;
 constexpr uint64_t kSpmiChnBase = 0x0c500000ULL;
 constexpr uint32_t kUsbIrq = 133u + 32u; // GIC SPI 133 -> INTID 165
 constexpr uint32_t kUsbSid = 0x40u;
+constexpr uint64_t kGicDistributor = 0x17000000ULL;
 
 constexpr uint32_t kCbSctlr = 0x000u;
 constexpr uint32_t kCbTtbr0 = 0x020u;
@@ -702,6 +703,30 @@ public:
         for (unsigned i = 0; i < kXhciIrCount; ++i) delivered[i] = sources[i].delivered;
         IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
     }
+
+    bool pendSecondary(volatile uint32_t *gic)
+    {
+        constexpr unsigned bank = kUsbIrq / 32u;
+        constexpr uint32_t bit = 1u << (kUsbIrq % 32u);
+        constexpr unsigned pending = 0x200u / 4u + bank;
+        constexpr unsigned active = 0x300u / 4u + bank;
+        const auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
+        bool kicked = false;
+        for (unsigned i = 1; i < kXhciIrCount; ++i) {
+            if ((enabledMask & (1u << i)) && !sources[i].running &&
+                (runtime[8u * (i + 1u)] & kImanPendingEnabled) == kImanPendingEnabled &&
+                !((gic[pending] | gic[active]) & bit)) {
+                // The apps CPU has one physical DWC3 SPI. Run its usual ISR
+                // for a pending secondary without acknowledging any xHCI bits here.
+                gic[pending] = bit;
+                barrier();
+                kicked = true;
+                break;
+            }
+        }
+        IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
+        return kicked;
+    }
 };
 OSDefineMetaClassAndStructors(Tb710fuUsbHostNub, IOService)
 Tb710fuUsbHostNub *Tb710fuUsbHostNub::gActive = nullptr;
@@ -722,6 +747,7 @@ struct OtgXray {
     uint32_t dwcGdbgfifo, dwcGdbgltssm, dwcGdbglsp;
     uint32_t ir1ErdpHi, ir1ErstEntries, ir1Event[4], ir1PreviousEvent[4], ir1Valid;
     uint32_t irqDelivered[kXhciIrCount], irqEnabledMask;
+    uint32_t secondaryKicks;
 };
 
 class Tb710fuOtgStatus : public IOService {
@@ -810,6 +836,8 @@ static Tb710fuUsbHostNub *gHostNub = nullptr;
 static IOService *gHostCtrl = nullptr;
 static Tb710fuOtgStatus *gStatusSvc = nullptr;
 static MmioRegion gXhciRegs = {};
+static MmioRegion gGicDist = {};
+static uint32_t gSecondaryKicks = 0;
 
 static void pinUsbPortsOn()
 {
@@ -986,6 +1014,7 @@ static void updateHostTelemetry()
             if ((usbcmd & 1u) && !(usbsts & 1u)) sampleTransferEventRing(ir1, xr);
         }
         if (gHostNub) gHostNub->snapshotInterrupts(xr.irqDelivered, xr.irqEnabledMask);
+        xr.secondaryKicks = gSecondaryKicks;
         MmioRegion gbl = {}, scratch = {}, smmu = {};
         if (mapMmio(gbl, kDwc3GlobalBase, 0x1000)) {
             xr.dwcGsbus0 = gbl.va[0x100 / 4];
@@ -1126,6 +1155,8 @@ static void enterHostMode()
 
     if (started) {
         gHostNub = nub;
+        gSecondaryKicks = 0;
+        mapMmio(gGicDist, kGicDistributor, 0x1000);
         gOtgStage = 20;
         // Re-enable USB3 PHY suspend after xHCI start per Linux dwc3_host_init
         MmioRegion gbl = {};
@@ -1155,6 +1186,7 @@ static void leaveHostMode()
         gHostNub->release();
         gHostNub = nullptr;
     }
+    unmapMmio(gGicDist);
     OSSafeReleaseNULL(gHostCtrl);
     repeaterSetHostMode(false);
     switchDwc3Role(false);
@@ -1178,17 +1210,30 @@ static void otgWorker(void *, wait_result_t)
 
     for (;;) {
         IOLockLock(gRoleLock);
-        uint32_t idleTicks = 0;
+        uint32_t pinElapsed = 0, telemetryElapsed = 0;
         while (gRoleWanted == gRoleApplied) {
             uint64_t deadline;
-            const uint32_t intervalMs = (gRoleApplied == kRoleHost) ? 150u : 2000u;
+            const bool host = gRoleApplied == kRoleHost;
+            bool poll = false;
+            if (host && gGicDist.va) {
+                const volatile uint32_t *op = gXhciRegs.va + ((gXhciRegs.va[0] & 0xffu) / 4u);
+                poll = ((op[0x400u / 4u] | op[0x410u / 4u]) & 1u) != 0;
+            }
+            const uint32_t intervalMs = host ? (poll ? 4u : 150u) : 2000u;
             clock_interval_to_deadline(intervalMs, kMillisecondScale, &deadline);
             IOLockSleepDeadline(gRoleLock, &gRoleWanted, deadline, THREAD_UNINT);
             if (gRoleWanted == gRoleApplied) {
                 IOLockUnlock(gRoleLock);
-                if (gRoleApplied == kRoleHost) {
-                    pinUsbPortsOn();
-                    if ((++idleTicks % 13u) == 0u) {
+                if (host) {
+                    if (poll && gHostNub->pendSecondary(gGicDist.va)) ++gSecondaryKicks;
+                    pinElapsed += intervalMs;
+                    telemetryElapsed += intervalMs;
+                    if (pinElapsed >= 150u) {
+                        pinElapsed = 0;
+                        pinUsbPortsOn();
+                    }
+                    if (telemetryElapsed >= 1950u) {
+                        telemetryElapsed = 0;
                         updateHostTelemetry();
                     }
                 } else {
