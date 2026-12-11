@@ -4,12 +4,13 @@
 // pm8550b-eusb2-repeater @ SPMI 0x7fd, GIC SPI 133 -> INTID 165, SMMU SID 0x40).
 // Runtime AppleUSBXHCI subclassing uses PAC-verified 427-slot vtable cloning (0/427 mismatches
 // against macOS 27.3 26C5035r) with only slots 7 (getMetaClass), 292 (defaultPowerState=3),
-// 419 (regRead64), and 421 (regWrite64 hi-lo quirk) overridden.
+// 419 (regRead64), 420 (regWrite32), and 421 (regWrite64 hi-lo quirk) overridden.
 #include "Tb710fuOtgAbi.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOInterruptController.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
@@ -29,7 +30,7 @@
 #include <string.h>
 
 extern "C" {
-int armcpu_spi_attach(uint32_t intid, bool level, void (*handler)(void *), void *context,
+int armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                       uint32_t *out_flags, uint64_t *out_token) __attribute__((weak_import));
 int armcpu_spi_mask(uint32_t intid, bool mask) __attribute__((weak_import));
 int tb710fu_cdc_yield_to_host(void) __attribute__((weak_import));
@@ -396,12 +397,8 @@ static uint64_t tb710fu_xhci_regRead64(void *, uint64_t base, uint32_t offset)
     volatile uint32_t *at = reinterpret_cast<volatile uint32_t *>(base + offset);
     const uint32_t low = at[0];
     const uint32_t high = at[1];
-    const uint64_t val = static_cast<uint64_t>(low) | (static_cast<uint64_t>(high) << 32);
-    if (++gRead64Count <= 6) {
-        printf("TB710FU OTG: regRead64 #%llu base=%#llx +%#x -> %#llx\n",
-               (unsigned long long)gRead64Count, (unsigned long long)base, offset, (unsigned long long)val);
-    }
-    return val;
+    ++gRead64Count;
+    return static_cast<uint64_t>(low) | (static_cast<uint64_t>(high) << 32);
 }
 
 // Slot 420: regWrite32(uint64_t base, uint32_t offset, uint32_t value)
@@ -447,10 +444,7 @@ static void tb710fu_xhci_regWrite64(void *, uint64_t base, uint32_t offset, uint
     barrier();
     at[0] = static_cast<uint32_t>(value);
     barrier();
-    if (++gWrite64Count <= 6) {
-        printf("TB710FU OTG: regWrite64 #%llu base=%#llx +%#x = %#llx\n",
-               (unsigned long long)gWrite64Count, (unsigned long long)base, offset, (unsigned long long)value);
-    }
+    ++gWrite64Count;
 }
 
 // Placement-new helper: invokes IOService(const OSMetaClass *) only (AppleUSBHostController
@@ -532,7 +526,7 @@ static bool buildXhciVtable(const OSMetaClass *appleXhciMeta)
             ptrauth_blend_discriminator(&gXhciVtable[i], div));
     }
 
-    // Override slots 7, 292, 419, 421
+    // Override slots 7, 292, 419, 420, 421
     auto installOverride = [](uint32_t slot, void *fn) {
         const uint16_t div = kXhciSlotDiversity[slot];
         gXhciVtable[slot] = ptrauth_auth_and_resign(
@@ -559,90 +553,160 @@ static bool buildXhciVtable(const OSMetaClass *appleXhciMeta)
 // USB Host Nub (device memory [0x0a600000, 0x8000) + GIC SPI 165)
 // ---------------------------------------------------------------------------
 static volatile uint32_t gOtgIrqCount = 0;
+static IOSimpleLock *gOtgIrqLock = nullptr;
+constexpr unsigned kXhciIrCount = 3;
+constexpr uint32_t kImanPendingEnabled = 3u;
 
 class Tb710fuUsbHostNub : public IOService {
     OSDeclareDefaultStructors(Tb710fuUsbHostNub)
+    struct Source {
+        IOInterruptAction handler;
+        OSObject *target;
+        void *refCon;
+        uint32_t delivered;
+        bool running;
+    };
     static Tb710fuUsbHostNub *gActive;
     static bool gSpiAttached;
-    IOInterruptAction handler = nullptr;
-    OSObject *target = nullptr;
-    void *refCon = nullptr;
-    bool enabled = false;
+    static bool gSpiMasked;
+    Source sources[kXhciIrCount] = {};
+    uint32_t enabledMask = 0;
+    const volatile uint32_t *runtime = nullptr;
+
+    // IOFilterInterruptEventSource masks its logical source until its work loop
+    // drains that ring. Leave the physical line available to enabled siblings.
+    static void updateSpiMask()
+    {
+        const bool masked = !gActive || !gActive->enabledMask;
+        if (gSpiAttached && masked != gSpiMasked && !armcpu_spi_mask(kUsbIrq, masked)) gSpiMasked = masked;
+    }
 
     static void spiIsr(void *)
     {
         __atomic_fetch_add(&gOtgIrqCount, 1u, __ATOMIC_RELAXED);
-        Tb710fuUsbHostNub *n = __atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
-        if (n && n->enabled && n->handler) {
-            n->handler(n->target, n->refCon, n, 0);
+        for (unsigned i = 0; i < kXhciIrCount; ++i) {
+            auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
+            Tb710fuUsbHostNub *nub = gActive;
+            if (nub && (nub->enabledMask & (1u << i)) &&
+                (nub->runtime[8u * (i + 1u)] & kImanPendingEnabled) == kImanPendingEnabled) {
+                Source &entry = nub->sources[i];
+                const IOInterruptAction handler = entry.handler;
+                OSObject *target = entry.target;
+                void *refCon = entry.refCon;
+                entry.running = true;
+                ++entry.delivered;
+                IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
+                handler(target, refCon, nub, i);
+                state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
+                entry.running = false;
+            }
+            IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
         }
     }
 
-public:
-    static void route(Tb710fuUsbHostNub *nub)
+    void drain(unsigned index)
     {
-        __atomic_store_n(&gActive, nub, __ATOMIC_RELEASE);
-        if (armcpu_spi_mask) {
-            armcpu_spi_mask(kUsbIrq, nub == nullptr);
+        for (;;) {
+            const auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
+            const bool running = sources[index].running;
+            IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
+            if (!running) return;
+            IOSleep(1);
+        }
+    }
+
+    IOReturn setSourceEnabled(int source, bool enabled)
+    {
+        if (static_cast<unsigned>(source) >= kXhciIrCount) return kIOReturnBadArgument;
+        const auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
+        if (enabled && sources[source].handler) {
+            enabledMask |= 1u << source;
+        } else {
+            enabledMask &= ~(1u << source);
+        }
+        updateSpiMask();
+        IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
+        return kIOReturnSuccess;
+    }
+
+public:
+    static void route(Tb710fuUsbHostNub *nub, const volatile uint32_t *regs = nullptr)
+    {
+        const auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
+        Tb710fuUsbHostNub *old = gActive;
+        if (nub) nub->runtime = regs;
+        gActive = nub;
+        updateSpiMask();
+        IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
+        if (old && !nub) {
+            for (unsigned i = 0; i < kXhciIrCount; ++i) old->drain(i);
         }
     }
 
     IOReturn getInterruptType(int source, int *interruptType) override
     {
-        if (source != 0 || !interruptType) return kIOReturnBadArgument;
+        if (static_cast<unsigned>(source) >= kXhciIrCount || !interruptType) return kIOReturnBadArgument;
         *interruptType = kIOInterruptTypeLevel;
         return kIOReturnSuccess;
     }
 
     IOReturn registerInterrupt(int source, OSObject *t, IOInterruptAction h, void *r) override
     {
-        if (source != 0 || !h) return kIOReturnBadArgument;
-        target = t;
-        handler = h;
-        refCon = r;
-        if (!gSpiAttached && armcpu_spi_attach) {
+        if (static_cast<unsigned>(source) >= kXhciIrCount || !h || !runtime) return kIOReturnBadArgument;
+        if (!gSpiAttached) {
+            if (!armcpu_spi_attach || !armcpu_spi_mask) return kIOReturnUnsupported;
             uint32_t flags = 0;
             uint64_t token = 0;
             const int rc = armcpu_spi_attach(kUsbIrq, false, &Tb710fuUsbHostNub::spiIsr, nullptr, &flags, &token);
-            if (rc != 0) {
-                printf("TB710FU OTG: armcpu_spi_attach(%u) failed rc=%d\n", kUsbIrq, rc);
-                return kIOReturnError;
-            }
+            if (rc != 0) return kIOReturnError;
+            const auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
             gSpiAttached = true;
+            updateSpiMask();
+            IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
         }
+        const auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
+        Source &entry = sources[source];
+        entry.target = t;
+        entry.refCon = r;
+        entry.handler = h;
+        IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
         return kIOReturnSuccess;
     }
 
     IOReturn unregisterInterrupt(int source) override
     {
-        if (source != 0) return kIOReturnBadArgument;
-        enabled = false;
-        if (armcpu_spi_mask) armcpu_spi_mask(kUsbIrq, true);
-        handler = nullptr;
-        target = nullptr;
-        refCon = nullptr;
+        if (static_cast<unsigned>(source) >= kXhciIrCount) return kIOReturnBadArgument;
+        const auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
+        enabledMask &= ~(1u << source);
+        sources[source].handler = nullptr;
+        updateSpiMask();
+        IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
+        drain(source);
         return kIOReturnSuccess;
     }
 
     IOReturn enableInterrupt(int source) override
     {
-        if (source != 0) return kIOReturnBadArgument;
-        enabled = true;
-        if (armcpu_spi_mask) armcpu_spi_mask(kUsbIrq, false);
-        return kIOReturnSuccess;
+        return setSourceEnabled(source, true);
     }
 
     IOReturn disableInterrupt(int source) override
     {
-        if (source != 0) return kIOReturnBadArgument;
-        enabled = false;
-        if (armcpu_spi_mask) armcpu_spi_mask(kUsbIrq, true);
-        return kIOReturnSuccess;
+        return setSourceEnabled(source, false);
+    }
+
+    void snapshotInterrupts(uint32_t (&delivered)[kXhciIrCount], uint32_t &enabled)
+    {
+        const auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
+        enabled = enabledMask;
+        for (unsigned i = 0; i < kXhciIrCount; ++i) delivered[i] = sources[i].delivered;
+        IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
     }
 };
 OSDefineMetaClassAndStructors(Tb710fuUsbHostNub, IOService)
 Tb710fuUsbHostNub *Tb710fuUsbHostNub::gActive = nullptr;
 bool Tb710fuUsbHostNub::gSpiAttached = false;
+bool Tb710fuUsbHostNub::gSpiMasked = false;
 
 // ---------------------------------------------------------------------------
 // IORegistry Status Service (visible via Wi-Fi SSH `ioreg -r -c Tb710fuOtgStatus`)
@@ -656,6 +720,8 @@ struct OtgXray {
     uint32_t ir1Iman, ir1Erstsz, ir1ErdpLo;
     uint32_t dwcGsbus0, dwcGsbus1, dwcGusb3;
     uint32_t dwcGdbgfifo, dwcGdbgltssm, dwcGdbglsp;
+    uint32_t ir1ErdpHi, ir1ErstEntries, ir1Event[4], ir1PreviousEvent[4], ir1Valid;
+    uint32_t irqDelivered[kXhciIrCount], irqEnabledMask;
 };
 
 class Tb710fuOtgStatus : public IOService {
@@ -770,19 +836,48 @@ static bool validDramPa(uint64_t pa)
     return pa >= 0x80000000ULL && pa < 0x1000000000ULL;
 }
 
-static uint32_t readPhysU32(uint64_t pa)
+static bool readPhysWords(uint64_t pa, uint32_t *words, unsigned count)
 {
-    if (!validDramPa(pa)) return 0;
-    uint32_t val = 0;
+    const unsigned offset = pa & 0xfffULL;
+    if (!validDramPa(pa) || offset + count * sizeof(uint32_t) > 0x1000u) return false;
+    bool copied = false;
     if (IOMemoryDescriptor *d = IOMemoryDescriptor::withPhysicalAddress(pa & ~0xfffULL, 0x1000, kIODirectionIn)) {
         if (IOMemoryMap *m = d->map()) {
-            const uint8_t *p = reinterpret_cast<const uint8_t *>(m->getVirtualAddress()) + (pa & 0xfffULL);
-            val = *reinterpret_cast<const uint32_t *>(p);
+            const volatile uint32_t *p = reinterpret_cast<const volatile uint32_t *>(m->getVirtualAddress() + offset);
+            for (unsigned i = 0; i < count; ++i) words[i] = p[i];
+            copied = true;
             m->release();
         }
         d->release();
     }
-    return val;
+    return copied;
+}
+
+static uint32_t readPhysU32(uint64_t pa)
+{
+    uint32_t word = 0;
+    readPhysWords(pa, &word, 1);
+    return word;
+}
+
+static void sampleTransferEventRing(const volatile uint32_t *ir, OtgXray &xr)
+{
+    xr.ir1ErdpHi = ir[7];
+    if ((xr.ir1Erstsz & 0xffffu) != 1u) return;
+    const uint64_t erst = ((static_cast<uint64_t>(ir[5]) << 32) | ir[4]) & ~63ULL;
+    const uint64_t deq = (static_cast<uint64_t>(xr.ir1ErdpHi) << 32) | (xr.ir1ErdpLo & ~15u);
+    uint32_t segment[3];
+    if (!readPhysWords(erst, segment, 3)) return;
+    const uint64_t base = (static_cast<uint64_t>(segment[1]) << 32) | segment[0];
+    const uint32_t entries = segment[2] & 0xffffu;
+    xr.ir1ErstEntries = entries;
+    if (!validDramPa(base) || (base & 63u) || entries < 16u || entries > 4096u) return;
+    const uint64_t end = base + entries * 16u;
+    if (deq < base || deq >= end || !validDramPa(end - 1)) return;
+    const uint64_t prev = (deq == base ? end : deq) - 16u;
+    if (readPhysWords(deq, xr.ir1Event, 4)) xr.ir1Valid |= 1u;
+    if (readPhysWords(prev, xr.ir1PreviousEvent, 4)) xr.ir1Valid |= 2u;
+    if (ir[6] != xr.ir1ErdpLo || ir[7] != xr.ir1ErdpHi) xr.ir1Valid = 0;
 }
 
 static uint32_t readSlot1EpStates(volatile uint32_t *xhci, const volatile uint32_t *op,
@@ -888,7 +983,9 @@ static void updateHostTelemetry()
             xr.ir1Iman = ir1[0];
             xr.ir1Erstsz = ir1[2];
             xr.ir1ErdpLo = ir1[6];
+            if ((usbcmd & 1u) && !(usbsts & 1u)) sampleTransferEventRing(ir1, xr);
         }
+        if (gHostNub) gHostNub->snapshotInterrupts(xr.irqDelivered, xr.irqEnabledMask);
         MmioRegion gbl = {}, scratch = {}, smmu = {};
         if (mapMmio(gbl, kDwc3GlobalBase, 0x1000)) {
             xr.dwcGsbus0 = gbl.va[0x100 / 4];
@@ -991,9 +1088,8 @@ static void enterHostMode()
     if (!gXhciRegs.va) {
         mapMmio(gXhciRegs, kDwc3Base, 0x4000);
     }
-    if (gXhciRegs.va) {
-        gXhciDboff = gXhciRegs.va[0x14 / 4] & ~3u;
-    }
+    const uint32_t runtimeOffset = gXhciRegs.va ? (gXhciRegs.va[0x18 / 4] & ~0x1fu) : 0u;
+    if (gXhciRegs.va) gXhciDboff = gXhciRegs.va[0x14 / 4] & ~3u;
 
     // Create Nub + Tb710fuXhci (AppleUSBXHCI subclass)
     Tb710fuUsbHostNub *nub = OSTypeAlloc(Tb710fuUsbHostNub);
@@ -1003,13 +1099,14 @@ static void enterHostMode()
     OSData *zero = OSData::withBytes("\0\0\0\0", 4);
     bool started = false;
 
-    if (nub && nub->init() && ranges && zero) {
+    if (runtimeOffset && runtimeOffset <= 0x4000u - 0x20u * (kXhciIrCount + 1u) &&
+        nub && nub->init() && ranges && zero) {
         nub->setDeviceMemory(ranges);
         nub->setName("usb-host0");
         nub->setProperty("bus-number", zero);
         if (nub->attach(IOService::getPlatform())) {
             nub->registerService();
-            Tb710fuUsbHostNub::route(nub);
+            Tb710fuUsbHostNub::route(nub, gXhciRegs.va + runtimeOffset / 4u);
             IOService *host = OSDynamicCast(IOService, gXhciMeta->alloc());
             if (host && host->init() && host->attach(nub)) {
                 started = host->start(nub);
@@ -1199,7 +1296,8 @@ extern "C" void tb710fu_otg_start(void)
     updateHostTelemetry();
 
     thread_t th = nullptr;
-    if (gRoleLock && kernel_thread_start(otgWorker, nullptr, &th) == KERN_SUCCESS) {
+    gOtgIrqLock = IOSimpleLockAlloc();
+    if (gRoleLock && gOtgIrqLock && kernel_thread_start(otgWorker, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);
         printf("TB710FU OTG: role manager started (mode=%u)\n", mode);
     }
