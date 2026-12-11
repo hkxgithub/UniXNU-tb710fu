@@ -367,6 +367,12 @@ static void *gXhciVtable[tb710fu_otg_abi::kXhciSlotCount] __attribute__((aligned
 static bool gXhciVtableReady = false;
 static uint64_t gRead64Count = 0;
 static uint64_t gWrite64Count = 0;
+static uint32_t gRegWrite32Count = 0;
+static uint32_t gXhciDboff = 0;
+static uint32_t gDb0Count = 0;
+static uint32_t gDb1Count = 0;
+static uint32_t gDb1Mask = 0;
+static uint32_t gDb1LastVal = 0;
 static uint32_t gPortsc1WriteCount = 0;
 static uint32_t gPortsc1BlockedU3 = 0;
 static uint32_t gLastPortsc1Write = 0;
@@ -403,7 +409,18 @@ static uint64_t tb710fu_xhci_regRead64(void *, uint64_t base, uint32_t offset)
 // entering U3 suspend (PLS=3) during enumeration.
 static void tb710fu_xhci_regWrite32(void *, uint64_t base, uint32_t offset, uint32_t value)
 {
+    ++gRegWrite32Count;
     const uint32_t pageOff = static_cast<uint32_t>((base + offset) & 0xfffu);
+    if (gXhciDboff != 0u) {
+        const uint32_t db0Off = gXhciDboff & 0xfffu;
+        if (pageOff == db0Off) {
+            ++gDb0Count;
+        } else if (pageOff == ((db0Off + 4u) & 0xfffu)) {
+            ++gDb1Count;
+            gDb1Mask |= (1u << (value & 31u));
+            gDb1LastVal = value;
+        }
+    }
     if (pageOff == 0x424u) {
         // PORTPMSC1: disable USB2 Hardware LPM (HLE bit 3) per SM8650 DTB snps,usb2-lpm-disable
         gLastPortpmsc1Write = value;
@@ -642,7 +659,8 @@ public:
                       uint32_t dwcGfladj, uint32_t qsGen, uint32_t qsHs,
                       uint32_t capLen, uint32_t portpmsc1, uint32_t slot1EpStates,
                       uint32_t ep3Dw0, uint32_t ep3Dw1, uint32_t ep3DeqLo,
-                      uint32_t ep3TrbCtrl, uint32_t ep2Dw0, uint32_t ep2TrbCtrl)
+                      uint32_t ep3TrbCtrl, uint32_t ep3LinkLo, uint32_t ep3NextCtrl,
+                      uint32_t ep2Dw0, uint32_t ep2TrbCtrl)
     {
         setProperty("Tb710fuOtgMode", static_cast<uint64_t>(mode), 32);
         setProperty("Tb710fuOtgRole", role == kRoleHost ? "host" : "device");
@@ -682,8 +700,16 @@ public:
         setProperty("Tb710fuOtgEp3Dw1", static_cast<uint64_t>(ep3Dw1), 32);
         setProperty("Tb710fuOtgEp3DeqLo", static_cast<uint64_t>(ep3DeqLo), 32);
         setProperty("Tb710fuOtgEp3TrbCtrl", static_cast<uint64_t>(ep3TrbCtrl), 32);
+        setProperty("Tb710fuOtgEp3LinkLo", static_cast<uint64_t>(ep3LinkLo), 32);
+        setProperty("Tb710fuOtgEp3NextCtrl", static_cast<uint64_t>(ep3NextCtrl), 32);
         setProperty("Tb710fuOtgEp2Dw0", static_cast<uint64_t>(ep2Dw0), 32);
         setProperty("Tb710fuOtgEp2TrbCtrl", static_cast<uint64_t>(ep2TrbCtrl), 32);
+        setProperty("Tb710fuOtgRegWrite32Count", static_cast<uint64_t>(gRegWrite32Count), 32);
+        setProperty("Tb710fuOtgXhciDboff", static_cast<uint64_t>(gXhciDboff), 32);
+        setProperty("Tb710fuOtgDb0Count", static_cast<uint64_t>(gDb0Count), 32);
+        setProperty("Tb710fuOtgDb1Count", static_cast<uint64_t>(gDb1Count), 32);
+        setProperty("Tb710fuOtgDb1Mask", static_cast<uint64_t>(gDb1Mask), 32);
+        setProperty("Tb710fuOtgDb1LastVal", static_cast<uint64_t>(gDb1LastVal), 32);
     }
 };
 OSDefineMetaClassAndStructors(Tb710fuOtgStatus, IOService)
@@ -744,9 +770,26 @@ static uint32_t readPhysU32(uint64_t pa)
     return val;
 }
 
-static uint32_t readSlot1EpStates(const volatile uint32_t *xhci, const volatile uint32_t *op,
+static void cleanPhysPage(uint64_t pa)
+{
+    if (!validDramPa(pa)) return;
+    if (IOMemoryDescriptor *d = IOMemoryDescriptor::withPhysicalAddress(pa & ~0xfffULL, 0x1000, kIODirectionInOut)) {
+        if (IOMemoryMap *m = d->map()) {
+            const uintptr_t va = static_cast<uintptr_t>(m->getVirtualAddress());
+            for (uintptr_t off = 0; off < 4096; off += 64) {
+                __asm__ volatile("dc cvac, %0" :: "r"(va + off) : "memory");
+            }
+            barrier();
+            m->release();
+        }
+        d->release();
+    }
+}
+
+static uint32_t readSlot1EpStates(volatile uint32_t *xhci, const volatile uint32_t *op,
                                   uint32_t &ep3Dw0, uint32_t &ep3Dw1, uint32_t &ep3DeqLo,
-                                  uint32_t &ep3TrbCtrl, uint32_t &ep2Dw0, uint32_t &ep2TrbCtrl)
+                                  uint32_t &ep3TrbCtrl, uint32_t &ep3LinkLo, uint32_t &ep3NextCtrl,
+                                  uint32_t &ep2Dw0, uint32_t &ep2TrbCtrl)
 {
     if (!(op[0] & 1u) || (op[1] & 1u)) return 0; // require Run=1, HCH=0
     const uint64_t dcbaap = static_cast<uint64_t>(op[0x30 / 4]) |
@@ -781,7 +824,22 @@ static uint32_t readSlot1EpStates(const volatile uint32_t *xhci, const volatile 
                     ep3Dw1 = ep[1];
                     ep3DeqLo = ep[2];
                     const uint64_t deq = (static_cast<uint64_t>(ep[2]) | (static_cast<uint64_t>(ep[3]) << 32)) & ~0xfULL;
-                    if (validDramPa(deq)) ep3TrbCtrl = readPhysU32(deq + 12);
+                    if (validDramPa(deq)) {
+                        ep3TrbCtrl = readPhysU32(deq + 12);
+                        const uint64_t linkPa = static_cast<uint64_t>(readPhysU32(deq)) |
+                                                (static_cast<uint64_t>(readPhysU32(deq + 4)) << 32);
+                        ep3LinkLo = static_cast<uint32_t>(linkPa);
+                        if (validDramPa(linkPa)) {
+                            ep3NextCtrl = readPhysU32(linkPa + 12);
+                            // One-shot coherency probe: clean TRB pages and kick DB[1]=3 if EP3 is stuck on a valid Link TRB
+                            if ((ep[0] & 7u) == 1u && ((ep3TrbCtrl & 1u) == (ep[2] & 1u)) && gXhciDboff != 0u && gXhciDboff < 0x3f00u) {
+                                cleanPhysPage(deq);
+                                cleanPhysPage(linkPa);
+                                xhci[(gXhciDboff + 4u) / 4u] = 3u;
+                                barrier();
+                            }
+                        }
+                    }
                 }
             }
             m->release();
@@ -797,11 +855,12 @@ static void updateHostTelemetry()
     uint32_t mf1 = 0, mf2 = 0, smmuFsr = 0, smmuFarLo = 0, smmuSctlr = 0;
     uint32_t dwcGctl = 0, dwcGsts = 0, dwcGusb2 = 0, dwcGuctl = 0, dwcGuctl1 = 0, dwcGfladj = 0;
     uint32_t qsGen = 0, qsHs = 0, capLen = 0, portpmsc1 = 0, slot1EpStates = 0;
-    uint32_t ep3Dw0 = 0, ep3Dw1 = 0, ep3DeqLo = 0, ep3TrbCtrl = 0, ep2Dw0 = 0, ep2TrbCtrl = 0;
+    uint32_t ep3Dw0 = 0, ep3Dw1 = 0, ep3DeqLo = 0, ep3TrbCtrl = 0, ep3LinkLo = 0, ep3NextCtrl = 0, ep2Dw0 = 0, ep2TrbCtrl = 0;
     if (gRoleApplied == kRoleHost && gXhciRegs.va) {
         pinUsbPortsOn();
         const uint32_t cap = gXhciRegs.va[0];
         capLen = cap & 0xffu;
+        gXhciDboff = gXhciRegs.va[0x14 / 4] & ~3u;
         const volatile uint32_t *op = gXhciRegs.va + (capLen / 4);
         const uint32_t rtsoff = gXhciRegs.va[0x18 / 4] & ~0x1fu;
         hcs1 = gXhciRegs.va[1];
@@ -810,7 +869,7 @@ static void updateHostTelemetry()
         p1 = op[0x400 / 4];
         portpmsc1 = op[0x404 / 4];
         p2 = op[0x410 / 4];
-        slot1EpStates = readSlot1EpStates(gXhciRegs.va, op, ep3Dw0, ep3Dw1, ep3DeqLo, ep3TrbCtrl, ep2Dw0, ep2TrbCtrl);
+        slot1EpStates = readSlot1EpStates(gXhciRegs.va, op, ep3Dw0, ep3Dw1, ep3DeqLo, ep3TrbCtrl, ep3LinkLo, ep3NextCtrl, ep2Dw0, ep2TrbCtrl);
         if (rtsoff < 0x4000u) {
             mf1 = gXhciRegs.va[rtsoff / 4];
             IODelay(2000);
@@ -862,7 +921,7 @@ static void updateHostTelemetry()
                                  mf1, mf2, smmuFsr, smmuFarLo, smmuSctlr,
                                  dwcGctl, dwcGsts, dwcGusb2, dwcGuctl, dwcGuctl1, dwcGfladj, qsGen, qsHs,
                                  capLen, portpmsc1, slot1EpStates,
-                                 ep3Dw0, ep3Dw1, ep3DeqLo, ep3TrbCtrl, ep2Dw0, ep2TrbCtrl);
+                                 ep3Dw0, ep3Dw1, ep3DeqLo, ep3TrbCtrl, ep3LinkLo, ep3NextCtrl, ep2Dw0, ep2TrbCtrl);
     }
 }
 
@@ -911,6 +970,9 @@ static void enterHostMode()
 
     if (!gXhciRegs.va) {
         mapMmio(gXhciRegs, kDwc3Base, 0x4000);
+    }
+    if (gXhciRegs.va) {
+        gXhciDboff = gXhciRegs.va[0x14 / 4] & ~3u;
     }
 
     // Create Nub + Tb710fuXhci (AppleUSBXHCI subclass)
