@@ -640,7 +640,9 @@ public:
                       uint32_t smmuSctlr, uint32_t dwcGctl, uint32_t dwcGsts,
                       uint32_t dwcGusb2, uint32_t dwcGuctl, uint32_t dwcGuctl1,
                       uint32_t dwcGfladj, uint32_t qsGen, uint32_t qsHs,
-                      uint32_t capLen, uint32_t portpmsc1, uint32_t slot1EpStates)
+                      uint32_t capLen, uint32_t portpmsc1, uint32_t slot1EpStates,
+                      uint32_t ep3Dw0, uint32_t ep3Dw1, uint32_t ep3DeqLo,
+                      uint32_t ep3TrbCtrl, uint32_t ep2Dw0, uint32_t ep2TrbCtrl)
     {
         setProperty("Tb710fuOtgMode", static_cast<uint64_t>(mode), 32);
         setProperty("Tb710fuOtgRole", role == kRoleHost ? "host" : "device");
@@ -676,6 +678,12 @@ public:
         setProperty("Tb710fuOtgXhciCapLen", static_cast<uint64_t>(capLen), 32);
         setProperty("Tb710fuOtgXhciPortpmsc1", static_cast<uint64_t>(portpmsc1), 32);
         setProperty("Tb710fuOtgSlot1EpStates", static_cast<uint64_t>(slot1EpStates), 32);
+        setProperty("Tb710fuOtgEp3Dw0", static_cast<uint64_t>(ep3Dw0), 32);
+        setProperty("Tb710fuOtgEp3Dw1", static_cast<uint64_t>(ep3Dw1), 32);
+        setProperty("Tb710fuOtgEp3DeqLo", static_cast<uint64_t>(ep3DeqLo), 32);
+        setProperty("Tb710fuOtgEp3TrbCtrl", static_cast<uint64_t>(ep3TrbCtrl), 32);
+        setProperty("Tb710fuOtgEp2Dw0", static_cast<uint64_t>(ep2Dw0), 32);
+        setProperty("Tb710fuOtgEp2TrbCtrl", static_cast<uint64_t>(ep2TrbCtrl), 32);
     }
 };
 OSDefineMetaClassAndStructors(Tb710fuOtgStatus, IOService)
@@ -715,11 +723,34 @@ static void pinUsbPortsOn()
     }
 }
 
-static uint32_t readSlot1EpStates(const volatile uint32_t *xhci, const volatile uint32_t *op)
+static bool validDramPa(uint64_t pa)
 {
+    return pa >= 0x80000000ULL && pa < 0x1000000000ULL;
+}
+
+static uint32_t readPhysU32(uint64_t pa)
+{
+    if (!validDramPa(pa)) return 0;
+    uint32_t val = 0;
+    if (IOMemoryDescriptor *d = IOMemoryDescriptor::withPhysicalAddress(pa & ~0xfffULL, 0x1000, kIODirectionIn)) {
+        if (IOMemoryMap *m = d->map()) {
+            const uint8_t *p = reinterpret_cast<const uint8_t *>(m->getVirtualAddress()) + (pa & 0xfffULL);
+            val = *reinterpret_cast<const uint32_t *>(p);
+            m->release();
+        }
+        d->release();
+    }
+    return val;
+}
+
+static uint32_t readSlot1EpStates(const volatile uint32_t *xhci, const volatile uint32_t *op,
+                                  uint32_t &ep3Dw0, uint32_t &ep3Dw1, uint32_t &ep3DeqLo,
+                                  uint32_t &ep3TrbCtrl, uint32_t &ep2Dw0, uint32_t &ep2TrbCtrl)
+{
+    if (!(op[0] & 1u) || (op[1] & 1u)) return 0; // require Run=1, HCH=0
     const uint64_t dcbaap = static_cast<uint64_t>(op[0x30 / 4]) |
                             (static_cast<uint64_t>(op[0x34 / 4]) << 32);
-    if (dcbaap < 0x80000000ULL) return 0;
+    if (!validDramPa(dcbaap)) return 0;
     uint64_t slot1Pa = 0;
     if (IOMemoryDescriptor *d = IOMemoryDescriptor::withPhysicalAddress(dcbaap & ~0xfffULL, 0x1000, kIODirectionIn)) {
         if (IOMemoryMap *m = d->map()) {
@@ -729,18 +760,28 @@ static uint32_t readSlot1EpStates(const volatile uint32_t *xhci, const volatile 
         }
         d->release();
     }
-    if (slot1Pa < 0x80000000ULL) return 0xeeeeeeeeu;
+    if (!validDramPa(slot1Pa)) return 0;
     const uint32_t csz = (xhci[0x10 / 4] & (1u << 2)) ? 64u : 32u;
     uint32_t packed = 0;
     if (IOMemoryDescriptor *d = IOMemoryDescriptor::withPhysicalAddress(slot1Pa & ~0xfffULL, 0x1000, kIODirectionIn)) {
         if (IOMemoryMap *m = d->map()) {
             const uint8_t *base = reinterpret_cast<const uint8_t *>(m->getVirtualAddress()) + (slot1Pa & 0xfffULL);
-            // Pack slotState[3:0] | ep0[7:4] | ep1Out[11:8] | ep1In[15:12] | ep2Out[19:16] | ep2In[23:20]
             const uint32_t slotState = (*reinterpret_cast<const uint32_t *>(base + 12) >> 27) & 0x1fu;
             packed |= (slotState & 0xfu);
             for (unsigned dci = 1; dci <= 5; ++dci) {
-                const uint32_t epState = (*reinterpret_cast<const uint32_t *>(base + dci * csz)) & 0x7u;
-                packed |= (epState << (dci * 4));
+                const uint32_t *ep = reinterpret_cast<const uint32_t *>(base + dci * csz);
+                packed |= ((ep[0] & 0x7u) << (dci * 4));
+                if (dci == 2) {
+                    ep2Dw0 = ep[0];
+                    const uint64_t deq = (static_cast<uint64_t>(ep[2]) | (static_cast<uint64_t>(ep[3]) << 32)) & ~0xfULL;
+                    if (validDramPa(deq)) ep2TrbCtrl = readPhysU32(deq + 12);
+                } else if (dci == 3) {
+                    ep3Dw0 = ep[0];
+                    ep3Dw1 = ep[1];
+                    ep3DeqLo = ep[2];
+                    const uint64_t deq = (static_cast<uint64_t>(ep[2]) | (static_cast<uint64_t>(ep[3]) << 32)) & ~0xfULL;
+                    if (validDramPa(deq)) ep3TrbCtrl = readPhysU32(deq + 12);
+                }
             }
             m->release();
         }
@@ -755,6 +796,7 @@ static void updateHostTelemetry()
     uint32_t mf1 = 0, mf2 = 0, smmuFsr = 0, smmuFarLo = 0, smmuSctlr = 0;
     uint32_t dwcGctl = 0, dwcGsts = 0, dwcGusb2 = 0, dwcGuctl = 0, dwcGuctl1 = 0, dwcGfladj = 0;
     uint32_t qsGen = 0, qsHs = 0, capLen = 0, portpmsc1 = 0, slot1EpStates = 0;
+    uint32_t ep3Dw0 = 0, ep3Dw1 = 0, ep3DeqLo = 0, ep3TrbCtrl = 0, ep2Dw0 = 0, ep2TrbCtrl = 0;
     if (gRoleApplied == kRoleHost && gXhciRegs.va) {
         pinUsbPortsOn();
         const uint32_t cap = gXhciRegs.va[0];
@@ -767,7 +809,7 @@ static void updateHostTelemetry()
         p1 = op[0x400 / 4];
         portpmsc1 = op[0x404 / 4];
         p2 = op[0x410 / 4];
-        slot1EpStates = readSlot1EpStates(gXhciRegs.va, op);
+        slot1EpStates = readSlot1EpStates(gXhciRegs.va, op, ep3Dw0, ep3Dw1, ep3DeqLo, ep3TrbCtrl, ep2Dw0, ep2TrbCtrl);
         if (rtsoff < 0x4000u) {
             mf1 = gXhciRegs.va[rtsoff / 4];
             IODelay(2000);
@@ -818,7 +860,8 @@ static void updateHostTelemetry()
                                  gLastUcsiStatus, usbcmd, usbsts, p1, p2, hcs1, devCount, lastVidPid,
                                  mf1, mf2, smmuFsr, smmuFarLo, smmuSctlr,
                                  dwcGctl, dwcGsts, dwcGusb2, dwcGuctl, dwcGuctl1, dwcGfladj, qsGen, qsHs,
-                                 capLen, portpmsc1, slot1EpStates);
+                                 capLen, portpmsc1, slot1EpStates,
+                                 ep3Dw0, ep3Dw1, ep3DeqLo, ep3TrbCtrl, ep2Dw0, ep2TrbCtrl);
     }
 }
 
@@ -986,8 +1029,15 @@ extern "C" void tb710fu_otg_ucsi_update(int connected, int usb, int partner, uin
     gLastUcsiStatus = status;
     if (gOtgMode != 1 || !gRoleLock) return;
     // partner: 1=DFP (PC/charger), 2=UFP (peripheral), 4=Cable+UFP
-    const bool wantHost = (connected != 0) && (partner == 2 || partner == 4);
-    const int nextRole = wantHost ? kRoleHost : kRoleDevice;
+    // Stay in Host mode across peripheral hot-swaps (connected==0) so unplugging a mouse
+    // and plugging a U disk never tears down/restarts DWC3/SMMU/CDC; return to Device
+    // only when a DFP (PC/charger, partner==1) is attached.
+    int nextRole = gRoleWanted;
+    if (connected != 0 && (partner == 2 || partner == 4)) {
+        nextRole = kRoleHost;
+    } else if (connected != 0 && partner == 1) {
+        nextRole = kRoleDevice;
+    }
     IOLockLock(gRoleLock);
     if (gRoleWanted != nextRole) {
         printf("TB710FU OTG: UCSI conn=%d usb=%d partner=%d status=%08x -> role=%s\n",
