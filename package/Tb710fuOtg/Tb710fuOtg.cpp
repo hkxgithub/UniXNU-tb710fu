@@ -721,29 +721,10 @@ public:
         setProperty("Tb710fuOtgDb1Count", static_cast<uint64_t>(gDb1Count), 32);
         setProperty("Tb710fuOtgDb1Mask", static_cast<uint64_t>(gDb1Mask), 32);
         setProperty("Tb710fuOtgDb1LastVal", static_cast<uint64_t>(gDb1LastVal), 32);
-        setProperty("Tb710fuOtgSlot1Dw0", static_cast<uint64_t>(xr.slot1Dw0), 32);
-        setProperty("Tb710fuOtgSlot1Dw1", static_cast<uint64_t>(xr.slot1Dw1), 32);
-        setProperty("Tb710fuOtgSlot1Dw3", static_cast<uint64_t>(xr.slot1Dw3), 32);
-        setProperty("Tb710fuOtgEp0Dw0", static_cast<uint64_t>(xr.ep0Dw0), 32);
-        setProperty("Tb710fuOtgEp0Dw1", static_cast<uint64_t>(xr.ep0Dw1), 32);
-        setProperty("Tb710fuOtgEp0DeqLo", static_cast<uint64_t>(xr.ep0DeqLo), 32);
-        setProperty("Tb710fuOtgEp3Dw4", static_cast<uint64_t>(xr.ep3Dw4), 32);
-        setProperty("Tb710fuOtgEp3DeqHi", static_cast<uint64_t>(xr.ep3DeqHi), 32);
-        setProperty("Tb710fuOtgEp3TrbDw0", static_cast<uint64_t>(xr.ep3TrbDw0), 32);
-        setProperty("Tb710fuOtgEp3TrbDw1", static_cast<uint64_t>(xr.ep3TrbDw1), 32);
-        setProperty("Tb710fuOtgEp3TrbDw2", static_cast<uint64_t>(xr.ep3TrbDw2), 32);
-        setProperty("Tb710fuOtgIr0Iman", static_cast<uint64_t>(xr.ir0Iman), 32);
-        setProperty("Tb710fuOtgIr0Erstsz", static_cast<uint64_t>(xr.ir0Erstsz), 32);
-        setProperty("Tb710fuOtgIr0ErdpLo", static_cast<uint64_t>(xr.ir0ErdpLo), 32);
-        setProperty("Tb710fuOtgIr1Iman", static_cast<uint64_t>(xr.ir1Iman), 32);
-        setProperty("Tb710fuOtgIr1Erstsz", static_cast<uint64_t>(xr.ir1Erstsz), 32);
-        setProperty("Tb710fuOtgIr1ErdpLo", static_cast<uint64_t>(xr.ir1ErdpLo), 32);
-        setProperty("Tb710fuOtgDwcGsbus0", static_cast<uint64_t>(xr.dwcGsbus0), 32);
-        setProperty("Tb710fuOtgDwcGsbus1", static_cast<uint64_t>(xr.dwcGsbus1), 32);
-        setProperty("Tb710fuOtgDwcGusb3", static_cast<uint64_t>(xr.dwcGusb3), 32);
-        setProperty("Tb710fuOtgDwcGdbgfifo", static_cast<uint64_t>(xr.dwcGdbgfifo), 32);
-        setProperty("Tb710fuOtgDwcGdbgltssm", static_cast<uint64_t>(xr.dwcGdbgltssm), 32);
-        setProperty("Tb710fuOtgDwcGdbglsp", static_cast<uint64_t>(xr.dwcGdbglsp), 32);
+        if (OSData *xd = OSData::withBytes(&xr, sizeof(xr))) {
+            setProperty("Tb710fuOtgXray", xd);
+            xd->release();
+        }
     }
 };
 OSDefineMetaClassAndStructors(Tb710fuOtgStatus, IOService)
