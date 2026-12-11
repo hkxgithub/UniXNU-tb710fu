@@ -368,18 +368,8 @@ class Tb710fuXhciMetaClass;
 static Tb710fuXhciMetaClass *gXhciMeta = nullptr;
 static void *gXhciVtable[tb710fu_otg_abi::kXhciSlotCount] __attribute__((aligned(16)));
 static bool gXhciVtableReady = false;
-static uint64_t gRead64Count = 0;
-static uint64_t gWrite64Count = 0;
-static uint32_t gRegWrite32Count = 0;
 static uint32_t gXhciDboff = 0;
-static uint32_t gDb0Count = 0;
 static uint32_t gDb1Count = 0;
-static uint32_t gDb1Mask = 0;
-static uint32_t gDb1LastVal = 0;
-static uint32_t gPortsc1WriteCount = 0;
-static uint32_t gPortsc1BlockedU3 = 0;
-static uint32_t gLastPortsc1Write = 0;
-static uint32_t gLastPortpmsc1Write = 0;
 
 // Slot 7: getMetaClass()
 static const OSMetaClass *tb710fu_xhci_getMetaClass(const void *)
@@ -399,7 +389,6 @@ static uint64_t tb710fu_xhci_regRead64(void *, uint64_t base, uint32_t offset)
     volatile uint32_t *at = reinterpret_cast<volatile uint32_t *>(base + offset);
     const uint32_t low = at[0];
     const uint32_t high = at[1];
-    ++gRead64Count;
     return static_cast<uint64_t>(low) | (static_cast<uint64_t>(high) << 32);
 }
 
@@ -408,28 +397,16 @@ static uint64_t tb710fu_xhci_regRead64(void *, uint64_t base, uint32_t offset)
 // entering U3 suspend (PLS=3) during enumeration.
 static void tb710fu_xhci_regWrite32(void *, uint64_t base, uint32_t offset, uint32_t value)
 {
-    ++gRegWrite32Count;
     const uint32_t pageOff = static_cast<uint32_t>((base + offset) & 0xfffu);
-    if (gXhciDboff != 0u) {
-        const uint32_t db0Off = gXhciDboff & 0xfffu;
-        if (pageOff == db0Off) {
-            ++gDb0Count;
-        } else if (pageOff == ((db0Off + 4u) & 0xfffu)) {
-            ++gDb1Count;
-            gDb1Mask |= (1u << (value & 31u));
-            gDb1LastVal = value;
-        }
+    if (gXhciDboff != 0u && pageOff == ((gXhciDboff + 4u) & 0xfffu)) {
+        __atomic_fetch_add(&gDb1Count, 1u, __ATOMIC_RELAXED);
     }
     if (pageOff == 0x424u) {
         // PORTPMSC1: disable USB2 Hardware LPM (HLE bit 3) per SM8650 DTB snps,usb2-lpm-disable
-        gLastPortpmsc1Write = value;
         value &= ~(1u << 3);
     } else if (pageOff == 0x420u) {
-        // PORTSC1: block U3 suspend transitions (LWS=1, PLS=3) so EP0 transfers run in U0
-        ++gPortsc1WriteCount;
-        gLastPortsc1Write = value;
+        // PORTSC1: block U3 suspend transitions (LWS=1, PLS=3) so transfers run in U0
         if ((value & (1u << 16)) && (((value >> 5) & 0xfu) == 3u)) {
-            ++gPortsc1BlockedU3;
             value &= ~((1u << 16) | (0xfu << 5));
         }
     }
@@ -446,7 +423,6 @@ static void tb710fu_xhci_regWrite64(void *, uint64_t base, uint32_t offset, uint
     barrier();
     at[0] = static_cast<uint32_t>(value);
     barrier();
-    ++gWrite64Count;
 }
 
 // Placement-new helper: invokes IOService(const OSMetaClass *) only (AppleUSBHostController
@@ -555,9 +531,15 @@ static bool buildXhciVtable(const OSMetaClass *appleXhciMeta)
 // USB Host Nub (device memory [0x0a600000, 0x8000) + GIC SPI 165)
 // ---------------------------------------------------------------------------
 static volatile uint32_t gOtgIrqCount = 0;
+static volatile uint32_t gSecondaryKicks = 0;
 static IOSimpleLock *gOtgIrqLock = nullptr;
 constexpr unsigned kXhciIrCount = 3;
 constexpr uint32_t kImanPendingEnabled = 3u;
+constexpr unsigned kGicBank = kUsbIrq / 32u;
+constexpr uint32_t kGicBit = 1u << (kUsbIrq % 32u);
+constexpr unsigned kGicIspendr = 0x200u / 4u + kGicBank;
+constexpr unsigned kGicIcpendr = 0x280u / 4u + kGicBank;
+constexpr unsigned kGicIsactiver = 0x300u / 4u + kGicBank;
 
 class Tb710fuUsbHostNub : public IOService {
     OSDeclareDefaultStructors(Tb710fuUsbHostNub)
@@ -574,22 +556,63 @@ class Tb710fuUsbHostNub : public IOService {
     Source sources[kXhciIrCount] = {};
     uint32_t enabledMask = 0;
     const volatile uint32_t *runtime = nullptr;
+    const volatile uint32_t *opRegs = nullptr;
+    volatile uint32_t *gicDist = nullptr;
+    bool softPending = false;
 
     // IOFilterInterruptEventSource masks its logical source until its work loop
-    // drains that ring. Leave the physical line available to enabled siblings.
+    // drains that ring. Keep the physical line available to enabled siblings, but
+    // mask it if hardware IMAN[0] is actively asserting SPI 165 while source 0 is disabled.
     static void updateSpiMask()
     {
-        const bool masked = !gActive || !gActive->enabledMask;
-        if (gSpiAttached && masked != gSpiMasked && !armcpu_spi_mask(kUsbIrq, masked)) gSpiMasked = masked;
+        const bool iman0Blocked = gActive && gActive->runtime &&
+                                  !(gActive->enabledMask & 1u) &&
+                                  (gActive->runtime[8u] & kImanPendingEnabled) == kImanPendingEnabled;
+        const bool masked = !gActive || !gActive->enabledMask || iman0Blocked;
+        if (gSpiAttached && masked != gSpiMasked && !armcpu_spi_mask(kUsbIrq, masked)) {
+            gSpiMasked = masked;
+        }
+    }
+
+    // Must be called with gOtgIrqLock held and interrupts disabled.
+    bool pendSecondaryLocked()
+    {
+        if (!gicDist || !runtime || gSpiMasked) return false;
+        for (unsigned i = 1; i < kXhciIrCount; ++i) {
+            if ((enabledMask & (1u << i)) && !sources[i].running &&
+                (runtime[8u * (i + 1u)] & kImanPendingEnabled) == kImanPendingEnabled) {
+                if (!((gicDist[kGicIspendr] | gicDist[kGicIsactiver]) & kGicBit)) {
+                    softPending = true;
+                    gicDist[kGicIspendr] = kGicBit;
+                    barrier();
+                    __atomic_fetch_add(&gSecondaryKicks, 1u, __ATOMIC_RELAXED);
+                    return true;
+                }
+                break;
+            }
+        }
+        return false;
     }
 
     static void spiIsr(void *)
     {
         __atomic_fetch_add(&gOtgIrqCount, 1u, __ATOMIC_RELAXED);
+        auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
+        Tb710fuUsbHostNub *nub = gActive;
+        if (nub && nub->gicDist && nub->softPending) {
+            // Clear GICD_ISPENDR software-pending latch on this level-sensitive SPI
+            // so EOIR does not immediately re-fire spiIsr in an infinite storm.
+            nub->gicDist[kGicIcpendr] = kGicBit;
+            barrier();
+            nub->softPending = false;
+        }
+        IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
+
+        bool dispatched = false;
         for (unsigned i = 0; i < kXhciIrCount; ++i) {
-            auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
-            Tb710fuUsbHostNub *nub = gActive;
-            if (nub && (nub->enabledMask & (1u << i)) &&
+            state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
+            nub = gActive;
+            if (nub && nub->runtime && (nub->enabledMask & (1u << i)) &&
                 (nub->runtime[8u * (i + 1u)] & kImanPendingEnabled) == kImanPendingEnabled) {
                 Source &entry = nub->sources[i];
                 const IOInterruptAction handler = entry.handler;
@@ -597,6 +620,7 @@ class Tb710fuUsbHostNub : public IOService {
                 void *refCon = entry.refCon;
                 entry.running = true;
                 ++entry.delivered;
+                dispatched = true;
                 IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
                 handler(target, refCon, nub, i);
                 state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
@@ -604,6 +628,10 @@ class Tb710fuUsbHostNub : public IOService {
             }
             IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
         }
+
+        state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
+        if (!dispatched) updateSpiMask();
+        IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
     }
 
     void drain(unsigned index)
@@ -627,22 +655,60 @@ class Tb710fuUsbHostNub : public IOService {
             enabledMask &= ~(1u << source);
         }
         updateSpiMask();
+        // Zero-latency chaining: if a secondary interrupter already has another event
+        // pending when IOKit re-enables it after WorkLoop drain, kick immediately.
+        if (enabled && this == gActive) {
+            (void)pendSecondaryLocked();
+        }
         IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
         return kIOReturnSuccess;
     }
 
 public:
-    static void route(Tb710fuUsbHostNub *nub, const volatile uint32_t *regs = nullptr)
+    static void route(Tb710fuUsbHostNub *nub,
+                      const volatile uint32_t *rtRegs = nullptr,
+                      const volatile uint32_t *op = nullptr,
+                      volatile uint32_t *gic = nullptr)
     {
         const auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
         Tb710fuUsbHostNub *old = gActive;
-        if (nub) nub->runtime = regs;
+        if (old && !nub && old->gicDist && old->softPending) {
+            old->gicDist[kGicIcpendr] = kGicBit;
+            barrier();
+            old->softPending = false;
+        }
+        if (nub) {
+            nub->runtime = rtRegs;
+            nub->opRegs = op;
+            nub->gicDist = gic;
+            nub->softPending = false;
+        }
         gActive = nub;
         updateSpiMask();
         IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
         if (old && !nub) {
             for (unsigned i = 0; i < kXhciIrCount; ++i) old->drain(i);
+            const auto st2 = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
+            old->runtime = nullptr;
+            old->opRegs = nullptr;
+            old->gicDist = nullptr;
+            IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, st2);
         }
+    }
+
+    static bool pollSecondary()
+    {
+        const auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
+        Tb710fuUsbHostNub *nub = gActive;
+        bool connected = false;
+        if (nub && nub->opRegs) {
+            connected = ((nub->opRegs[0x400u / 4u] | nub->opRegs[0x410u / 4u]) & 1u) != 0;
+            if (connected) {
+                (void)nub->pendSecondaryLocked();
+            }
+        }
+        IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
+        return connected;
     }
 
     IOReturn getInterruptType(int source, int *interruptType) override
@@ -704,30 +770,6 @@ public:
         for (unsigned i = 0; i < kXhciIrCount; ++i) delivered[i] = sources[i].delivered;
         IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
     }
-
-    bool pendSecondary(volatile uint32_t *gic)
-    {
-        constexpr unsigned bank = kUsbIrq / 32u;
-        constexpr uint32_t bit = 1u << (kUsbIrq % 32u);
-        constexpr unsigned pending = 0x200u / 4u + bank;
-        constexpr unsigned active = 0x300u / 4u + bank;
-        const auto state = IOSimpleLockLockDisableInterrupt(gOtgIrqLock);
-        bool kicked = false;
-        for (unsigned i = 1; i < kXhciIrCount; ++i) {
-            if ((enabledMask & (1u << i)) && !sources[i].running &&
-                (runtime[8u * (i + 1u)] & kImanPendingEnabled) == kImanPendingEnabled &&
-                !((gic[pending] | gic[active]) & bit)) {
-                // The apps CPU has one physical DWC3 SPI. Run its usual ISR
-                // for a pending secondary without acknowledging any xHCI bits here.
-                gic[pending] = bit;
-                barrier();
-                kicked = true;
-                break;
-            }
-        }
-        IOSimpleLockUnlockEnableInterrupt(gOtgIrqLock, state);
-        return kicked;
-    }
 };
 OSDefineMetaClassAndStructors(Tb710fuUsbHostNub, IOService)
 Tb710fuUsbHostNub *Tb710fuUsbHostNub::gActive = nullptr;
@@ -735,36 +777,15 @@ bool Tb710fuUsbHostNub::gSpiAttached = false;
 bool Tb710fuUsbHostNub::gSpiMasked = false;
 
 // ---------------------------------------------------------------------------
-// IORegistry Status Service (visible via Wi-Fi SSH `ioreg -r -c Tb710fuOtgStatus`)
+// IORegistry Status Service (visible via `ioreg -r -c Tb710fuOtgStatus`)
 // ---------------------------------------------------------------------------
-struct OtgXray {
-    uint32_t slot1Dw0, slot1Dw1, slot1Dw3;
-    uint32_t ep0Dw0, ep0Dw1, ep0DeqLo;
-    uint32_t ep3Dw4, ep3DeqHi;
-    uint32_t ep3TrbDw0, ep3TrbDw1, ep3TrbDw2;
-    uint32_t ir0Iman, ir0Erstsz, ir0ErdpLo;
-    uint32_t ir1Iman, ir1Erstsz, ir1ErdpLo;
-    uint32_t dwcGsbus0, dwcGsbus1, dwcGusb3;
-    uint32_t dwcGdbgfifo, dwcGdbgltssm, dwcGdbglsp;
-    uint32_t ir1ErdpHi, ir1ErstEntries, ir1Event[4], ir1PreviousEvent[4], ir1Valid;
-    uint32_t irqDelivered[kXhciIrCount], irqEnabledMask;
-    uint32_t secondaryKicks;
-};
-
 class Tb710fuOtgStatus : public IOService {
     OSDeclareDefaultStructors(Tb710fuOtgStatus)
 public:
     void publishState(int mode, int role, int stage, uint32_t ucsiStatus,
                       uint32_t usbcmd, uint32_t usbsts, uint32_t portsc1, uint32_t portsc2,
-                      uint32_t hcsparams1, uint32_t devCount, uint32_t lastVidPid,
-                      uint32_t mf1, uint32_t mf2, uint32_t smmuFsr, uint32_t smmuFarLo,
-                      uint32_t smmuSctlr, uint32_t dwcGctl, uint32_t dwcGsts,
-                      uint32_t dwcGusb2, uint32_t dwcGuctl, uint32_t dwcGuctl1,
-                      uint32_t dwcGfladj, uint32_t qsGen, uint32_t qsHs,
-                      uint32_t capLen, uint32_t portpmsc1, uint32_t slot1EpStates,
-                      uint32_t ep3Dw0, uint32_t ep3Dw1, uint32_t ep3DeqLo,
-                      uint32_t ep3TrbCtrl, uint32_t ep3LinkLo, uint32_t ep3NextCtrl,
-                      uint32_t ep2Dw0, uint32_t ep2TrbCtrl, const OtgXray &xr)
+                      uint32_t devCount, uint32_t lastVidPid,
+                      const uint32_t (&irqDelivered)[kXhciIrCount], uint32_t irqEnabledMask)
     {
         setProperty("Tb710fuOtgMode", static_cast<uint64_t>(mode), 32);
         setProperty("Tb710fuOtgRole", role == kRoleHost ? "host" : "device");
@@ -774,49 +795,15 @@ public:
         setProperty("Tb710fuOtgXhciUsbsts", static_cast<uint64_t>(usbsts), 32);
         setProperty("Tb710fuOtgXhciPortsc1", static_cast<uint64_t>(portsc1), 32);
         setProperty("Tb710fuOtgXhciPortsc2", static_cast<uint64_t>(portsc2), 32);
-        setProperty("Tb710fuOtgXhciHcsParams1", static_cast<uint64_t>(hcsparams1), 32);
         setProperty("Tb710fuOtgDevices", static_cast<uint64_t>(devCount), 32);
         setProperty("Tb710fuOtgLastVidPid", static_cast<uint64_t>(lastVidPid), 32);
         setProperty("Tb710fuOtgIrqCount", static_cast<uint64_t>(__atomic_load_n(&gOtgIrqCount, __ATOMIC_RELAXED)), 32);
-        setProperty("Tb710fuOtgMfindex1", static_cast<uint64_t>(mf1), 32);
-        setProperty("Tb710fuOtgMfindex2", static_cast<uint64_t>(mf2), 32);
-        setProperty("Tb710fuOtgSmmuFsr", static_cast<uint64_t>(smmuFsr), 32);
-        setProperty("Tb710fuOtgSmmuFarLo", static_cast<uint64_t>(smmuFarLo), 32);
-        setProperty("Tb710fuOtgSmmuSctlr", static_cast<uint64_t>(smmuSctlr), 32);
-        setProperty("Tb710fuOtgDwcGctl", static_cast<uint64_t>(dwcGctl), 32);
-        setProperty("Tb710fuOtgDwcGsts", static_cast<uint64_t>(dwcGsts), 32);
-        setProperty("Tb710fuOtgDwcGusb2", static_cast<uint64_t>(dwcGusb2), 32);
-        setProperty("Tb710fuOtgDwcGuctl", static_cast<uint64_t>(dwcGuctl), 32);
-        setProperty("Tb710fuOtgDwcGuctl1", static_cast<uint64_t>(dwcGuctl1), 32);
-        setProperty("Tb710fuOtgDwcGfladj", static_cast<uint64_t>(dwcGfladj), 32);
-        setProperty("Tb710fuOtgQscratchGen", static_cast<uint64_t>(qsGen), 32);
-        setProperty("Tb710fuOtgQscratchHs", static_cast<uint64_t>(qsHs), 32);
-        setProperty("Tb710fuOtgRead64Count", static_cast<uint64_t>(gRead64Count), 32);
-        setProperty("Tb710fuOtgWrite64Count", static_cast<uint64_t>(gWrite64Count), 32);
-        setProperty("Tb710fuOtgPortsc1Writes", static_cast<uint64_t>(gPortsc1WriteCount), 32);
-        setProperty("Tb710fuOtgPortsc1BlockedU3", static_cast<uint64_t>(gPortsc1BlockedU3), 32);
-        setProperty("Tb710fuOtgLastPortsc1Write", static_cast<uint64_t>(gLastPortsc1Write), 32);
-        setProperty("Tb710fuOtgLastPortpmsc1Write", static_cast<uint64_t>(gLastPortpmsc1Write), 32);
-        setProperty("Tb710fuOtgXhciCapLen", static_cast<uint64_t>(capLen), 32);
-        setProperty("Tb710fuOtgXhciPortpmsc1", static_cast<uint64_t>(portpmsc1), 32);
-        setProperty("Tb710fuOtgSlot1EpStates", static_cast<uint64_t>(slot1EpStates), 32);
-        setProperty("Tb710fuOtgEp3Dw0", static_cast<uint64_t>(ep3Dw0), 32);
-        setProperty("Tb710fuOtgEp3Dw1", static_cast<uint64_t>(ep3Dw1), 32);
-        setProperty("Tb710fuOtgEp3DeqLo", static_cast<uint64_t>(ep3DeqLo), 32);
-        setProperty("Tb710fuOtgEp3TrbCtrl", static_cast<uint64_t>(ep3TrbCtrl), 32);
-        setProperty("Tb710fuOtgEp3LinkLo", static_cast<uint64_t>(ep3LinkLo), 32);
-        setProperty("Tb710fuOtgEp3NextCtrl", static_cast<uint64_t>(ep3NextCtrl), 32);
-        setProperty("Tb710fuOtgEp2Dw0", static_cast<uint64_t>(ep2Dw0), 32);
-        setProperty("Tb710fuOtgEp2TrbCtrl", static_cast<uint64_t>(ep2TrbCtrl), 32);
-        setProperty("Tb710fuOtgRegWrite32Count", static_cast<uint64_t>(gRegWrite32Count), 32);
-        setProperty("Tb710fuOtgXhciDboff", static_cast<uint64_t>(gXhciDboff), 32);
-        setProperty("Tb710fuOtgDb0Count", static_cast<uint64_t>(gDb0Count), 32);
-        setProperty("Tb710fuOtgDb1Count", static_cast<uint64_t>(gDb1Count), 32);
-        setProperty("Tb710fuOtgDb1Mask", static_cast<uint64_t>(gDb1Mask), 32);
-        setProperty("Tb710fuOtgDb1LastVal", static_cast<uint64_t>(gDb1LastVal), 32);
-        if (OSData *xd = OSData::withBytes(&xr, sizeof(xr))) {
-            setProperty("Tb710fuOtgXray", xd);
-            xd->release();
+        setProperty("Tb710fuOtgSecondaryKicks", static_cast<uint64_t>(__atomic_load_n(&gSecondaryKicks, __ATOMIC_RELAXED)), 32);
+        setProperty("Tb710fuOtgDb1Count", static_cast<uint64_t>(__atomic_load_n(&gDb1Count, __ATOMIC_RELAXED)), 32);
+        uint32_t irqStats[kXhciIrCount + 1u] = { irqDelivered[0], irqDelivered[1], irqDelivered[2], irqEnabledMask };
+        if (OSData *d = OSData::withBytes(irqStats, sizeof(irqStats))) {
+            setProperty("Tb710fuOtgIrqStats", d);
+            d->release();
         }
     }
 };
@@ -825,7 +812,7 @@ OSDefineMetaClassAndStructors(Tb710fuOtgStatus, IOService)
 namespace {
 
 // ---------------------------------------------------------------------------
-// Role Manager Thread
+// Role Manager & Dedicated Secondary-Interrupter Threads
 // ---------------------------------------------------------------------------
 static uint32_t gOtgMode = 0;
 static IOLock *gRoleLock = nullptr;
@@ -838,7 +825,6 @@ static IOService *gHostCtrl = nullptr;
 static Tb710fuOtgStatus *gStatusSvc = nullptr;
 static MmioRegion gXhciRegs = {};
 static MmioRegion gGicDist = {};
-static uint32_t gSecondaryKicks = 0;
 
 static void pinUsbPortsOn()
 {
@@ -860,193 +846,19 @@ static void pinUsbPortsOn()
     }
 }
 
-static bool validDramPa(uint64_t pa)
-{
-    return pa >= 0x80000000ULL && pa < 0x1000000000ULL;
-}
-
-static bool readPhysWords(uint64_t pa, uint32_t *words, unsigned count)
-{
-    const unsigned offset = pa & 0xfffULL;
-    if (!validDramPa(pa) || offset + count * sizeof(uint32_t) > 0x1000u) return false;
-    bool copied = false;
-    if (IOMemoryDescriptor *d = IOMemoryDescriptor::withPhysicalAddress(pa & ~0xfffULL, 0x1000, kIODirectionIn)) {
-        if (IOMemoryMap *m = d->map()) {
-            const volatile uint32_t *p = reinterpret_cast<const volatile uint32_t *>(m->getVirtualAddress() + offset);
-            for (unsigned i = 0; i < count; ++i) words[i] = p[i];
-            copied = true;
-            m->release();
-        }
-        d->release();
-    }
-    return copied;
-}
-
-static uint32_t readPhysU32(uint64_t pa)
-{
-    uint32_t word = 0;
-    readPhysWords(pa, &word, 1);
-    return word;
-}
-
-static void sampleTransferEventRing(const volatile uint32_t *ir, OtgXray &xr)
-{
-    xr.ir1ErdpHi = ir[7];
-    if ((xr.ir1Erstsz & 0xffffu) != 1u) return;
-    const uint64_t erst = ((static_cast<uint64_t>(ir[5]) << 32) | ir[4]) & ~63ULL;
-    const uint64_t deq = (static_cast<uint64_t>(xr.ir1ErdpHi) << 32) | (xr.ir1ErdpLo & ~15u);
-    uint32_t segment[3];
-    if (!readPhysWords(erst, segment, 3)) return;
-    const uint64_t base = (static_cast<uint64_t>(segment[1]) << 32) | segment[0];
-    const uint32_t entries = segment[2] & 0xffffu;
-    xr.ir1ErstEntries = entries;
-    if (!validDramPa(base) || (base & 63u) || entries < 16u || entries > 4096u) return;
-    const uint64_t end = base + entries * 16u;
-    if (deq < base || deq >= end || !validDramPa(end - 1)) return;
-    const uint64_t prev = (deq == base ? end : deq) - 16u;
-    if (readPhysWords(deq, xr.ir1Event, 4)) xr.ir1Valid |= 1u;
-    if (readPhysWords(prev, xr.ir1PreviousEvent, 4)) xr.ir1Valid |= 2u;
-    if (ir[6] != xr.ir1ErdpLo || ir[7] != xr.ir1ErdpHi) xr.ir1Valid = 0;
-}
-
-static uint32_t readSlot1EpStates(volatile uint32_t *xhci, const volatile uint32_t *op,
-                                  uint32_t &ep3Dw0, uint32_t &ep3Dw1, uint32_t &ep3DeqLo,
-                                  uint32_t &ep3TrbCtrl, uint32_t &ep3LinkLo, uint32_t &ep3NextCtrl,
-                                  uint32_t &ep2Dw0, uint32_t &ep2TrbCtrl, OtgXray &xr)
-{
-    if (!(op[0] & 1u) || (op[1] & 1u)) return 0; // require Run=1, HCH=0
-    const uint64_t dcbaap = static_cast<uint64_t>(op[0x30 / 4]) |
-                            (static_cast<uint64_t>(op[0x34 / 4]) << 32);
-    if (!validDramPa(dcbaap)) return 0;
-    uint64_t slot1Pa = 0;
-    if (IOMemoryDescriptor *d = IOMemoryDescriptor::withPhysicalAddress(dcbaap & ~0xfffULL, 0x1000, kIODirectionIn)) {
-        if (IOMemoryMap *m = d->map()) {
-            const uint8_t *p = reinterpret_cast<const uint8_t *>(m->getVirtualAddress()) + (dcbaap & 0xfffULL);
-            slot1Pa = *reinterpret_cast<const uint64_t *>(p + 8);
-            m->release();
-        }
-        d->release();
-    }
-    if (!validDramPa(slot1Pa)) return 0;
-    const uint32_t csz = (xhci[0x10 / 4] & (1u << 2)) ? 64u : 32u;
-    uint32_t packed = 0;
-    if (IOMemoryDescriptor *d = IOMemoryDescriptor::withPhysicalAddress(slot1Pa & ~0xfffULL, 0x1000, kIODirectionIn)) {
-        if (IOMemoryMap *m = d->map()) {
-            const uint8_t *base = reinterpret_cast<const uint8_t *>(m->getVirtualAddress()) + (slot1Pa & 0xfffULL);
-            const uint32_t *sc = reinterpret_cast<const uint32_t *>(base);
-            xr.slot1Dw0 = sc[0];
-            xr.slot1Dw1 = sc[1];
-            xr.slot1Dw3 = sc[3];
-            const uint32_t slotState = (sc[3] >> 27) & 0x1fu;
-            packed |= (slotState & 0xfu);
-            for (unsigned dci = 1; dci <= 5; ++dci) {
-                const uint32_t *ep = reinterpret_cast<const uint32_t *>(base + dci * csz);
-                packed |= ((ep[0] & 0x7u) << (dci * 4));
-                if (dci == 1) {
-                    xr.ep0Dw0 = ep[0];
-                    xr.ep0Dw1 = ep[1];
-                    xr.ep0DeqLo = ep[2];
-                } else if (dci == 2) {
-                    ep2Dw0 = ep[0];
-                    const uint64_t deq = (static_cast<uint64_t>(ep[2]) | (static_cast<uint64_t>(ep[3]) << 32)) & ~0xfULL;
-                    if (validDramPa(deq)) ep2TrbCtrl = readPhysU32(deq + 12);
-                } else if (dci == 3) {
-                    ep3Dw0 = ep[0];
-                    ep3Dw1 = ep[1];
-                    ep3DeqLo = ep[2];
-                    xr.ep3DeqHi = ep[3];
-                    xr.ep3Dw4 = ep[4];
-                    const uint64_t deq = (static_cast<uint64_t>(ep[2]) | (static_cast<uint64_t>(ep[3]) << 32)) & ~0xfULL;
-                    if (validDramPa(deq)) {
-                        ep3TrbCtrl = readPhysU32(deq + 12);
-                        const uint64_t linkPa = static_cast<uint64_t>(readPhysU32(deq)) |
-                                                (static_cast<uint64_t>(readPhysU32(deq + 4)) << 32);
-                        ep3LinkLo = static_cast<uint32_t>(linkPa);
-                        if (validDramPa(linkPa)) {
-                            xr.ep3TrbDw0 = readPhysU32(linkPa);
-                            xr.ep3TrbDw1 = readPhysU32(linkPa + 4);
-                            xr.ep3TrbDw2 = readPhysU32(linkPa + 8);
-                            ep3NextCtrl = readPhysU32(linkPa + 12);
-                        }
-                    }
-                }
-            }
-            m->release();
-        }
-        d->release();
-    }
-    return packed;
-}
-
 static void updateHostTelemetry()
 {
-    uint32_t usbcmd = 0, usbsts = 0, p1 = 0, p2 = 0, hcs1 = 0, devCount = 0, lastVidPid = 0;
-    uint32_t mf1 = 0, mf2 = 0, smmuFsr = 0, smmuFarLo = 0, smmuSctlr = 0;
-    uint32_t dwcGctl = 0, dwcGsts = 0, dwcGusb2 = 0, dwcGuctl = 0, dwcGuctl1 = 0, dwcGfladj = 0;
-    uint32_t qsGen = 0, qsHs = 0, capLen = 0, portpmsc1 = 0, slot1EpStates = 0;
-    uint32_t ep3Dw0 = 0, ep3Dw1 = 0, ep3DeqLo = 0, ep3TrbCtrl = 0, ep3LinkLo = 0, ep3NextCtrl = 0, ep2Dw0 = 0, ep2TrbCtrl = 0;
-    OtgXray xr = {};
+    uint32_t usbcmd = 0, usbsts = 0, p1 = 0, p2 = 0, devCount = 0, lastVidPid = 0;
+    uint32_t irqDelivered[kXhciIrCount] = {};
+    uint32_t irqEnabledMask = 0;
     if (gRoleApplied == kRoleHost && gXhciRegs.va) {
-        pinUsbPortsOn();
-        const uint32_t cap = gXhciRegs.va[0];
-        capLen = cap & 0xffu;
-        gXhciDboff = gXhciRegs.va[0x14 / 4] & ~3u;
-        const volatile uint32_t *op = gXhciRegs.va + (capLen / 4);
-        const uint32_t rtsoff = gXhciRegs.va[0x18 / 4] & ~0x1fu;
-        hcs1 = gXhciRegs.va[1];
+        const uint32_t capLen = gXhciRegs.va[0] & 0xffu;
+        const volatile uint32_t *op = gXhciRegs.va + (capLen / 4u);
         usbcmd = op[0];
         usbsts = op[1];
         p1 = op[0x400 / 4];
-        portpmsc1 = op[0x404 / 4];
         p2 = op[0x410 / 4];
-        slot1EpStates = readSlot1EpStates(gXhciRegs.va, op, ep3Dw0, ep3Dw1, ep3DeqLo, ep3TrbCtrl, ep3LinkLo, ep3NextCtrl, ep2Dw0, ep2TrbCtrl, xr);
-        if (rtsoff < 0x3f00u) {
-            mf1 = gXhciRegs.va[rtsoff / 4];
-            IODelay(2000);
-            mf2 = gXhciRegs.va[rtsoff / 4];
-            const volatile uint32_t *ir0 = gXhciRegs.va + ((rtsoff + 0x20u) / 4u);
-            const volatile uint32_t *ir1 = gXhciRegs.va + ((rtsoff + 0x40u) / 4u);
-            xr.ir0Iman = ir0[0];
-            xr.ir0Erstsz = ir0[2];
-            xr.ir0ErdpLo = ir0[6];
-            xr.ir1Iman = ir1[0];
-            xr.ir1Erstsz = ir1[2];
-            xr.ir1ErdpLo = ir1[6];
-            if ((usbcmd & 1u) && !(usbsts & 1u)) sampleTransferEventRing(ir1, xr);
-        }
-        if (gHostNub) gHostNub->snapshotInterrupts(xr.irqDelivered, xr.irqEnabledMask);
-        xr.secondaryKicks = gSecondaryKicks;
-        MmioRegion gbl = {}, scratch = {}, smmu = {};
-        if (mapMmio(gbl, kDwc3GlobalBase, 0x1000)) {
-            xr.dwcGsbus0 = gbl.va[0x100 / 4];
-            xr.dwcGsbus1 = gbl.va[0x104 / 4];
-            dwcGctl = gbl.va[0x110 / 4];
-            dwcGsts = gbl.va[0x118 / 4];
-            dwcGusb2 = gbl.va[0x200 / 4];
-            xr.dwcGusb3 = gbl.va[0x2c0 / 4];
-            dwcGuctl = gbl.va[0x12c / 4];
-            dwcGuctl1 = gbl.va[0x11c / 4];
-            dwcGfladj = gbl.va[0x630 / 4];
-            xr.dwcGdbgfifo = gbl.va[0x160 / 4];
-            xr.dwcGdbgltssm = gbl.va[0x164 / 4];
-            xr.dwcGdbglsp = gbl.va[0x168 / 4];
-            unmapMmio(gbl);
-        }
-        if (mapMmio(scratch, kQscratchBase & ~0xfffULL, 0x1000)) {
-            volatile uint32_t *qs = scratch.va + ((kQscratchBase & 0xfffULL) / 4);
-            qsGen = qs[0x8 / 4];
-            qsHs = qs[0x10 / 4];
-            unmapMmio(scratch);
-        }
-        if (gSmmuBank != 0xffffffffu && mapMmio(smmu, kSmmuBase, kSmmuBytes)) {
-            const uint32_t idr1 = smmu.va[0x24 / 4];
-            const unsigned pages = 1u << (((idr1 >> 28) & 7u) + 1u);
-            volatile uint32_t *cb = smmu.va + (pages + gSmmuBank) * 1024u;
-            smmuSctlr = cb[kCbSctlr / 4];
-            smmuFsr = cb[kCbFsr / 4];
-            smmuFarLo = cb[0x60 / 4];
-            unmapMmio(smmu);
-        }
+        if (gHostNub) gHostNub->snapshotInterrupts(irqDelivered, irqEnabledMask);
 
         OSDictionary *match = IOService::serviceMatching("IOUSBHostDevice");
         OSIterator *it = match ? IOService::getMatchingServices(match) : nullptr;
@@ -1064,11 +876,22 @@ static void updateHostTelemetry()
     }
     if (gStatusSvc) {
         gStatusSvc->publishState(static_cast<int>(gOtgMode), gRoleApplied, gOtgStage,
-                                 gLastUcsiStatus, usbcmd, usbsts, p1, p2, hcs1, devCount, lastVidPid,
-                                 mf1, mf2, smmuFsr, smmuFarLo, smmuSctlr,
-                                 dwcGctl, dwcGsts, dwcGusb2, dwcGuctl, dwcGuctl1, dwcGfladj, qsGen, qsHs,
-                                 capLen, portpmsc1, slot1EpStates,
-                                 ep3Dw0, ep3Dw1, ep3DeqLo, ep3TrbCtrl, ep3LinkLo, ep3NextCtrl, ep2Dw0, ep2TrbCtrl, xr);
+                                 gLastUcsiStatus, usbcmd, usbsts, p1, p2, devCount, lastVidPid,
+                                 irqDelivered, irqEnabledMask);
+    }
+}
+
+static void secondaryIrqWorker(void *, wait_result_t)
+{
+    for (;;) {
+        const bool connected = Tb710fuUsbHostNub::pollSecondary();
+        if (connected) {
+            // 1 ms cadence while a USB peripheral is attached: ~0.01% CPU, <= 1 ms mouse latency
+            // and 0 ms back-to-back chaining via setSourceEnabled() for U-disk Bulk transfers.
+            IOSleep(1);
+        } else {
+            IOSleep(50);
+        }
     }
 }
 
@@ -1118,6 +941,10 @@ static void enterHostMode()
     if (!gXhciRegs.va) {
         mapMmio(gXhciRegs, kDwc3Base, 0x4000);
     }
+    if (!gGicDist.va) {
+        mapMmio(gGicDist, kGicDistributor, 0x1000);
+    }
+    const uint32_t capLen = gXhciRegs.va ? (gXhciRegs.va[0] & 0xffu) : 0u;
     const uint32_t runtimeOffset = gXhciRegs.va ? (gXhciRegs.va[0x18 / 4] & ~0x1fu) : 0u;
     if (gXhciRegs.va) gXhciDboff = gXhciRegs.va[0x14 / 4] & ~3u;
 
@@ -1129,14 +956,16 @@ static void enterHostMode()
     OSData *zero = OSData::withBytes("\0\0\0\0", 4);
     bool started = false;
 
-    if (runtimeOffset && runtimeOffset <= 0x4000u - 0x20u * (kXhciIrCount + 1u) &&
+    if (capLen >= 0x20u && capLen <= 0x200u &&
+        runtimeOffset && runtimeOffset <= 0x4000u - 0x20u * (kXhciIrCount + 1u) &&
         nub && nub->init() && ranges && zero) {
         nub->setDeviceMemory(ranges);
         nub->setName("usb-host0");
         nub->setProperty("bus-number", zero);
         if (nub->attach(IOService::getPlatform())) {
             nub->registerService();
-            Tb710fuUsbHostNub::route(nub, gXhciRegs.va + runtimeOffset / 4u);
+            Tb710fuUsbHostNub::route(nub, gXhciRegs.va + runtimeOffset / 4u,
+                                     gXhciRegs.va + capLen / 4u, gGicDist.va);
             IOService *host = OSDynamicCast(IOService, gXhciMeta->alloc());
             if (host && host->init() && host->attach(nub)) {
                 started = host->start(nub);
@@ -1156,8 +985,7 @@ static void enterHostMode()
 
     if (started) {
         gHostNub = nub;
-        gSecondaryKicks = 0;
-        mapMmio(gGicDist, kGicDistributor, 0x1000);
+        __atomic_store_n(&gSecondaryKicks, 0u, __ATOMIC_RELAXED);
         gOtgStage = 20;
         // Re-enable USB3 PHY suspend after xHCI start per Linux dwc3_host_init
         MmioRegion gbl = {};
@@ -1176,6 +1004,7 @@ static void enterHostMode()
             nub->terminate(kIOServiceSynchronous);
             nub->release();
         }
+        unmapMmio(gGicDist);
     }
 }
 
@@ -1211,30 +1040,18 @@ static void otgWorker(void *, wait_result_t)
 
     for (;;) {
         IOLockLock(gRoleLock);
-        uint32_t pinElapsed = 0, telemetryElapsed = 0;
+        uint32_t telemetryTicks = 0;
         while (gRoleWanted == gRoleApplied) {
             uint64_t deadline;
             const bool host = gRoleApplied == kRoleHost;
-            bool poll = false;
-            if (host && gGicDist.va) {
-                const volatile uint32_t *op = gXhciRegs.va + ((gXhciRegs.va[0] & 0xffu) / 4u);
-                poll = ((op[0x400u / 4u] | op[0x410u / 4u]) & 1u) != 0;
-            }
-            const uint32_t intervalMs = host ? (poll ? 4u : 150u) : 2000u;
+            const uint32_t intervalMs = host ? 500u : 2000u;
             clock_interval_to_deadline(intervalMs, kMillisecondScale, &deadline);
             IOLockSleepDeadline(gRoleLock, &gRoleWanted, deadline, THREAD_UNINT);
             if (gRoleWanted == gRoleApplied) {
                 IOLockUnlock(gRoleLock);
                 if (host) {
-                    if (poll && gHostNub->pendSecondary(gGicDist.va)) ++gSecondaryKicks;
-                    pinElapsed += intervalMs;
-                    telemetryElapsed += intervalMs;
-                    if (pinElapsed >= 150u) {
-                        pinElapsed = 0;
-                        pinUsbPortsOn();
-                    }
-                    if (telemetryElapsed >= 1950u) {
-                        telemetryElapsed = 0;
+                    pinUsbPortsOn();
+                    if ((++telemetryTicks % 4u) == 0u) {
                         updateHostTelemetry();
                     }
                 } else {
@@ -1345,6 +1162,10 @@ extern "C" void tb710fu_otg_start(void)
     gOtgIrqLock = IOSimpleLockAlloc();
     if (gRoleLock && gOtgIrqLock && kernel_thread_start(otgWorker, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);
+        thread_t irqTh = nullptr;
+        if (kernel_thread_start(secondaryIrqWorker, nullptr, &irqTh) == KERN_SUCCESS) {
+            thread_deallocate(irqTh);
+        }
         printf("TB710FU OTG: role manager started (mode=%u)\n", mode);
     }
 }
