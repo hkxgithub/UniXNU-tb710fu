@@ -943,10 +943,23 @@ void pointer_submit(int down, uint16_t x, uint16_t y)
     __atomic_add_fetch(&gPointerReports, 1u, __ATOMIC_RELAXED);
 }
 
+extern "C" unsigned native_legacy_vblank_hz(void) __attribute__((weak_import));
+
 uint8_t gPrevTouchIds[TB710FU_HID_TOUCH_MAX_CONTACTS];
 uint16_t gPrevTouchX[TB710FU_HID_TOUCH_MAX_CONTACTS];
 uint16_t gPrevTouchY[TB710FU_HID_TOUCH_MAX_CONTACTS];
 unsigned gPrevTouchCount = 0u;
+uint64_t gLastTouchSubmitMach = 0u;
+uint64_t gLastPointerMoveMach = 0u;
+
+inline uint64_t dynamic_touch_pace_ticks(void)
+{
+    unsigned hz = native_legacy_vblank_hz ? native_legacy_vblank_hz() : 0u;
+    if (hz < 30u || hz > 480u) hz = 120u;
+    uint64_t ticks = 0u;
+    nanoseconds_to_absolutetime(1000000000ull / hz, &ticks);
+    return ticks;
+}
 
 inline uint16_t norm_touch_coord(int32_t value, uint32_t logicalMax)
 {
@@ -1007,6 +1020,34 @@ void touch_submit(const struct tb710fu_track_point *points, int count)
     /* When no fingers are down and none just lifted, do not flood idle reports. */
     if (slot == 0u && gTouchReportSent) return;
 
+    /* Dynamically pace continuous drag HID reports to the live panel refresh rate
+     * (e.g. 60/120/144 Hz) so Catalyst/AppKit does not burn main-thread CPU on
+     * redundant sub-frame touch events, while keeping all touch-down/touch-up
+     * transitions immediate (zero tap/lift latency). */
+    bool topologyChanged = (downCount != gPrevTouchCount) || (slot != downCount);
+    if (!topologyChanged) {
+        for (unsigned i = 0u; i < downCount; ++i) {
+            bool found = false;
+            for (unsigned j = 0u; j < gPrevTouchCount; ++j) {
+                if (gPrevTouchIds[j] == nextIds[i]) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                topologyChanged = true;
+                break;
+            }
+        }
+    }
+    const uint64_t submitNow = mach_absolute_time();
+    if (!topologyChanged && downCount > 0u && gTouchReportSent && gLastTouchSubmitMach != 0u) {
+        const uint64_t paceTicks = dynamic_touch_pace_ticks();
+        if (submitNow >= gLastTouchSubmitMach && (submitNow - gLastTouchSubmitMach) < paceTicks) {
+            return;
+        }
+    }
+
     length = tb710fu_hid_touch_report(contacts, slot, report, sizeof(report));
     if (length == 0u) return;
     if (gTouchReportSent && memcmp(report, gLastTouch, length) == 0) return;
@@ -1025,6 +1066,7 @@ void touch_submit(const struct tb710fu_track_point *points, int count)
         gPrevTouchY[j] = nextY[j];
     }
     if (downCount) __atomic_add_fetch(&gTouchActiveReports, 1u, __ATOMIC_RELAXED);
+    gLastTouchSubmitMach = submitNow;
     memcpy(gLastTouch, report, length);
     gTouchReportSent = true;
 }
@@ -1158,9 +1200,15 @@ void touch_loop(void)
                 const uint16_t py = (uint16_t)(((uint32_t)rawPoints[slot].y * TB710FU_HID_POINTER_MAX) /
                                                TB710FU_HID_TOUCH_LOGICAL_Y);
                 if (px != pointerX || py != pointerY) {
-                    pointerX = px;
-                    pointerY = py;
-                    pointer_submit(1, pointerX, pointerY);
+                    const uint64_t pNow = mach_absolute_time();
+                    const uint64_t pPace = dynamic_touch_pace_ticks();
+                    if (gLastPointerMoveMach == 0u || pNow < gLastPointerMoveMach ||
+                        (pNow - gLastPointerMoveMach) >= pPace) {
+                        pointerX = px;
+                        pointerY = py;
+                        pointer_submit(1, pointerX, pointerY);
+                        gLastPointerMoveMach = pNow;
+                    }
                 }
             }
         } else if (clampedCount > 0 && gPointerDevice && gPointerVtableReady && gPointerReport) {
@@ -1192,7 +1240,7 @@ void touch_loop(void)
         const uint64_t now = mach_absolute_time();
         if (count > 0) {
             lastContact = now;
-            IOSleep(1);
+            IOSleep(2);
         } else {
             // A following tap can arrive before the next display frame. Return to the
             // ordinary idle poll after the gesture burst ends.

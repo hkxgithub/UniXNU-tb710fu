@@ -532,17 +532,18 @@ void governorThread(void *, wait_result_t) {
 
         uint64_t maxPBusy = 0;
         const int gpuTemp = tb710fu_a750_temp_deci_c();
-        // Thermal-aware CPU power cap calibrated to SM8650 (OnePlus powerhint/post_boot):
-        // trim the >1.0 V 3.3 GHz X4 turbo tail at >= 78C (keeping X4 at ~2.96 GHz and
-        // A720s at ~2.75 GHz) so 6-core CPU never starves GPU at 84C steady-state.
+        // High-performance SM8650 thermal envelope: keep full 3.30 GHz X4 + 2.96 GHz A720
+        // uncapped below 88C so 120+ Hz gaming never gets single-thread throttled (previous
+        // 72/78C Android-60Hz caps cut X4 to 2.17 GHz & A720-hi to 1.92 GHz at 79C, pushing
+        // MC frame interval from ~7ms to 10+ms). Protect silicon smoothly at 88C / 92C.
         static constexpr uint32_t kWarmCapKHz[kDomains] = {
-            2016000u, 2745600u, 2956800u, 2745600u
+            1900800u, 2649600u, 2956800u, 2649600u
         };
         static constexpr uint32_t kHotCapKHz[kDomains] = {
-            1900800u, 2476800u, 2649600u, 2553600u
+            1689600u, 2323200u, 2553600u, 2323200u
         };
-        const uint32_t *thermalCapKHz = (gpuTemp >= 860) ? kHotCapKHz
-                                                         : ((gpuTemp >= 780) ? kWarmCapKHz : nullptr);
+        const uint32_t *thermalCapKHz = (gpuTemp >= 920) ? kHotCapKHz
+                                                         : ((gpuTemp >= 880) ? kWarmCapKHz : nullptr);
         const unsigned downHold = (!framing && !fastPoll) ? 3u : (highFps ? 5u : (fastPoll ? 5u : 4u));
         IOLockLock(gLock);
         for (unsigned d = 0; d < kDomains; ++d) {
@@ -567,18 +568,19 @@ void governorThread(void *, wait_result_t) {
             mhzNs[d] += static_cast<uint64_t>(l.khz[cur[d]] / 1000u) * ns;
             busyNs[d] += busy[d] * ns;
             unsigned want = l.count - 1;
-            const uint64_t topBusy = highFps ? 760u : 720u;
+            const uint64_t topBusy = highFps ? 650u : 720u;
             if (busy[d] < topBusy) {
-                const uint64_t utilMul = highFps ? 132u : 135u;
+                const uint64_t utilMul = highFps ? 145u : 135u;
                 const uint64_t need = static_cast<uint64_t>(l.khz[cur[d]]) * busy[d] * utilMul / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
             if (highFps) {
-                // SM8650 low-voltage efficiency knee across all 4 clusters (A520 at
-                // 1344 MHz matching SM8650 hispeed_freq) for crisp 120 Hz UI animations.
+                // High-FPS floor: hold SM8650 active gaming knee across all 4 clusters
+                // (d0=1459, d1=1920, d2=2170, d3=1920 MHz) so active 120+ Hz frames never
+                // dip into low-clock ramp latency between vsyncs or during UI interactions.
                 static constexpr uint32_t kInteractiveFloorKHz[kDomains] = {
-                    1344000u, 1651200u, 1958400u, 2035200u
+                    1459200u, 1920000u, 2169600u, 1920000u
                 };
                 while (want + 1 < l.count && l.khz[want] < kInteractiveFloorKHz[d]) {
                     ++want;
@@ -685,8 +687,8 @@ void governorThread(void *, wait_result_t) {
                 } else if (!framing && !sustained) {
                     wantL3 = ceilL3;
                 }
-                if (gpuTemp >= 850) {
-                    const unsigned thermL3 = (gL3Levels.count - 1) * 88u / 100u;
+                if (gpuTemp >= 900) {
+                    const unsigned thermL3 = (gL3Levels.count - 1) * 90u / 100u;
                     if (wantL3 > thermL3) wantL3 = thermL3;
                 }
                 if (wantL3 > curL3) {
@@ -751,7 +753,7 @@ void governorThread(void *, wait_result_t) {
                     const unsigned floorDdr = (maxPBusy >= 120u) ? kTopCeilDdr : 4u;
                     if (wantDdr < floorDdr) wantDdr = floorDdr;
                 }
-                if (gpuTemp >= 860 && wantDdr > 8u) {
+                if (gpuTemp >= 910 && wantDdr > 8u) {
                     wantDdr = 8u;
                 }
                 // Never leave a framing window on a reduced tier: if the previous
@@ -826,7 +828,7 @@ extern "C" void tb710fu_cpufreq_start(void) {
 
 extern "C" void tb710fu_cpufreq_report(void) {
     const int gpuTemp = tb710fu_a750_temp_deci_c();
-    const unsigned tcap = (gpuTemp >= 860) ? 2u : ((gpuTemp >= 780) ? 1u : 0u);
+    const unsigned tcap = (gpuTemp >= 920) ? 2u : ((gpuTemp >= 880) ? 1u : 0u);
     printf("TB710FU cpufreq: mode=%u stage=%u frame=%ums/%u%% tcap=%u d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) d3=%uMHz(%u%%) L3=%uMHz ddr=%u(lvl=%u ok=%u fail=%u)\n",
            gMode, gStage, gFrameMs, gFramePct, tcap,
            gDomain[0].votedKHz / 1000u, gCurBusyPm[0] / 10u,

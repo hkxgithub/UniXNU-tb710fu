@@ -1794,10 +1794,10 @@ void dcvsWorker(void *, wait_result_t)
         prevTime = now;
         const bool ok = ns && ns <= 1000000000ull && busyNs <= ns + 1000000ull &&
                         readGpuTemperature(thermal->getVirtualAddress(), temp);
-        constexpr int kSoftTemp = 820; /* 82.0C: start smooth frequency taper */
-        constexpr int kCoolTemp = 900; /* 90.0C: thermal cool cap (5C below 95C hw trip) */
-        constexpr int kHardCoolTemp = 925; /* 92.5C: emergency 231 MHz floor */
-        constexpr int kResumeTemp = 840; /* 84.0C: exit thermal cool */
+        constexpr int kSoftTemp = 840; /* 84.0C: start smooth frequency taper */
+        constexpr int kCoolTemp = 910; /* 91.0C: thermal cool cap (4C below 95C hw trip) */
+        constexpr int kHardCoolTemp = 935; /* 93.5C: emergency 231 MHz floor */
+        constexpr int kResumeTemp = 860; /* 86.0C: exit thermal cool */
         if (!ok || temp >= kCoolTemp) cooling = true;
         else if (temp <= kResumeTemp) cooling = false;
 
@@ -1892,7 +1892,7 @@ void dcvsWorker(void *, wait_result_t)
         if (!cooling && extended && ok && temp > kSoftTemp) {
             const unsigned span = static_cast<unsigned>(kCoolTemp - kSoftTemp);
             const unsigned headroom = (temp < kCoolTemp) ? static_cast<unsigned>(kCoolTemp - temp) : 0u;
-            const unsigned limit = 6u + (ceiling - 6u) * headroom / span;
+            const unsigned limit = 6u + (ceiling - 6u) * headroom / span; /* floor 578 MHz */
             if (target > limit) target = limit;
         }
         if (target != level) {

@@ -1,0 +1,17 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -16134,9 +16134,11 @@
+         memset(&fn->_fsPrefetch, 0, sizeof(fn->_fsPrefetch));
+         // Always populate ij_write_disable & end_of_quad even when num_sampler_prefetch == 0
+         // (Mesa tu_shader.cc:2347; QuartzCore fixed_frag_lph_cph sets eoq=1 with count=0, #337).
+-        // #354 #5: Check the reflected prefetch_bary_type slot (not hardcoded slot 0).
+-        const uint32_t pb = (r.prefetch_bary_type < 7u) ? r.prefetch_bary_type : 0u;
+-        fn->_fsPrefetch.ij_write_disable = (r.fs_ij_regid[pb] == NM_AIR_INVALID_REGID) ? 1u : 0u;
++        // Match Mesa Turnip tu_shader.cc:2345: IJ_WRITE_DISABLE gates writing IJ_PERSP_PIXEL
++        // (slot 0) into GPRs. When a shader uses centroid prefetch (prefetch_bary_type=2) while
++        // the body interpolates varyings via IJ_PERSP_PIXEL (r.fs_ij_regid[0] valid, [2] invalid),
++        // checking slot [pb] wrongly sets IJ_WRITE_DISABLE=1 and leaves r0.x uninitialized!
++        fn->_fsPrefetch.ij_write_disable = (r.fs_ij_regid[0] == NM_AIR_INVALID_REGID) ? 1u : 0u;
+         fn->_fsPrefetch.end_of_quad = r.prefetch_end_of_quad ? 1u : 0u;
+         if (r.num_sampler_prefetch > 0) {
+             const uint32_t cnt = (r.num_sampler_prefetch <= 4u) ? r.num_sampler_prefetch : 4u;

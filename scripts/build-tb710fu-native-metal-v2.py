@@ -42,6 +42,8 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0002-vfd-convert-int-vertex-attr-to-float-stage-in.patch",
     "patches/native-metal/0003-a750-use-late-z-for-fs-kill-draws.patch",
     "patches/native-metal/0004-universal-high-refresh-rate-displaylink-unlock.patch",
+    "patches/native-metal/0005-a750-route-linear-color-passes-to-sysmem.patch",
+    "patches/native-metal/0006-a750-fix-fs-prefetch-ij-write-disable.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (

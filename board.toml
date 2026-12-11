@@ -149,6 +149,7 @@ kernel_args = [
   "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd",
   "no-lc=1",
   "timebase-hz=24000000",
+  "timebase-user=1",
   "kern.maxvnodes=65536",
   "sched_preemption_disable_debug_mode=0",
   "interrupt-masked-debug-mode=0",

@@ -1,6 +1,6 @@
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -37038,6 +37038,141 @@
+@@ -37038,6 +37038,398 @@
      return deviceCls;
  }
  
@@ -37,10 +37,82 @@
 +    return maxFps;
 +}
 +
++static double nm_v2_media_time(void) {
++    static double (*sCACurrentMediaTime)(void) = nullptr;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        sCACurrentMediaTime = (double (*)(void))dlsym(RTLD_DEFAULT, "CACurrentMediaTime");
++    });
++    if (sCACurrentMediaTime) return sCACurrentMediaTime();
++    return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
++}
++
++static BOOL nm_v2_is_app_render_target(id target) {
++    if (!target) return NO;
++    const char *name = object_getClassName(target);
++    if (!name || name[0] == '\0') return NO;
++    // Never hijack UIKit / QuartzCore / AppKit / WebKit internal display links.
++    static const char *const kSkipPrefixes[] = {
++        "_UI", "UI", "_CA", "CA", "_NS", "NS", "FBS", "BK", "Web", "WK", "AX"
++    };
++    for (size_t i = 0; i < sizeof(kSkipPrefixes) / sizeof(kSkipPrefixes[0]); ++i) {
++        const size_t len = strlen(kSkipPrefixes[i]);
++        if (strncmp(name, kSkipPrefixes[i], len) == 0) {
++            return NO;
++        }
++    }
++    return YES;
++}
++
 +static IMP sNMV2OrigDLCreate = nullptr;
++static IMP sNMV2OrigUIScreenDLCreate = nullptr;
 +static IMP sNMV2OrigDLSetInterval = nullptr;
 +static IMP sNMV2OrigDLSetPrefFps = nullptr;
 +static IMP sNMV2OrigDLSetPrefRange = nullptr;
++static IMP sNMV2OrigDLAddToRunLoop = nullptr;
++static IMP sNMV2OrigDLSetPaused = nullptr;
++static IMP sNMV2OrigDLInvalidate = nullptr;
++static IMP sNMV2OrigDLTimestamp = nullptr;
++static IMP sNMV2OrigDLTargetTimestamp = nullptr;
++static IMP sNMV2OrigDLDuration = nullptr;
++static IMP sNMV2OrigMetalNextDrawable = nullptr;
++static BOOL sNMV2UnlockVsync = NO;
++static double sNMV2UnlockInterval = 1.0 / 240.0;
++static char kNMV2UncappedDLKey = 0;
++
++@interface NMV2UncappedDLDriver : NSObject {
++@public
++    id displayLink;
++    id target;
++    SEL selector;
++    BOOL paused;
++    BOOL invalidated;
++    BOOL inCallback;
++    double lastTimestamp;
++    double interval;
++    CFRunLoopTimerRef timer;
++}
++@end
++
++@implementation NMV2UncappedDLDriver
++- (void)dealloc {
++    if (timer) {
++        CFRunLoopTimerInvalidate(timer);
++        CFRelease(timer);
++        timer = NULL;
++    }
++    displayLink = nil;
++    target = nil;
++}
++@end
++
++static id nm_v2_swiz_metal_next_drawable(id self, SEL _cmd) {
++    SEL setSyncSel = sel_registerName("setDisplaySyncEnabled:");
++    if ([self respondsToSelector:setSyncSel]) {
++        ((void (*)(id, SEL, BOOL))objc_msgSend)(self, setSyncSel, NO);
++    }
++    return ((id (*)(id, SEL))sNMV2OrigMetalNextDrawable)(self, _cmd);
++}
 +
 +static void nm_v2_unlock_display_link(id dl) {
 +    if (!dl) return;
@@ -61,10 +133,137 @@
 +    }
 +}
 +
++static void nm_v2_attach_uncapped_driver(id dl, id target, SEL selector) {
++    if (!sNMV2UnlockVsync || !dl || !target || !selector) return;
++    if (!nm_v2_is_app_render_target(target)) return;
++    if (objc_getAssociatedObject(dl, &kNMV2UncappedDLKey)) return;
++    NMV2UncappedDLDriver *drv = [[NMV2UncappedDLDriver alloc] init];
++    drv->target = target;
++    drv->selector = selector;
++    drv->paused = NO;
++    drv->invalidated = NO;
++    drv->inCallback = NO;
++    drv->lastTimestamp = nm_v2_media_time();
++    drv->interval = sNMV2UnlockInterval;
++    drv->timer = NULL;
++    objc_setAssociatedObject(dl, &kNMV2UncappedDLKey, drv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
 +static id nm_v2_swiz_dl_create(id self, SEL _cmd, id target, SEL selector) {
 +    id dl = ((id (*)(id, SEL, id, SEL))sNMV2OrigDLCreate)(self, _cmd, target, selector);
 +    nm_v2_unlock_display_link(dl);
++    nm_v2_attach_uncapped_driver(dl, target, selector);
 +    return dl;
++}
++
++static id nm_v2_swiz_uiscreen_dl_create(id self, SEL _cmd, id target, SEL selector) {
++    id dl = ((id (*)(id, SEL, id, SEL))sNMV2OrigUIScreenDLCreate)(self, _cmd, target, selector);
++    nm_v2_unlock_display_link(dl);
++    nm_v2_attach_uncapped_driver(dl, target, selector);
++    return dl;
++}
++
++static double nm_v2_swiz_dl_timestamp(id self, SEL _cmd) {
++    if (sNMV2UnlockVsync) {
++        NMV2UncappedDLDriver *drv =
++            (NMV2UncappedDLDriver *)objc_getAssociatedObject(self, &kNMV2UncappedDLKey);
++        if (drv) return drv->lastTimestamp > 0.0 ? drv->lastTimestamp : nm_v2_media_time();
++    }
++    return ((double (*)(id, SEL))sNMV2OrigDLTimestamp)(self, _cmd);
++}
++
++static double nm_v2_swiz_dl_target_timestamp(id self, SEL _cmd) {
++    if (sNMV2UnlockVsync) {
++        NMV2UncappedDLDriver *drv =
++            (NMV2UncappedDLDriver *)objc_getAssociatedObject(self, &kNMV2UncappedDLKey);
++        if (drv) {
++            const double ts = drv->lastTimestamp > 0.0 ? drv->lastTimestamp : nm_v2_media_time();
++            return ts + drv->interval;
++        }
++    }
++    return ((double (*)(id, SEL))sNMV2OrigDLTargetTimestamp)(self, _cmd);
++}
++
++static double nm_v2_swiz_dl_duration(id self, SEL _cmd) {
++    if (sNMV2UnlockVsync) {
++        NMV2UncappedDLDriver *drv =
++            (NMV2UncappedDLDriver *)objc_getAssociatedObject(self, &kNMV2UncappedDLKey);
++        if (drv) return drv->interval;
++    }
++    return ((double (*)(id, SEL))sNMV2OrigDLDuration)(self, _cmd);
++}
++
++static void nm_v2_swiz_dl_add_to_runloop(id self, SEL _cmd, NSRunLoop *runLoop, NSRunLoopMode mode) {
++    if (sNMV2UnlockVsync) {
++        NMV2UncappedDLDriver *drv =
++            (NMV2UncappedDLDriver *)objc_getAssociatedObject(self, &kNMV2UncappedDLKey);
++        if (drv && !drv->invalidated && runLoop) {
++            CFRunLoopRef cfRL = [runLoop getCFRunLoop];
++            if (cfRL) {
++                if (!drv->timer) {
++                    drv->displayLink = self;
++                    NMV2UncappedDLDriver *strongDrv = drv;
++                    drv->timer = CFRunLoopTimerCreateWithHandler(
++                        kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + drv->interval, drv->interval, 0, 0,
++                        ^(CFRunLoopTimerRef /*t*/) {
++                            if (!strongDrv || strongDrv->invalidated || strongDrv->paused ||
++                                strongDrv->inCallback || !strongDrv->target || !strongDrv->displayLink) {
++                                return;
++                            }
++                            strongDrv->inCallback = YES;
++                            strongDrv->lastTimestamp = nm_v2_media_time();
++                            @autoreleasepool {
++                                ((void (*)(id, SEL, id))objc_msgSend)(
++                                    strongDrv->target, strongDrv->selector, strongDrv->displayLink);
++                            }
++                            strongDrv->inCallback = NO;
++                        });
++                }
++                if (drv->timer) {
++                    CFRunLoopAddTimer(cfRL, drv->timer, (__bridge CFRunLoopMode)mode);
++                    if (sNMV2OrigDLSetPaused) {
++                        ((void (*)(id, SEL, BOOL))sNMV2OrigDLSetPaused)(
++                            self, sel_registerName("setPaused:"), YES);
++                    }
++                    return;
++                }
++            }
++        }
++    }
++    ((void (*)(id, SEL, NSRunLoop *, NSRunLoopMode))sNMV2OrigDLAddToRunLoop)(
++        self, _cmd, runLoop, mode);
++}
++
++static void nm_v2_swiz_dl_set_paused(id self, SEL _cmd, BOOL paused) {
++    if (sNMV2UnlockVsync) {
++        NMV2UncappedDLDriver *drv =
++            (NMV2UncappedDLDriver *)objc_getAssociatedObject(self, &kNMV2UncappedDLKey);
++        if (drv) {
++            drv->paused = paused;
++            ((void (*)(id, SEL, BOOL))sNMV2OrigDLSetPaused)(self, _cmd, YES);
++            return;
++        }
++    }
++    ((void (*)(id, SEL, BOOL))sNMV2OrigDLSetPaused)(self, _cmd, paused);
++}
++
++static void nm_v2_swiz_dl_invalidate(id self, SEL _cmd) {
++    if (sNMV2UnlockVsync) {
++        NMV2UncappedDLDriver *drv =
++            (NMV2UncappedDLDriver *)objc_getAssociatedObject(self, &kNMV2UncappedDLKey);
++        if (drv) {
++            drv->invalidated = YES;
++            if (drv->timer) {
++                CFRunLoopTimerInvalidate(drv->timer);
++                CFRelease(drv->timer);
++                drv->timer = NULL;
++            }
++            drv->target = nil;
++            drv->displayLink = nil;
++            objc_setAssociatedObject(self, &kNMV2UncappedDLKey, nil, OBJC_ASSOCIATION_ASSIGN);
++        }
++    }
++    ((void (*)(id, SEL))sNMV2OrigDLInvalidate)(self, _cmd);
 +}
 +
 +static void nm_v2_swiz_dl_set_interval(id self, SEL _cmd, NSInteger interval) {
@@ -136,13 +335,71 @@
 +            sNMV2OrigDLCreate = method_getImplementation(mCreate);
 +            method_setImplementation(mCreate, (IMP)nm_v2_swiz_dl_create);
 +        }
++        Class uiScreenCls = objc_getClass("UIScreen");
++        Method mUICreate = uiScreenCls
++            ? class_getInstanceMethod(uiScreenCls, sel_registerName("displayLinkWithTarget:selector:"))
++            : nullptr;
++        if (mUICreate) {
++            sNMV2OrigUIScreenDLCreate = method_getImplementation(mUICreate);
++            method_setImplementation(mUICreate, (IMP)nm_v2_swiz_uiscreen_dl_create);
++        }
++        const char *unlockVsync = getenv("NATIVE_METAL_UNLOCK_VSYNC");
++        if (unlockVsync && unlockVsync[0] != '\0' && unlockVsync[0] != '0') {
++            sNMV2UnlockVsync = YES;
++            const int reqFps = atoi(unlockVsync);
++            const double targetFps = (reqFps >= 60 && reqFps <= 1000) ? (double)reqFps : 240.0;
++            sNMV2UnlockInterval = 1.0 / targetFps;
++            Method mAdd = class_getInstanceMethod(dlCls, sel_registerName("addToRunLoop:forMode:"));
++            if (mAdd) {
++                sNMV2OrigDLAddToRunLoop = method_getImplementation(mAdd);
++                method_setImplementation(mAdd, (IMP)nm_v2_swiz_dl_add_to_runloop);
++            }
++            Method mPaused = class_getInstanceMethod(dlCls, sel_registerName("setPaused:"));
++            if (mPaused) {
++                sNMV2OrigDLSetPaused = method_getImplementation(mPaused);
++                method_setImplementation(mPaused, (IMP)nm_v2_swiz_dl_set_paused);
++            }
++            Method mInv = class_getInstanceMethod(dlCls, sel_registerName("invalidate"));
++            if (mInv) {
++                sNMV2OrigDLInvalidate = method_getImplementation(mInv);
++                method_setImplementation(mInv, (IMP)nm_v2_swiz_dl_invalidate);
++            }
++            Method mTs = class_getInstanceMethod(dlCls, sel_registerName("timestamp"));
++            if (mTs) {
++                sNMV2OrigDLTimestamp = method_getImplementation(mTs);
++                method_setImplementation(mTs, (IMP)nm_v2_swiz_dl_timestamp);
++            }
++            Method mTargetTs = class_getInstanceMethod(dlCls, sel_registerName("targetTimestamp"));
++            if (mTargetTs) {
++                sNMV2OrigDLTargetTimestamp = method_getImplementation(mTargetTs);
++                method_setImplementation(mTargetTs, (IMP)nm_v2_swiz_dl_target_timestamp);
++            }
++            Method mDur = class_getInstanceMethod(dlCls, sel_registerName("duration"));
++            if (mDur) {
++                sNMV2OrigDLDuration = method_getImplementation(mDur);
++                method_setImplementation(mDur, (IMP)nm_v2_swiz_dl_duration);
++            }
++            Class mlCls = objc_getClass("CAMetalLayer");
++            Method mNext = mlCls ? class_getInstanceMethod(mlCls, sel_registerName("nextDrawable")) : nullptr;
++            if (mNext) {
++                sNMV2OrigMetalNextDrawable = method_getImplementation(mNext);
++                method_setImplementation(mNext, (IMP)nm_v2_swiz_metal_next_drawable);
++            }
++            fprintf(stderr, "[NM-V2] high-fps unlock: unlockVsync=%.0fHz dl=%d uiscreen=%d ml=%d\n",
++                    targetFps, mCreate != nullptr, mUICreate != nullptr, mNext != nullptr);
++        }
 +    });
++}
++
++__attribute__((constructor))
++static void nm_v2_high_fps_unlock_ctor(void) {
++    nm_v2_install_high_fps_unlock_once();
 +}
 +
  @implementation NativeAdrenoMetalDevice
  
  - (instancetype)initWithAcceleratorPort:(io_service_t)port {
-@@ -37071,6 +37206,7 @@
+@@ -37071,6 +37460,7 @@
      objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
      nm_v2_fill_base_limits(deviceObj);
