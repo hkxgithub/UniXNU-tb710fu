@@ -390,18 +390,6 @@ static unsigned long tb710fu_xhci_defaultPowerState(const void *)
     return 3ul;
 }
 
-// Slot 418: regRead32(uint64_t base, uint32_t offset)
-// Clamp HCSPARAMS1.MaxIntrs (bits 18:8) to 1 so AppleUSBXHCI routes ALL
-// transfer events (EP0, Bulk, Interrupt, Isoch) to Interrupter 0 (single SPI 165).
-static uint32_t tb710fu_xhci_regRead32(void *, uint64_t base, uint32_t offset)
-{
-    const uint32_t val = *reinterpret_cast<const volatile uint32_t *>(base + offset);
-    if (offset == 0x04u && ((base & 0xfffu) == 0u) && (((val >> 8) & 0x7ffu) > 1u)) {
-        return (val & ~(0x7ffu << 8)) | (1u << 8);
-    }
-    return val;
-}
-
 // Slot 419: regRead64(uint64_t base, uint32_t offset) -> 2x32-bit low first
 static uint64_t tb710fu_xhci_regRead64(void *, uint64_t base, uint32_t offset)
 {
@@ -556,13 +544,12 @@ static bool buildXhciVtable(const OSMetaClass *appleXhciMeta)
     };
     installOverride(kSlotGetMetaClass, reinterpret_cast<void *>(&tb710fu_xhci_getMetaClass));
     installOverride(kSlotDefaultPowerState, reinterpret_cast<void *>(&tb710fu_xhci_defaultPowerState));
-    installOverride(418u, reinterpret_cast<void *>(&tb710fu_xhci_regRead32));
     installOverride(kSlotRegRead64, reinterpret_cast<void *>(&tb710fu_xhci_regRead64));
     installOverride(420u, reinterpret_cast<void *>(&tb710fu_xhci_regWrite32));
     installOverride(kSlotRegWrite64, reinterpret_cast<void *>(&tb710fu_xhci_regWrite64));
 
     gXhciVtableReady = true;
-    printf("TB710FU OTG: cloned AppleUSBXHCI vtable (427 slots verified, 6 overrides installed)\n");
+    printf("TB710FU OTG: cloned AppleUSBXHCI vtable (427 slots verified, 5 overrides installed)\n");
     return true;
 }
 
