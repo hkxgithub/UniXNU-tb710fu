@@ -195,8 +195,8 @@ def relocate_text_rodata(obj_path):
             nsects = struct.unpack_from('<I', data, off + 64)[0]
             for i in range(nsects):
                 s = off + 72 + i * 80
-                sect = data[s:s + 16].rstrip(b'\0')
-                seg = data[s + 16:s + 32].rstrip(b'\0')
+                sect = bytes(data[s:s + 16]).rstrip(b'\0')
+                seg = bytes(data[s + 16:s + 32]).rstrip(b'\0')
                 if seg == b'__TEXT' and sect in rename_map:
                     new_sect = rename_map[sect].ljust(16, b'\0')
                     data[s:s + 16] = new_sect

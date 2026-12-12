@@ -18,7 +18,6 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
-#include <libkern/c++/OSSharedPtr.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
@@ -367,7 +366,7 @@ struct CameraState {
     uint32_t ldoAddr[kLdoCount]{};
     Window   gcc, camcc, cpas, cci0, csiphy1, csiphy4, ifeLite0, rsc, smmu;
     Window   gpio[8];                // 113,114,115,116,104,7,101,82
-    OSSharedPtr<IOBufferMemoryDescriptor> dmaDesc[2];
+    IOBufferMemoryDescriptor *dmaDesc[2]{};
     uint8_t *dmaVa[2]{};
     uint64_t dmaPa[2]{};
     uint32_t dmaSlotSize = 0;
@@ -611,7 +610,7 @@ static bool allocDmaBuffer()
             desc->release();
             return false;
         }
-        gCam.dmaDesc[s] = OSSharedPtr<IOBufferMemoryDescriptor>(desc, OSNoRetain);
+        gCam.dmaDesc[s] = desc;
         gCam.dmaVa[s] = static_cast<uint8_t *>(desc->getBytesNoCopy());
         gCam.dmaPa[s] = static_cast<uint64_t>(pa);
     }

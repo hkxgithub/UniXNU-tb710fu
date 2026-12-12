@@ -633,7 +633,7 @@ extern "C" size_t tb710fu_sensors_report(char *dst, size_t cap)
     tb710fu_backlight_auto_get_info(&blMlux, &blTrim, &blGoal, &blCur);
     int n = snprintf(dst, cap,
         "TB710FU ALS: started=%u pack=(st=%d addon=%u bytes=%llu) smmu=0x%x%s%s\n"
-        "rpc: ch=%u stage=%d err=%d frame=%s att=%u init=%u rel=%u calls=%u opens=%u miss=%u reads=%u ref=%u%s%s\n"
+        "rpc: ch=%u stage=%d err=%d frame=%s att=%u init=%u rel=%d calls=%u opens=%u miss=%u reads=%u ref=%u%s%s\n"
         "qrtr: ch=%u hello=%u/%u rem=%u servloc=%u/%u sns=%u(%u:%u) tx=%u resp=%u ind=%u\n"
         "als: suid=%u sub=%u/%u ev=%u mlux=%d raw=0x%08x st=%u auto=%d goal=%u cur=%u trim=%d\n",
         gSens.started, int(__atomic_load_n(&gSens.packState, __ATOMIC_ACQUIRE)),
