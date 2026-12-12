@@ -39,6 +39,7 @@ void tb710fu_smc_update(bool present, bool external, int32_t voltage_mv);
 extern "C" Tb710fuPowerLink *tb710fu_power_link_acquire(const char *, uint32_t, uint32_t,
                                                         const Tb710fuPowerLinkClient *, void *) __attribute__((weak_import));
 extern "C" int tb710fu_power_link_send(Tb710fuPowerLink *, const void *, uint32_t) __attribute__((weak_import));
+extern "C" void tb710fu_otg_ucsi_update(int connected, int usb, int partner, uint32_t status) __attribute__((weak_import));
 
 // [0] stage (1 class up, 2 channel registered, 3 channel up, 4 published; negative: the step that failed),
 // [1] percent, [2] mV, [3] mA, [4] temperature (raw hundredths), [5] flags (bit 0 present, 1 external, 2 charging,
@@ -191,6 +192,9 @@ class Tb710fuBattery : public IOPMPowerSource {
         const bool firstStatus = !ucsi.status_valid;
         const uint32_t n = ucsi_receive(&ucsi, data, length, out);
         sendUcsi(out, n);
+        if (ucsi.status_valid && tb710fu_otg_ucsi_update) {
+            tb710fu_otg_ucsi_update(ucsi.connected, ucsi.usb, ucsi.partner, ucsi.status);
+        }
         if (ucsi.changes != changes || (firstStatus && ucsi.status_valid)) {
             tb710fu_battmgr_refresh(&bm, 0);
             pump();
