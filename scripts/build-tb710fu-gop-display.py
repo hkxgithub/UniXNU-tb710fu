@@ -538,9 +538,20 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        return kIOReturnSuccess;\n'
          '    }\n',
          '    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'
-         '        const bool validTiming=(timingID==kDisplayTimingID) || (timingID==kDisplayTimingID+1u && native_legacy_scanout_hz()>60u);\n'
+         '        const unsigned scanHz=native_legacy_scanout_hz();\n'
+         '        const unsigned curHz=scanHz?scanHz:native_legacy_vblank_hz();\n'
+         '        const bool validTiming=(timingID==kDisplayTimingID) || (timingID==kDisplayTimingID+1u) || (timingID==kDisplayTimingID+2u);\n'
          '        if(colorID!=kDisplayColorID || !validTiming){native_legacy_mode_observed(1,colorID,timingID,kIOReturnBadArgument);return kIOReturnBadArgument;}\n'
-         '        tbTargetHz=(timingID==kDisplayTimingID+1u)?60u:0u;\n'
+         '        if(timingID==kDisplayTimingID+2u) {\n'
+         '            if(curHz!=144u && tb710fu_panel_switch_hz(144u)!=0){native_legacy_mode_observed(1,colorID,timingID,kIOReturnError);return kIOReturnError;}\n'
+         '            tbTargetHz=144u;\n'
+         '        } else if(timingID==kDisplayTimingID+1u) {\n'
+         '            if(curHz!=60u && tb710fu_panel_switch_hz(60u)!=0){native_legacy_mode_observed(1,colorID,timingID,kIOReturnError);return kIOReturnError;}\n'
+         '            tbTargetHz=60u;\n'
+         '        } else {\n'
+         '            if(curHz!=120u && tb710fu_panel_switch_hz(120u)!=0){native_legacy_mode_observed(1,colorID,timingID,kIOReturnError);return kIOReturnError;}\n'
+         '            tbTargetHz=120u;\n'
+         '        }\n'
          '        tbVsyncDiv=0;\n'
          '        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
          '        setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);\n'
@@ -551,7 +562,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '    IOReturn getDigitalModeBlock(task_t,uint32_t block,uint32_t offset,\n'
          '        const uint64_t *,uint32_t parameterCount,uint8_t *output,size_t length) const override {\n'
          '        if(block!=65)return kIOReturnUnsupported;\n'
-         '        const uint32_t curTiming=(tbTargetHz==60u)?(kDisplayTimingID+1u):kDisplayTimingID;\n'
+         '        const uint32_t curTiming=(tbTargetHz==60u)?(kDisplayTimingID+1u):((tbTargetHz==144u)?(kDisplayTimingID+2u):kDisplayTimingID);\n'
          '        uint32_t mode[11]={0,kDisplayColorID,curTiming};\n'
          '        if(offset!=0 || parameterCount!=0 || !output || length!=sizeof(mode))return kIOReturnBadArgument;\n'
          '        if(!primary || !bootMapping)return kIOReturnNotReady;\n'
@@ -635,8 +646,8 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        // span widens together with the DisplayID timing below, and the horizontal\n'
          '        // maximum is clamped to the 255 kHz the field holds.\n'
          '        edid[90]=0;edid[91]=0;edid[92]=0;edid[93]=0xfd;edid[94]=0;\n'
-         '        edid[95]=48;edid[96]=advertise120==1?120:60;edid[97]=30;\n'
-         '        edid[98]=advertise120==1?255:90;edid[99]=advertise120==1?100:48;\n'
+         '        edid[95]=48;edid[96]=advertise120==1?144:60;edid[97]=30;\n'
+         '        edid[98]=advertise120==1?255:90;edid[99]=advertise120==1?120:48;\n'
          '        edid[100]=0x00;   // default GTF\n'
          '        edid[101]=0x0a;\n'
          '        for(unsigned i=102;i<108;++i)edid[i]=0x20;\n'
@@ -650,7 +661,8 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;\n',
          '    bool publishDisplayAttributes(uint32_t width,uint32_t height) {\n'
          '        // Measured, so this follows the panel if the scanout is ever reprogrammed.\n'
-         '        unsigned hz=native_legacy_scanout_hz();if(!hz || hz>240)hz=60;\n'),
+         '        unsigned scanHz=native_legacy_scanout_hz();if(!scanHz || scanHz>240)scanHz=60;\n'
+         '        unsigned hz=(scanHz>=100u)?120u:scanHz;\n'),
         ('        uint32_t hTotal=width+160,vTotal=height+23;\n',
          '        uint32_t hTotal=width+324,vTotal=height+260;\n'),
         ('        word(4,hTotal);word(8,width);word(12,32);word(16,80);word(20,48);word(28,1);\n',
@@ -658,7 +670,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         ('        word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,hz<<16);\n',
          '        word(36,vTotal);word(40,height);word(44,2);word(48,232);word(52,26);word(56,hz<<16);\n'),
         ('        OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(1),*timingColors=OSArray::withCapacity(1);\n',
-         '        OSObject *timing60=nullptr;\n'
+         '        OSObject *timing60=nullptr,*timing144=nullptr;\n'
          '        if(hz>60u) {\n'
          '            uint8_t timingData60[80]={};\n'
          '            memcpy(timingData60,timingData,sizeof(timingData60));\n'
@@ -666,7 +678,14 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '            memcpy(timingData60+56,&hz60,4);memcpy(timingData60+68,&clk60,4);\n'
          '            timing60=native_legacy_ioav_timing(timingData60,2,4);\n'
          '        }\n'
-         '        OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(2),*preferredTimings=OSArray::withCapacity(1),*timingColors=OSArray::withCapacity(1);\n'),
+         '        if(scanHz>=100u) {\n'
+         '            uint8_t timingData144[80]={};\n'
+         '            memcpy(timingData144,timingData,sizeof(timingData144));\n'
+         '            const uint32_t hz144=144u<<16,clk144=(uint32_t)((uint64_t)hTotal*vTotal*144u);\n'
+         '            memcpy(timingData144+56,&hz144,4);memcpy(timingData144+68,&clk144,4);\n'
+         '            timing144=native_legacy_ioav_timing(timingData144,2,4);\n'
+         '        }\n'
+         '        OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(3),*preferredTimings=OSArray::withCapacity(1),*timingColors=OSArray::withCapacity(1);\n'),
         ('            if(!timing || !color || !attributes || !product || !chromaticity || !white || !transport || !source || !scaling ||\n'
          '               !colors || !timings || !timingColors)break;\n',
          '            if(!timing || !color || !attributes || !product || !chromaticity || !white || !transport || !source || !scaling ||\n'
@@ -675,7 +694,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '            native_legacy_ioav_timing_colors(timing,timingColors);\n'
          '            if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) || !putNumber(product,"SerialNumber",0) ||\n'
          '               !putString(product,"ProductName","UniXNU Display"))break;\n',
-         '            if(!colors->setObject(color) || !timingColors->setObject(color) || !timings->setObject(timing) || !preferredTimings->setObject(timing))break;\n'
+         '            if(!colors->setObject(color) || !timingColors->setObject(color) || !timings->setObject(timing) || !preferredTimings->setObject((scanHz==144u && timing144)?timing144:timing))break;\n'
          '            native_legacy_ioav_timing_colors(timing,timingColors);\n'
          '            if(timing60) {\n'
          '                ident(timing60,kDisplayTimingID+1u);\n'
@@ -683,10 +702,16 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '                memcpy(reinterpret_cast<uint8_t *>(timing60)+kIOAVElementScore,&score60,4);\n'
          '                if(timings->setObject(timing60))native_legacy_ioav_timing_colors(timing60,timingColors);\n'
          '            }\n'
+         '            if(timing144) {\n'
+         '                ident(timing144,kDisplayTimingID+2u);\n'
+         '                const uint32_t score144=(scanHz==144u)?1000u:950u;\n'
+         '                memcpy(reinterpret_cast<uint8_t *>(timing144)+kIOAVElementScore,&score144,4);\n'
+         '                if(timings->setObject(timing144))native_legacy_ioav_timing_colors(timing144,timingColors);\n'
+         '            }\n'
          '            if(!putString(product,"ManufacturerID","LEN") || !putNumber(product,"ProductID",0x710Fu) || !putNumber(product,"SerialNumber",0) ||\n'
          '               !putString(product,"ProductName","TB710FU"))break;\n'),
         ('        OSSafeReleaseNULL(timings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);OSSafeReleaseNULL(timing);\n',
-         '        OSSafeReleaseNULL(timings);OSSafeReleaseNULL(preferredTimings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);OSSafeReleaseNULL(timing);OSSafeReleaseNULL(timing60);\n'),
+         '        OSSafeReleaseNULL(timings);OSSafeReleaseNULL(preferredTimings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);OSSafeReleaseNULL(timing);OSSafeReleaseNULL(timing60);OSSafeReleaseNULL(timing144);\n'),
         # The DisplayID section carries the container ID block, and with tb710fu-edid-120hz=1 a
         # Type VII detailed timing for the panel's real 120 Hz mode. That block is where the
         # 120 Hz pixel clock fits: it is a 24-bit count of kHz rather than the base block's
@@ -705,22 +730,26 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        // each front porch is that axis\' sync polarity: positive for v and negative for\n'
          '        // h, matching the separate-sync flags of the base descriptor.\n'
          '        if(advertise120==1) {\n'
-         '            uint8_t *t=x+24;\n'
          '            const uint64_t totalPixels=(uint64_t)(width+hBlank)*(height+vBlank);\n'
-         '            const uint32_t khz=(uint32_t)((totalPixels*120u+500u)/1000u-1u);\n'
          '            unsigned aspect=8;   // undefined\n'
          '            if((uint64_t)width*10u==(uint64_t)height*16u)aspect=5;        // 16:10\n'
          '            else if((uint64_t)width*9u==(uint64_t)height*16u)aspect=4;    // 16:9\n'
          '            else if((uint64_t)width*3u==(uint64_t)height*4u)aspect=2;     // 4:3\n'
          '            else if((uint64_t)width*5u==(uint64_t)height*4u)aspect=1;     // 5:4\n'
          '            else if(width==height)aspect=0;                               // 1:1\n'
-         '            t[0]=0x22;t[1]=0;t[2]=20;\n'
-         '            t[3]=(uint8_t)khz;t[4]=(uint8_t)(khz>>8);t[5]=(uint8_t)(khz>>16);\n'
-         '            t[6]=(uint8_t)(0x80u|aspect);   // preferred 120 Hz timing (matches caihong build_pad_display.py)\n'
          '            const unsigned fields[8]={width-1u,hBlank-1u,hFront-1u,hSync-1u,\n'
          '                                      height-1u,vBlank-1u,(vFront-1u)|0x8000u,vSync-1u};\n'
-         '            for(unsigned i=0;i<8;++i){t[7+i*2]=(uint8_t)fields[i];t[8+i*2]=(uint8_t)(fields[i]>>8);}\n'
-         '            x[2]=(uint8_t)(19+23);\n'
+         '            const bool boot144=(native_legacy_vblank_hz()==144u);\n'
+         '            auto writeType7=[&](uint8_t *t,unsigned rate,bool preferred) {\n'
+         '                const uint32_t khz=(uint32_t)((totalPixels*rate+500u)/1000u-1u);\n'
+         '                t[0]=0x22;t[1]=0;t[2]=20;\n'
+         '                t[3]=(uint8_t)khz;t[4]=(uint8_t)(khz>>8);t[5]=(uint8_t)(khz>>16);\n'
+         '                t[6]=(uint8_t)((preferred?0x80u:0u)|aspect);\n'
+         '                for(unsigned i=0;i<8;++i){t[7+i*2]=(uint8_t)fields[i];t[8+i*2]=(uint8_t)(fields[i]>>8);}\n'
+         '            };\n'
+         '            writeType7(x+24,120u,!boot144);\n'
+         '            writeType7(x+47,144u,boot144);\n'
+         '            x[2]=(uint8_t)(19+23+23);\n'
          '        }\n'
          '        unsigned sum=0;for(unsigned i=1;i<5u+x[2];++i)sum+=x[i];x[5+x[2]]=(uint8_t)(0x100-(sum&0xff));\n'),
     )
@@ -734,6 +763,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          'extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);\n'
          'extern "C" uint64_t native_legacy_surface_base_offset(OSObject *);\n'
          'extern "C" unsigned native_legacy_scanout_hz(void);\n'
+         'extern "C" int tb710fu_panel_switch_hz(unsigned targetHz);\n'
          'extern "C" bool native_legacy_vblank_start(void);\n'
          'extern "C" void native_legacy_vblank_stop(void);\n'
          'extern "C" unsigned native_legacy_vblank_hz(void);\n'
@@ -791,7 +821,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        if(fixed || locked==1){words[2]=interval;words[3]=machTime;}\n'
          '        native_legacy_vsync_observed(5,hz);\n',
          '        unsigned hz=native_legacy_refresh_hz();\n'
-         '        const unsigned effHz=(tbTargetHz==60u)?60u:hz;\n'
+         '        const unsigned effHz=(tbTargetHz==60u)?60u:((tbTargetHz==144u)?144u:((tbTargetHz==120u)?120u:hz));\n'
          '        if(effHz<60 || effHz>240 || (effHz==60u && tbTargetHz!=60u))return true;\n'
          '        unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));\n'
          '        const uint64_t interval=(1ull<<32)/effHz;\n'
@@ -821,7 +851,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
         if(stamp) {
             lastVsync=stamp;
-            const bool div60=(tbTargetHz==60u && vsyncHz>=100u);
+            const bool div60=(!measured && tbTargetHz==60u && vsyncHz>=100u);
             bool deliver=true;
             if(div60){tbVsyncDiv^=1u;deliver=(tbVsyncDiv==0);}
             if(deliver) {
@@ -1099,7 +1129,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '               !putNumber(source,"IOMFBAsyncRGBCompressionSupport",0)'),
         ('setProperty("TimingElements",timings) && ',
          'setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",preferredTimings) && '
-         'setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess && '),
+         'setDigitalOutMode(kDisplayColorID,(scanHz==144u && timing144)?(kDisplayTimingID+2u):kDisplayTimingID)==kIOReturnSuccess && '),
         ('if(!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),',
          'if(!native_legacy_copy_scanout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),'),
         # The differential copy stores only the bytes that differ, straight from the source:

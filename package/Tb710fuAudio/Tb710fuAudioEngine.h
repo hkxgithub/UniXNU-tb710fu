@@ -34,7 +34,7 @@ extern "C" {
  * keeps four periods queued and refills on every completion, and Linux's ALSA front end pre-fills the
  * whole ring the same way. With one command in flight the sink had nothing to render, never consumed
  * the period, and never answered a WRITE_DATA. */
-#define TB710FU_GRAPH_DATA_DEPTH 4u
+#define TB710FU_GRAPH_DATA_DEPTH 8u
 
 typedef struct {
     int (*send)(void *context, const uint8_t *packet, uint32_t bytes);

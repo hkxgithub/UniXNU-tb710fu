@@ -41,6 +41,8 @@ extern void tb710fu_dump_procs(void)
  * port alive. */
 extern void tb710fu_gop_display_report(void)
     __attribute__((weak_import));
+extern int tb710fu_panel_switch_hz(unsigned targetHz)
+    __attribute__((weak_import));
 extern void tb710fu_gop_frame_command(const char *arg, void (*emit)(const char *, size_t))
     __attribute__((weak_import));
 /* Interactive shell verbs. They live in BootWatchdogPolicy.c, which is built
@@ -65,6 +67,8 @@ extern int tb710fu_shell_threads(const char *args)
 extern void tb710fu_ioreg_dump(const char *filter)
     __attribute__((weak_import));
 extern void tb710fu_iris_inspect_smmu(uintptr_t base, void (*log)(const char *, ...))
+    __attribute__((weak_import));
+extern unsigned tb710fu_iris33_report(char *dst, size_t size)
     __attribute__((weak_import));
 /* Display bring-up lives in the GopDisplay archive. It never runs on the poll
  * thread: the worker spawns a separate thread for it only once the host has
@@ -979,6 +983,28 @@ static void cdc_exec_pending_cmd(void)
          * Unlike ps this is four lines, so it cannot itself trip the preemption
          * disable timeout the ps dump sits next to. */
         cdc_log("TB710FU CDC: cmd=disp\n");
+        if (gRxArg[0] == '1' && gRxArg[1] == '4' && gRxArg[2] == '4' && gRxArg[3] == '\0') {
+            if (tb710fu_panel_switch_hz) {
+                int rc = tb710fu_panel_switch_hz(144u);
+                cdc_log("TB710FU SHELL: disp 144 rc=%d\n", rc);
+            } else {
+                cdc_log("TB710FU SHELL: disp switch unavailable\n");
+            }
+        } else if (gRxArg[0] == '1' && gRxArg[1] == '2' && gRxArg[2] == '0' && gRxArg[3] == '\0') {
+            if (tb710fu_panel_switch_hz) {
+                int rc = tb710fu_panel_switch_hz(120u);
+                cdc_log("TB710FU SHELL: disp 120 rc=%d\n", rc);
+            } else {
+                cdc_log("TB710FU SHELL: disp switch unavailable\n");
+            }
+        } else if (gRxArg[0] == '6' && gRxArg[1] == '0' && gRxArg[2] == '\0') {
+            if (tb710fu_panel_switch_hz) {
+                int rc = tb710fu_panel_switch_hz(60u);
+                cdc_log("TB710FU SHELL: disp 60 rc=%d\n", rc);
+            } else {
+                cdc_log("TB710FU SHELL: disp switch unavailable\n");
+            }
+        }
         if (tb710fu_gop_display_report) tb710fu_gop_display_report();
         else cdc_log("TB710FU SHELL: disp unavailable\n");
         return;
@@ -1080,6 +1106,11 @@ static void cdc_exec_pending_cmd(void)
             tb710fu_iris_inspect_smmu(gCdc.smmu, cdc_log);
         else
             cdc_log("TB710FU SHELL: iris unavailable\n");
+        if (tb710fu_iris33_report) {
+            char iris_buf[768];
+            if (tb710fu_iris33_report(iris_buf, sizeof(iris_buf)))
+                cdc_log("%s", iris_buf);
+        }
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
@@ -1771,6 +1802,9 @@ static void cdc_display_gate(void)
     }
 }
 
+static volatile uint32_t gCdcHostYield = 0;
+static volatile uint32_t gCdcHostPaused = 0;
+
 static void cdc_worker(void *argument, wait_result_t wait_result)
 {
     (void)argument;
@@ -1913,6 +1947,24 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
         uint32_t last_dsts_link = cdc_read(gCdc.dwc, 0xc70c) & ((0xfu << 18) | 7u);
         uint64_t last_events = 0;
         while (gCdc.controller.running && !gCdc.controller.failed) {
+            if (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE)) {
+                struct tb710fu_dwc3_ops saved_ops = gCdc.controller.ops;
+                tb710fu_dwc3_stop(&gCdc.controller, "host-yield");
+                __atomic_store_n(&gCdcHostPaused, 1u, __ATOMIC_RELEASE);
+                thread_wakeup((event_t)&gCdcHostPaused);
+                while (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE)) {
+                    uint64_t dl;
+                    clock_interval_to_deadline(50u, NSEC_PER_MSEC, &dl);
+                    (void)assert_wait_deadline((event_t)&gCdcHostYield, THREAD_UNINT, dl);
+                    thread_block(THREAD_CONTINUE_NULL);
+                }
+                __atomic_store_n(&gCdcHostPaused, 0u, __ATOMIC_RELEASE);
+                cdc_write(gCdc.qscratch, 0x10,
+                          cdc_read(gCdc.qscratch, 0x10) | (1u << 20) | (1u << 28));
+                (void)tb710fu_dwc3_start(&gCdc.controller, &saved_ops, (uint8_t *)gCdc.dma,
+                                         gReport.dma_physical, 0x1209, 0x0001, "TB710FUCDC001");
+                continue;
+            }
             tb710fu_dwc3_poll(&gCdc.controller);
             if (gPendingCmd) cdc_exec_pending_cmd();
             /* Queues the display thread only when the host gate above allows it. */
@@ -2069,6 +2121,42 @@ int tb710fu_cdc_owns_display(void)
     return enabled == 1 ? 1 : 0;
 }
 
+int tb710fu_cdc_hw_ready(void)
+{
+    return __atomic_load_n(&gSmmuSettled, __ATOMIC_ACQUIRE) != 0;
+}
+
+int tb710fu_cdc_smmu_info(uint32_t *slot, uint32_t *bank)
+{
+    if (!gReport.smmu_claimed) return 0;
+    if (slot) *slot = gReport.smmu_slot;
+    if (bank) *bank = gReport.smmu_bank;
+    return 1;
+}
+
+int tb710fu_cdc_yield_to_host(void)
+{
+    __atomic_store_n(&gCdcHostYield, 1u, __ATOMIC_RELEASE);
+    if (!gCdc.controller.running) {
+        __atomic_store_n(&gCdcHostPaused, 1u, __ATOMIC_RELEASE);
+        return 1;
+    }
+    for (unsigned i = 0; i < 100u; ++i) {
+        if (__atomic_load_n(&gCdcHostPaused, __ATOMIC_ACQUIRE)) return 1;
+        uint64_t dl;
+        clock_interval_to_deadline(10u, NSEC_PER_MSEC, &dl);
+        (void)assert_wait_deadline((event_t)&gCdcHostPaused, THREAD_UNINT, dl);
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+    return __atomic_load_n(&gCdcHostPaused, __ATOMIC_ACQUIRE) != 0;
+}
+
+void tb710fu_cdc_reclaim_from_host(void)
+{
+    __atomic_store_n(&gCdcHostYield, 0u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gCdcHostYield);
+}
+
 int tb710fu_cdc_smmu_settled(void)
 {
     return !tb710fu_cdc_owns_display() || __atomic_load_n(&gSmmuSettled, __ATOMIC_ACQUIRE);
@@ -2087,6 +2175,7 @@ int tb710fu_cdc_smmu_settled(void)
  */
 static int cdc_panic_channel_live(void)
 {
+    if (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE)) return 0;
     return gCdc.controller.dma != NULL && gCdc.controller.adopted &&
            gCdc.controller.ops.read32 != NULL && gCdc.controller.ops.write32 != NULL;
 }

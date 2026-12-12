@@ -95,7 +95,7 @@ def compile_command(record, source, output, includes, extra):
     if not output_seen:
         command.extend(['-o', str(output)])
     command = ['--target=' + TARGET if value.startswith('--target=') else value for value in command]
-    command += ['-Wall', '-Wextra', '-Werror', '-Wno-overriding-option', '-Wno-unused-parameter']
+    command += ['-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-overriding-option', '-Wno-unused-parameter']
     for include in includes:
         command += ['-I', str(include)]
     command += extra
@@ -202,11 +202,11 @@ def build_ath12k(module, out_dir, target):
     clang = subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()
     resource = subprocess.run([clang, '-print-resource-dir'], check=True, capture_output=True, text=True).stdout.strip() + '/include'
     flags = [
-        '-target', TARGET, '-mkernel', '-O2', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common',
+        '-target', TARGET, '-mkernel', '-Os', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common',
         '-fno-strict-aliasing', '-fwrapv', '-fno-stack-protector', '-Wno-incompatible-pointer-types',
         '-Wno-error', '-fno-delete-null-pointer-checks', '-mgeneral-regs-only', '-momit-leaf-frame-pointer',
         '-std=gnu11', '-w',
-        '-DCONFIG_ATH12K_DEBUG', '-DCONFIG_CFG80211=1', '-DCONFIG_MAC80211=1',
+        '-DCONFIG_CFG80211=1', '-DCONFIG_MAC80211=1',
         '-DCONFIG_MAC80211_STA_HASH_MAX_SIZE=0', '-DCONFIG_MAC80211_RC_DEFAULT=""',
         '-nostdinc', '-isystem', str(module / 'shim/libc'), '-isystem', resource, '-include', 'lx_pci.h',
         '-I', str(module / 'shim/include'), '-I', str(module / 'include'),

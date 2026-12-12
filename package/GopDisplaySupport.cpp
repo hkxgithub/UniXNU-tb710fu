@@ -16,6 +16,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -358,14 +359,14 @@ bool ioavPrepare(void)
     uintptr_t timingAddress = (uintptr_t)timing;
     uintptr_t colorAddress = (uintptr_t)color;
     if (!ioavCanonical(timingAddress) || !ioavCanonical(colorAddress)) {
-        printf("TB710FU GopDisplay: IOAV metaclass outside the kernel image, attributes stay unpublished\n");
+        printf("TB710FU GopDisplay: IOAV bad metaclass\n");
         return false;
     }
     uintptr_t timingSlide = timingAddress - kIoavTimingMetaClassFixture;
     uintptr_t colorSlide = colorAddress - kIoavColorMetaClassFixture;
     if (timingSlide != colorSlide || (timingSlide & 0x3fffull) != 0 ||
         timingSlide > 0x100000000000ull) {
-        printf("TB710FU GopDisplay: IOAV slide mismatch %llx/%llx, attributes stay unpublished\n",
+        printf("TB710FU GopDisplay: IOAV slide mismatch %llx/%llx\n",
                (unsigned long long)timingSlide, (unsigned long long)colorSlide);
         return false;
     }
@@ -968,7 +969,7 @@ constexpr unsigned kScanoutGiveUpAfter = 8;
  * mdss_dsi0 at 0xae94000 and mdss_dsi1 at 0xae96000, 0x2000 apart, 0x400 each. caihong reads the
  * same three words on the same SoC, so the offsets here are its offsets unchanged. */
 constexpr uint64_t kDsiHostBase = 0x0ae94000ull;
-constexpr uint32_t kDsiHostBytes = 0x2400u;
+constexpr uint32_t kDsiHostBytes = 0x4000u;
 constexpr uint32_t kDsiHostStride = 0x2000u;
 /* Host timing, double buffered: (lines - 1) in the high half, (hTotal - 1) in the low half. */
 constexpr uint32_t kDsiVideoTiming = 0x2cu;
@@ -992,7 +993,7 @@ volatile uint32_t *scanoutCtl(void)
     if (gScanoutMapTried) return gScanoutCtl;
     gScanoutMapTried = true;
     IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
-        kScanoutCtlBase, kScanoutCtlBytes, kIODirectionIn);
+        kScanoutCtlBase, kScanoutCtlBytes, kIODirectionInOut);
     if (!desc) return nullptr;
     IOMemoryMap *map = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
     desc->release();
@@ -1053,9 +1054,9 @@ static unsigned measureScanoutHz()
     volatile uint32_t *ctl = scanoutCtl();
     if (!ctl) return 0;
     constexpr uint32_t kIntervals = 8;
-    constexpr unsigned kNominalRates[] = {60, 120};
+    constexpr unsigned kNominalRates[] = {60, 120, 144};
     uint64_t timeout = 0;
-    nanoseconds_to_absolutetime(200000000ull, &timeout);
+    nanoseconds_to_absolutetime(260000000ull, &timeout);
     uint32_t previousFrame = scanoutWord(ctl, kIntfFrameCounter[0]);
     uint64_t previousTime = mach_absolute_time();
     const uint64_t start = previousTime;
@@ -1099,11 +1100,30 @@ static unsigned measureScanoutHz()
 }
 
 static uint32_t gScanoutNominalHz;
+static bool gPanelBoot144Tried = false;
+extern "C" int tb710fu_panel_switch_hz(unsigned targetHz);
 
 extern "C" unsigned native_legacy_scanout_hz(void)
 {
+    if (!gPanelBoot144Tried) {
+        gPanelBoot144Tried = true;
+        unsigned want144 = 0u;
+        const unsigned bootTarget =
+            (PE_parse_boot_argn("tb710fu-144hz", &want144, sizeof(want144)) && want144 == 1u)
+                ? 144u : 120u;
+        /* Boot at safe native 120 Hz (or 144 Hz if tb710fu-144hz=1). Runtime
+         * 120 <-> 144 Hz switches use SM8650 hardware DSI_DYN_REFRESH at VBLANK
+         * while keeping vtotal=2260 constant so NT36532 TDDI touch stays 100% stable. */
+        if (bootTarget != 120u) {
+            (void)tb710fu_panel_switch_hz(bootTarget);
+            return __atomic_load_n(&gScanoutNominalHz, __ATOMIC_RELAXED);
+        }
+    }
+    // A 60 Hz request uses 120 Hz physical scanout. Preserve the logical rate on queries.
+    const unsigned logical = __atomic_load_n(&gScanoutNominalHz, __ATOMIC_RELAXED);
+    if (logical) return logical;
     const unsigned hz = measureScanoutHz();
-    __atomic_store_n(&gScanoutNominalHz, hz == 60 || hz == 120 ? hz : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gScanoutNominalHz, (hz == 60 || hz == 120 || hz == 144) ? hz : 0u, __ATOMIC_RELAXED);
     return hz;
 }
 
@@ -1117,7 +1137,7 @@ static volatile uint32_t *dsiHostWindow(void)
     if (tried) return window;
     tried = true;
     IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
-        kDsiHostBase, kDsiHostBytes, kIODirectionIn);
+        kDsiHostBase, kDsiHostBytes, kIODirectionInOut);
     if (!desc) return nullptr;
     IOMemoryMap *map = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
     desc->release();
@@ -1125,6 +1145,317 @@ static volatile uint32_t *dsiHostWindow(void)
     /* Leaked with the scanout window, for the same reason. */
     window = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
     return window;
+}
+
+static unsigned dsiCmdBuffer(volatile uint8_t **outVa, uint32_t *outPa)
+{
+    static volatile uint8_t *sVa = nullptr;
+    static uint32_t sPa = 0;
+    static unsigned sErr = 0;
+    static bool sTried = false;
+    if (sTried) {
+        *outVa = sVa;
+        *outPa = sPa;
+        return (sVa != nullptr && sPa != 0) ? 1u : sErr;
+    }
+    sTried = true;
+
+    /* On SM8650, the display SMMU (Tb710fuDpuTables.inc) identity-maps only the
+     * firmware splash reservation [0xd5100000, 0xd7c00000). General RAM pages from
+     * IOBufferMemoryDescriptor (e.g. 0xe4d47000) are unmapped in the display SMMU
+     * and stall DSI_TRIG_DMA. Use the first 4 KiB page right after the GOP splash
+     * framebuffer (0xd696a000, well inside [0xd5100000, 0xd7c00000)). */
+    PE_Video video = {};
+    if (PE_current_console(&video) != 0 || !video.v_baseAddr || !video.v_rowBytes || !video.v_height) {
+        sErr = 2u;
+        return sErr;
+    }
+    const uint64_t fbBytes = static_cast<uint64_t>(video.v_rowBytes) * video.v_height;
+    const uint64_t scratchPa = (static_cast<uint64_t>(video.v_baseAddr) + fbBytes + 4095ull) & ~4095ull;
+    if (scratchPa < 0xd5100000ull || scratchPa >= 0xd7c00000ull) {
+        sErr = 4u;
+        return sErr;
+    }
+    IOMemoryDescriptor *fbDesc = IOMemoryDescriptor::withPhysicalAddress(
+        static_cast<IOPhysicalAddress>(scratchPa), 4096u, kIODirectionInOut);
+    if (!fbDesc) {
+        sErr = 6u;
+        return sErr;
+    }
+    IOMemoryMap *fbMap = fbDesc->map(kIOMapAnywhere | kIOMapInhibitCache);
+    fbDesc->release();
+    if (!fbMap) {
+        sErr = 7u;
+        return sErr;
+    }
+    sVa = reinterpret_cast<volatile uint8_t *>(fbMap->getVirtualAddress());
+    sPa = static_cast<uint32_t>(scratchPa);
+    *outVa = sVa;
+    *outPa = sPa;
+    return 1u;
+}
+
+static bool dsiSendRefreshBatch(volatile uint32_t *dsi0, volatile uint32_t *dsi1,
+                                volatile uint8_t *buf, uint32_t pa,
+                                uint8_t b2, uint8_t b3)
+{
+    // NT36532 DT fps-to-*-command: four DCS long writes, LAST only on B3.
+    // The DMA word count excludes alignment padding. Commit both links once.
+    volatile uint32_t *w = reinterpret_cast<volatile uint32_t *>(buf);
+    w[0] = 0x40390002u;
+    w[2] = 0x40390002u;
+    w[4] = 0x40390002u;
+    w[6] = 0xc0390002u;
+    w[1] = 0xffff10ffu;
+    w[3] = 0xffff01fbu;
+    w[5] = 0xffff00b2u | (static_cast<uint32_t>(b2) << 8);
+    w[7] = 0xffff00b3u | (static_cast<uint32_t>(b3) << 8);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    /* Linux 0713: commit DSI1 first, then trigger DSI0. */
+    dsi1[0x0110u / 4u] = 3u;
+    dsi0[0x0110u / 4u] = 3u;
+    volatile uint32_t *const hosts[2] = {dsi1, dsi0};
+    for (unsigned h = 0; h < 2u; ++h) {
+        hosts[h][0x0048u / 4u] = pa;
+        hosts[h][0x004cu / 4u] = 32u;
+        hosts[h][0x01ccu / 4u] |= 0x07u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        hosts[h][0x0090u / 4u] = 1u;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    for (unsigned i = 0; i < 5000u; ++i) {
+        if ((dsi0[0x0110u / 4u] & 1u) != 0u) {
+            dsi0[0x0110u / 4u] = 3u;
+            dsi1[0x0110u / 4u] = 3u;
+            return true;
+        }
+        IODelay(10);
+    }
+    return false;
+}
+
+extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
+extern "C" IOReturn armcpu_spi_mask(uint32_t, bool);
+static void tb710fu_vblank_switch_quiet(bool quiet);
+static uint64_t gPhysicalEdge;
+static uint64_t gPhysicalPeriod;
+
+// Use two fresh hardware edges after unmasking. Jitter, an inactive IRQ or a
+// missed edge falls back to the independent eight-frame INTF measurement.
+static unsigned verifyPhysicalRate(unsigned target)
+{
+    for (unsigned i = 0; i < 22u; ++i) {
+        const uint64_t period = __atomic_load_n(&gPhysicalPeriod, __ATOMIC_ACQUIRE);
+        if (period) {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(period, &ns);
+            if (ns && (1000000000ull + ns / 2) / ns == target) return target;
+            break;
+        }
+        IOSleep(1);
+    }
+    return measureScanoutHz();
+}
+
+static unsigned dsiSendRefreshDcsPair(volatile uint32_t *dsi0, volatile uint32_t *dsi1,
+                                      unsigned targetHz, bool inBlank = false)
+{
+    volatile uint8_t *buf = nullptr;
+    uint32_t pa = 0;
+    const unsigned bufRc = dsiCmdBuffer(&buf, &pa);
+    if (bufRc != 1u) return bufRc;
+
+    const uint32_t origCtrl0 = dsi0[0x0004u / 4u], origCtrl1 = dsi1[0x0004u / 4u];
+    const uint32_t origDma0 = dsi0[0x003cu / 4u], origDma1 = dsi1[0x003cu / 4u];
+    const uint32_t sched0 = dsi0[0x100u / 4u], sched1 = dsi1[0x100u / 4u];
+    const uint32_t origTrig0 = dsi0[0x0084u / 4u], origTrig1 = dsi1[0x0084u / 4u];
+    const uint32_t origIntr0 = dsi0[0x0110u / 4u], origIntr1 = dsi1[0x0110u / 4u];
+    const uint32_t origClk0 = dsi0[0x011cu / 4u], origClk1 = dsi1[0x011cu / 4u];
+
+    const uint8_t b2 = (targetHz == 144u) ? 0x80u : 0x91u;
+    const uint8_t b3 = (targetHz == 144u) ? 0x00u : 0x40u;
+
+    dsi0[0x011cu / 4u] = origClk0 | 0x23fu;
+    dsi1[0x011cu / 4u] = origClk1 | 0x23fu;
+    dsi0[0x0004u / 4u] = origCtrl0 | 7u;
+    dsi1[0x0004u / 4u] = origCtrl1 | 7u;
+    dsi0[0x003cu / 4u] = 0x94000000u; /* BROADCAST_EN | FROM_FB | LP */
+    dsi1[0x003cu / 4u] = 0x94000000u;
+    // SM8650 dsi_ctrl_hw_22_schedule_dma_cmd: bit 28 enables line scheduling.
+    // DYN_REFRESH_DONE was observed near VSYNC (lines 2-14). In that
+    // case trigger directly instead of scheduling a line that already passed.
+    // Manual recovery keeps the original line-1 scheduler.
+    dsi1[0x100u / 4u] = inBlank ? 0u : ((sched1 & ~0xffffu) | 0x10000001u);
+    dsi0[0x100u / 4u] = inBlank ? 0u : ((sched0 & ~0xffffu) | 0x10000001u);
+    dsi0[0x0084u / 4u] = 4u;
+    dsi1[0x0084u / 4u] = 4u;
+    dsi0[0x0110u / 4u] = origIntr0 | 3u;
+    dsi1[0x0110u / 4u] = origIntr1 | 3u;
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    const bool ok = dsiSendRefreshBatch(dsi0, dsi1, buf, pa, b2, b3);
+
+    dsi0[0x0110u / 4u] = (origIntr0 & ~3u) | 1u;
+    dsi1[0x0110u / 4u] = (origIntr1 & ~3u) | 1u;
+    dsi0[0x003cu / 4u] = origDma0;
+    dsi1[0x003cu / 4u] = origDma1;
+    dsi0[0x100u / 4u] = sched0;
+    dsi1[0x100u / 4u] = sched1;
+    dsi0[0x0084u / 4u] = origTrig0;
+    dsi1[0x0084u / 4u] = origTrig1;
+    dsi0[0x0004u / 4u] = origCtrl0;
+    dsi1[0x0004u / 4u] = origCtrl1;
+    dsi0[0x011cu / 4u] = origClk0;
+    dsi1[0x011cu / 4u] = origClk1;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return ok ? 1u : 5u;
+}
+
+/* Lenovo TB710FU NT36532 HFP-DFPS (verified in stock msm_drm.ko
+ * dsi_display_get_dfps_timing + dsi_bridge_pre_enable): keeps the 120 Hz PLL
+ * (1.198 GHz) and vtotal=2260 (VFP=26) untouched for zero-flash switching and
+ * 100% stable NT36532 TDDI touch, adjusting only per-link HFP (138 -> 40,
+ * htotal 589 -> 491 => 143.95 Hz) via double-buffered DSI + DPU INTF flush. */
+static void dsiApplyHfpDfps(volatile uint32_t *dsi, volatile uint32_t *ctl,
+                            uint32_t vtotal, uint32_t targetHtotal)
+{
+    const uint32_t newTiming = ((vtotal - 1u) << 16) | (targetHtotal - 1u);
+    dsi[0x01e8u / 4u] = 1u; /* DSI_TIMING_DB_MODE */
+    dsi[0x21e8u / 4u] = 1u;
+    dsi[0x002cu / 4u] = newTiming; /* DSI_VIDEO_MODE_TOTAL */
+    dsi[0x202cu / 4u] = newTiming;
+
+    static constexpr uint32_t kIntfBase[2] = {0x35000u, 0x36000u};
+    for (unsigned i = 0; i < 2u; ++i) {
+        const uint32_t base = kIntfBase[i];
+        const uint32_t hsyncCtl = ctl[(base + 0x008u) / 4u];
+        const uint32_t oldH = hsyncCtl >> 16;
+        if (!oldH) continue;
+        const uint32_t skew = ctl[(base + 0x04cu) / 4u];
+        const uint32_t vsaLines = ctl[(base + 0x014u) / 4u] / oldH;
+        const uint32_t dispVStartLines = (ctl[(base + 0x01cu) / 4u] - skew) / oldH;
+        const uint32_t dispVEndLines = (ctl[(base + 0x024u) / 4u] + 1u - skew) / oldH;
+        const uint32_t actVStartLines = (ctl[(base + 0x02cu) / 4u] - skew) / oldH;
+        const uint32_t actVEndLines = (ctl[(base + 0x034u) / 4u] + 1u - skew) / oldH;
+
+        ctl[(base + 0x008u) / 4u] = (targetHtotal << 16) | (hsyncCtl & 0xffffu);
+        ctl[(base + 0x00cu) / 4u] = vtotal * targetHtotal;
+        ctl[(base + 0x014u) / 4u] = vsaLines * targetHtotal;
+        ctl[(base + 0x01cu) / 4u] = dispVStartLines * targetHtotal + skew;
+        ctl[(base + 0x024u) / 4u] = dispVEndLines * targetHtotal + skew - 1u;
+        ctl[(base + 0x02cu) / 4u] = actVStartLines * targetHtotal + skew;
+        ctl[(base + 0x034u) / 4u] = actVEndLines * targetHtotal + skew - 1u;
+        if (ctl[(base + 0x004u) / 4u] & (1u << 31)) {
+            const uint32_t curFetch = ctl[(base + 0x170u) / 4u];
+            if (curFetch > 1u) {
+                ctl[(base + 0x170u) / 4u] = ((curFetch - 1u) / oldH) * targetHtotal + 1u;
+            }
+        }
+    }
+
+    uint32_t intfMask = ctl[0x150f4u / 4u];
+    if (!intfMask) intfMask = 0x6u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    dsi[0x01e4u / 4u] = 1u; /* DSI_TIMING_FLUSH */
+    dsi[0x21e4u / 4u] = 1u;
+    ctl[0x15110u / 4u] = intfMask; /* CTL_INTF_FLUSH */
+    __asm__ volatile("dsb sy" ::: "memory");
+    ctl[0x15018u / 4u] = (1u << 31); /* CTL_FLUSH INTF_IDX */
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static int tb710fu_panel_switch_hz_impl(unsigned targetHz, bool allowFallback)
+{
+    if (targetHz != 60u && targetHz != 120u && targetHz != 144u) return -1;
+    volatile uint32_t *dsi = dsiHostWindow();
+    volatile uint32_t *ctl = scanoutCtl();
+    if (!dsi || !ctl) return -2;
+
+    const uint32_t dsi0Ctrl = dsi[0x0004u / 4u];
+    const uint32_t dsi1Ctrl = dsi[0x2004u / 4u];
+    if ((dsi0Ctrl & 3u) != 3u || (dsi1Ctrl & 3u) != 3u) {
+        printf("TB710FU GopDisplay: switch_hz refused ctrl=%08x/%08x\n", dsi0Ctrl, dsi1Ctrl);
+        return -3;
+    }
+
+    /* Hardware scanout stays at native 120 Hz PLL + vtotal=2260 (VFP=26).
+     * 144 Hz shrinks per-link HFP 138 -> 40 (htotal 589 -> 491, 143.95 Hz).
+     * 60 Hz runs on 120 Hz hardware scanout with 2x vsync pacing. */
+    const unsigned hwTargetHz = (targetHz == 144u) ? 144u : 120u;
+    const uint32_t targetHtotal = (hwTargetHz == 144u) ? 491u : 589u;
+    const uint32_t curTiming = dsi[kDsiVideoTiming / 4u];
+    const uint32_t curHtotal = (curTiming & 0xffffu) + 1u;
+    const uint32_t curVtotal = ((curTiming >> 16) & 0xffffu) + 1u;
+
+    const unsigned previous = __atomic_load_n(&gScanoutNominalHz, __ATOMIC_RELAXED);
+    const unsigned previousHw = previous == 60u ? 120u : previous;
+    if (allowFallback && previousHw == hwTargetHz && curHtotal == targetHtotal && curVtotal == 2260u) {
+        __atomic_store_n(&gScanoutNominalHz, targetHz, __ATOMIC_RELAXED);
+        printf("TB710FU GopDisplay: switch_hz mode=noop target=%u hw=%u htotal=%u vtotal=%u\n",
+               targetHz, hwTargetHz, curHtotal, curVtotal);
+        return 0;
+    }
+
+    volatile uint8_t *prepared = nullptr;
+    uint32_t preparedPa = 0;
+    if (allowFallback && dsiCmdBuffer(&prepared, &preparedPa) != 1u) return -7;
+    tb710fu_vblank_switch_quiet(true);
+
+    /* Follow Lenovo msm_drm.ko dsi_bridge_pre_enable order:
+     * 1) Wait for active video in Frame N, then send NT36532 B2/B3 DCS scheduled
+     *    at Frame N+1 line 1 (so NT36532 latches the new TCON rate at Frame N+2).
+     * 2) Wait for active video in Frame N+1, then flush DSI + DPU INTF HFP
+     *    atomically so host timing ALSO latches at Frame N+2 (zero-frame desync). */
+    auto waitActiveVideo = [ctl]() {
+        for (unsigned i = 0; i < 400u; ++i) {
+            const uint32_t line = scanoutWord(ctl, kIntfFrameCounter[0] + 4u) & 0xffffu;
+            if (line >= 300u && line < 1600u) break;
+            IODelay(25);
+        }
+    };
+
+    waitActiveVideo();
+    const unsigned dcsRc = dsiSendRefreshDcsPair(dsi, dsi + (0x2000u / 4u), hwTargetHz, false);
+    if (dcsRc == 1u) {
+        waitActiveVideo();
+        const uint32_t frameBeforeFlush = scanoutWord(ctl, kIntfFrameCounter[0]);
+        dsiApplyHfpDfps(dsi, ctl, curVtotal, targetHtotal);
+        for (unsigned i = 0; i < 400u; ++i) {
+            if (scanoutWord(ctl, kIntfFrameCounter[0]) != frameBeforeFlush) break;
+            IODelay(50);
+        }
+        dsi[0x01e8u / 4u] = 0u; /* Clear DSI_TIMING_DB_MODE after latch */
+        dsi[0x21e8u / 4u] = 0u;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    tb710fu_vblank_switch_quiet(false);
+
+    const unsigned measured = verifyPhysicalRate(hwTargetHz);
+    printf("TB710FU GopDisplay: switch_hz mode=%s target=%u hw=%u htotal=%u->%u dcs=%u measured=%u\n",
+           allowFallback ? "hfp_dfps" : "hfp_fallback", targetHz, hwTargetHz,
+           curHtotal, targetHtotal, dcsRc, measured);
+    if (dcsRc == 1u && measured == hwTargetHz) {
+        __atomic_store_n(&gScanoutNominalHz, targetHz, __ATOMIC_RELAXED);
+        return 0;
+    }
+    __atomic_store_n(&gScanoutNominalHz, 0u, __ATOMIC_RELAXED);
+    if (allowFallback) {
+        printf("TB710FU GopDisplay: switch_hz failed, reverting to native 120 Hz\n");
+        return tb710fu_panel_switch_hz_impl(120u, false) == 0 ? -4 : -5;
+    }
+    return -5;
+}
+
+extern "C" int tb710fu_panel_switch_hz(unsigned targetHz)
+{
+    /* Both DSI hosts and the command buffer are shared by boot and CDC. */
+    static bool switching;
+    if (__atomic_test_and_set(&switching, __ATOMIC_ACQUIRE)) return -6;
+    const int rc = tb710fu_panel_switch_hz_impl(targetHz, true);
+    __atomic_clear(&switching, __ATOMIC_RELEASE);
+    return rc;
 }
 
 /* Hardware vblank.
@@ -1175,6 +1506,7 @@ volatile uint32_t gVblankRefused;
 volatile uint32_t gVblankForeign;
 bool gVblankRegistered;
 volatile bool gVblankActive;
+volatile bool gVblankSwitchQuiet;
 volatile uint32_t *gVblankRegs;
 
 void vblankIrq(void *)
@@ -1183,6 +1515,7 @@ void vblankIrq(void *)
     if (!regs || !gVblankActive) return;
     const uint32_t enabled = regs[kVblankEnable / 4u];
     if (!(regs[kVblankStatus / 4u] & enabled & kVblankBit)) {
+        if (__atomic_load_n(&gVblankSwitchQuiet, __ATOMIC_ACQUIRE)) return;
         /* Not ours. Leave the status bit alone: acknowledging an interrupt this driver does not own
          * would clear a peer's condition. Give up only once the line has been held by someone else
          * for long enough that it cannot be a transient between our own vblanks. */
@@ -1196,11 +1529,18 @@ void vblankIrq(void *)
         return;
     }
     gVblankForeign = 0;
-    const uint64_t now = mach_absolute_time();
-    const uint64_t previous = __atomic_load_n(&gVblankLast, __ATOMIC_RELAXED);
-    if (previous) gVblankInterval = now - previous;
-    __atomic_store_n(&gVblankLast, now, __ATOMIC_RELAXED);
-    gVblankCount = gVblankCount + 1u;
+    const uint32_t count = gVblankCount + 1u;
+    gVblankCount = count;
+    const uint64_t edge = mach_absolute_time();
+    const uint64_t last = __atomic_exchange_n(&gPhysicalEdge, edge, __ATOMIC_RELAXED);
+    if (last) __atomic_store_n(&gPhysicalPeriod, edge - last, __ATOMIC_RELEASE);
+    const uint32_t nomHz = __atomic_load_n(&gScanoutNominalHz, __ATOMIC_RELAXED);
+    if (nomHz != 60u || (count & 1u) == 0u) {
+        const uint64_t now = edge;
+        const uint64_t previous = __atomic_load_n(&gVblankLast, __ATOMIC_RELAXED);
+        if (previous) gVblankInterval = now - previous;
+        __atomic_store_n(&gVblankLast, now, __ATOMIC_RELAXED);
+    }
     regs[kVblankClear / 4u] = kVblankBit;
     __asm__ volatile("dsb sy" ::: "memory");
 }
@@ -1221,6 +1561,27 @@ void vblankSetLocked(bool on)
     gVblankActive = on;
 }
 }  // namespace
+
+static void tb710fu_vblank_switch_quiet(bool quiet)
+{
+    if (!gVblankRegistered || gVblankFailed) return;
+    if (quiet) {
+        __atomic_store_n(&gVblankSwitchQuiet, true, __ATOMIC_RELEASE);
+        if (gVblankActive) armcpu_spi_mask(kVblankIntid, true);
+    } else {
+        volatile uint32_t *regs = gVblankRegs;
+        if (regs) {
+            regs[kVblankClear / 4u] = kVblankBit;
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+        __atomic_store_n(&gVblankLast, 0ull, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPhysicalEdge, 0ull, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPhysicalPeriod, 0ull, __ATOMIC_RELEASE);
+        gVblankForeign = 0;
+        __atomic_store_n(&gVblankSwitchQuiet, false, __ATOMIC_RELEASE);
+        if (gVblankActive) armcpu_spi_mask(kVblankIntid, false);
+    }
+}
 
 /* Subscribe to the display subsystem's vblank. Idempotent, and safe to call before the panel is
  * scanning: the interrupt stays quiet until the DPU raises it. */
@@ -1310,7 +1671,7 @@ extern "C" void native_legacy_report_panel_timing(void)
     /* Reading an unpowered DSI block faults the interconnect, so probe only while the interface
      * frame counter is demonstrably advancing. */
     if (!measured) {
-        printf("TB710FU GopDisplay: panel timing skipped, no advancing frame counter\n");
+        printf("TB710FU GopDisplay: panel counter stopped\n");
         return;
     }
     volatile uint32_t *ctl = scanoutCtl();
@@ -1322,7 +1683,7 @@ extern "C" void native_legacy_report_panel_timing(void)
     }
     volatile uint32_t *dsi = dsiHostWindow();
     if (!dsi) {
-        printf("TB710FU GopDisplay: panel timing unavailable, DSI window not mapped\n");
+        printf("TB710FU GopDisplay: panel DSI unmapped\n");
         return;
     }
     /* These are DSI link timing words, not display raster: the panel is DSC compressed, so the
@@ -1335,6 +1696,13 @@ extern "C" void native_legacy_report_panel_timing(void)
         printf("TB710FU GopDisplay: dsi%u link_timing=%08x link_lines=%u link_htotal=%u ready=%u\n",
                link, timing, (timing >> 16) + 1u, (timing & 0xffffu) + 1u, ready & 0x3u);
     }
+    printf("TB710FU GopDisplay: dsi0_pll dec=%02x frac=%02x:%02x:%02x inv=%02x lock=%02x\n",
+           scanoutWord(dsi, 0x15e0u) & 0xffu,
+           scanoutWord(dsi, 0x15e4u) & 0xffu,
+           scanoutWord(dsi, 0x15e8u) & 0xffu,
+           scanoutWord(dsi, 0x15ecu) & 0xffu,
+           scanoutWord(dsi, 0x1748u) & 0xffu,
+           scanoutWord(dsi, 0x16b0u) & 0xffu);
 }
 
 extern "C" void native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t bytes)
@@ -1723,7 +2091,7 @@ extern "C" bool native_legacy_set_refresh_properties(void *display)
     if (!display || !publish) {
         if (!gRefreshLogged) {
             gRefreshLogged = true;
-            printf("TB710FU GopDisplay: refresh publisher unavailable (display=%p), render server keeps 1/60 s\n",
+            printf("TB710FU GopDisplay: no refresh publisher %p\n",
                    (void *)display);
         }
         return false;
@@ -1763,14 +2131,14 @@ extern "C" void native_legacy_swap_info_dispatch(void *display, void *blob)
     if (!notification) {
         if (!gSwapInfoLogged) {
             gSwapInfoLogged = true;
-            printf("TB710FU GopDisplay: swap-info sender has no notification object at +%x, skipped\n",
+            printf("TB710FU GopDisplay: swap-info no notify +%x\n",
                    kLegacyNotifyObjectOffset);
         }
         return;
     }
     if (!gSwapInfoLogged) {
         gSwapInfoLogged = true;
-        printf("TB710FU GopDisplay: swap-info sender live (fixture %llx + slide %llx)\n",
+        printf("TB710FU GopDisplay: swap-info live %llx+%llx\n",
                (unsigned long long)kLegacySwapInfoDispatchFixture, (unsigned long long)gIoavSlide);
     }
     dispatch(display, blob);
@@ -1827,7 +2195,7 @@ extern "C" OSObject *native_legacy_ioav_timing(const void *data, uint32_t standa
 {
     gIoavRequests = gIoavRequests + 1;
     if (!data) {
-        printf("TB710FU GopDisplay: IOAV timing called without data\n");
+        printf("TB710FU GopDisplay: IOAV no timing data\n");
         return nullptr;
     }
     if (!ioavPrepare()) {
@@ -1843,7 +2211,7 @@ extern "C" OSObject *native_legacy_ioav_timing(const void *data, uint32_t standa
     uintptr_t vtable = ioavObjectVtable(timing);
     uintptr_t expected = kIoavTimingVtableFixture + 16 + gIoavSlide;
     if (vtable != expected) {
-        printf("TB710FU GopDisplay: IOAV timing vtable %p != %p, element rejected\n",
+        printf("TB710FU GopDisplay: IOAV bad timing vtable %p/%p\n",
                (void *)vtable, (void *)expected);
         timing->release();
         return nullptr;
@@ -1892,14 +2260,14 @@ extern "C" OSObject *native_legacy_ioav_color(uint32_t standardType, uint32_t de
         return nullptr;
     }
     if (!gIoavSlideValid) {
-        printf("TB710FU GopDisplay: IOAV color skipped, slide unresolved\n");
+        printf("TB710FU GopDisplay: IOAV no color slide\n");
         return nullptr;
     }
     /* withCapabilities is not virtual: no colour-vtable entry exists for it, so
      * it is called at fixture + slide after the prologue check. */
     uintptr_t address = kIoavColorFactoryFixture + gIoavSlide;
     if (!ioavTextLooksLive(address)) {
-        printf("TB710FU GopDisplay: IOAV color factory not at %p, color stays unpublished\n",
+        printf("TB710FU GopDisplay: IOAV bad color factory %p\n",
                (void *)address);
         return nullptr;
     }

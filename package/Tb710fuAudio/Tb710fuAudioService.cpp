@@ -152,8 +152,7 @@ IOReturn Tb710fuAudioUserClient::externalMethod(uint32_t selector, IOExternalMet
         return rc ? kIOReturnNotReady : kIOReturnSuccess;
     }
     case kTb710fuAudioFetchCapture:
-        // Starting the diagnostic DSP graph does not publish microphone PCM.
-        return kIOReturnUnsupported;
+        return device->fetchCapture(first) ? kIOReturnNotReady : kIOReturnSuccess;
     case kTb710fuAudioGetText: {
         if (!arguments->structureOutput || arguments->structureOutputSize < TB710FU_AUDIO_TEXT_BYTES)
             return kIOReturnBadArgument;
@@ -338,6 +337,25 @@ int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
     }
     IOLockUnlock(stateLock);
     return rc;
+}
+
+int Tb710fuAudioDevice::fetchCapture(uint32_t chunk)
+{
+    if (chunk >= TB710FU_AUDIO_CHUNKS || !sharedHeader) return -1;
+    IOLockLock(stateLock);
+    if (graph.step != Tb710fuGraphRunning || !options.enableCapture || !linkReady()) {
+        IOLockUnlock(stateLock);
+        return -1;
+    }
+    const uint32_t cap = sharedHeader->captured;
+    const uint32_t fet = sharedHeader->fetched;
+    if (cap == fet) {
+        IOLockUnlock(stateLock);
+        return -1;
+    }
+    sharedHeader->fetched = fet + 1u;
+    IOLockUnlock(stateLock);
+    return 0;
 }
 
 /* ------------------------------------ the entry point ---------------------------- */

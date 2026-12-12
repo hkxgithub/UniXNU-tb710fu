@@ -28,6 +28,7 @@ extern "C" {
 #include "Tb710fuAw88461.h"
 #include "Tb710fuGeniI2c.h"
 #include "Tb710fuGpr.h"
+#include "Tb710fuMicHw.h"
 #include "Tb710fuPowerLink.h"
 
 // The ADSP transport (package/Tb710fuAdsp) provides the GLINK client this driver sends through.
@@ -155,6 +156,11 @@ public:
     uint32_t ampEnableAttempts = 0;
     uint64_t ampEnableAfterUs = 0;
     uint32_t speakerClockToken = 0;
+    uint32_t micClockTokens[3] = {0, 0, 0};
+    uint32_t micHwInitDone = 0;
+    uint32_t micHwOk = 0;
+    uint32_t micClockSent = 0;
+    uint32_t captureQueued = 0;
     bool ioAudioFamily = false;   // looked up by name at start; never a link symbol
 
     bool setup();
@@ -164,6 +170,9 @@ public:
     bool loadAcf();
     bool bringUpGraph();
     void requestSpeakerClock();
+    void requestMicClocks();
+    void initMicHardware();
+    void pumpCaptureReads(uint64_t now);
     bool startGraph(bool allowStreaming);
     bool mapBuffer();
     void tickOnce();
@@ -175,6 +184,7 @@ public:
     int setVolume(int32_t db);
     int setMute(uint32_t mute);
     int commitPlayback(uint32_t chunk);
+    int fetchCapture(uint32_t chunk);
     int startStop(uint32_t mask, uint32_t on);
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
                            IOUserClient **handler) override;

@@ -105,7 +105,7 @@ void bus_unregister(const struct bus_type *b);
 #define KERN_WARNING "4"
 #define KERN_INFO "6"
 #define dev_printk(level, dev, ...) lx_log((level)[0] - '0', __VA_ARGS__)
-#define dev_dbg(d, ...) lx_log(7, __VA_ARGS__)
+#define dev_dbg(d, ...) do { (void)(d); } while (0)
 #define dev_err_ratelimited(d, ...) lx_log(3, __VA_ARGS__)
 #define dev_warn_ratelimited(d, ...) lx_log(4, __VA_ARGS__)
 #define pr_err(...) lx_log(3, __VA_ARGS__)
@@ -113,8 +113,8 @@ void bus_unregister(const struct bus_type *b);
 #define pr_warn_ratelimited(...) do { if (net_ratelimit()) lx_log(4, __VA_ARGS__); } while (0)
 #define pr_info(...) lx_log(6, __VA_ARGS__)
 #define net_info_ratelimited(...) do { if (net_ratelimit()) lx_log(6, __VA_ARGS__); } while (0)
-#define net_dbg_ratelimited(...) do { if (net_ratelimit()) lx_log(7, __VA_ARGS__); } while (0)
-#define pr_debug(...) lx_log(7, __VA_ARGS__)
+#define net_dbg_ratelimited(...) do {} while (0)
+#define pr_debug(...) do {} while (0)
 #define pr_fmt(x) x
 #define dev_WARN(d, ...) lx_log(4, __VA_ARGS__)
 struct device *get_device(struct device *d);

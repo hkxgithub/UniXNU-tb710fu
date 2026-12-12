@@ -41,10 +41,11 @@ RECORD_BSD = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT
 # with identical/superset APIs; reuse their headers from package/Tb710fuA750 to avoid duplicate symbols.
 C_SOURCES = [PACKAGE / name for name in (
     'QcomSmem.c', 'QcomSmp2p.c', 'QcomGlink.c', 'QcomQmp.c', 'QcomMdt.c',
+    'QcomQrtr.c', 'Tb710fuQrtrAls.c',
     'Tb710fuAdspFirmware.c')] + [DEVICE / 'package/Tb710fuIris/Tb710fuIrisFirmware.c']
 CPP_SOURCES = [PACKAGE / 'Tb710fuAdsp.cpp']
 HEADERS = [PACKAGE / name for name in (
-    'QcomSmem.h', 'QcomSmp2p.h', 'QcomGlink.h', 'QcomQmp.h', 'QcomMdt.h', 'QcomScm.h')] + [
+    'QcomSmem.h', 'QcomSmp2p.h', 'QcomGlink.h', 'QcomQmp.h', 'QcomMdt.h', 'QcomScm.h', 'QcomQrtr.h')] + [
     A750 / 'QcomRpmh.h', A750 / 'Tb710fuAddon.h', DEVICE / 'package/Tb710fuIris/Tb710fuIrisFirmware.h']
 TARGET = 'arm64e-apple-ios27.0'
 
@@ -149,7 +150,7 @@ def main():
 
     for source in C_SOURCES:
         output = OUT / (source.stem + '.o')
-        record = bsd_record if source.name == 'Tb710fuAdspFirmware.c' else c_record
+        record = bsd_record if source.name in ('Tb710fuAdspFirmware.c', 'Tb710fuQrtrAls.c') else c_record
         command = compile_command(record, source, output, includes,
                                   ['-mgeneral-regs-only', '-Wno-implicit-fallthrough'])
         commands[source.name] = command

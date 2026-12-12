@@ -18,7 +18,9 @@
 int ath12k_wifi7_pci_init(void);
 void ath12k_wifi7_pci_exit(void);
 int mhi_init_hook(void);
+#ifdef CONFIG_ATH12K_DEBUG
 extern unsigned int ath12k_debug_mask;
+#endif
 
 struct nw_wifi_stats nw_wifi_stats;
 static struct ieee80211_hw *g_hw;
@@ -236,7 +238,10 @@ unsigned nw_wifi_wait_ms(unsigned maximum) {
 }
 void nw_wifi_set_platform(const struct lx_platform *p) { lx_plat = p; }
 int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) {
-  lx_plat = p; nw_board = b; ath12k_debug_mask = 0; /* Keep info/warnings and counters; skip HTT/WMI debug formatting in normal traffic. */
+  lx_plat = p; nw_board = b;
+#ifdef CONFIG_ATH12K_DEBUG
+  ath12k_debug_mask = 0; /* Keep info/warnings and counters; skip HTT/WMI debug formatting in normal traffic. */
+#endif
   nw_wifi_buffer_pool_configure(1024 * 1024);
   lx_root_init(); lx_log_tap = log_tap; nw_qrtr_init();
   int r = nw_mainline_init(); if (r) goto fail;

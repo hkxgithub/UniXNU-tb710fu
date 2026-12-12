@@ -34,11 +34,13 @@ archives = [
   "build-tb710fu-gop-display.py",
   "build-tb710fu-a750.py",
   "build-tb710fu-power.py",
+  "build-tb710fu-otg.py",
   "build-tb710fu-adsp.py",
   "build-tb710fu-audio.py",
   "build-tb710fu-input.py",
   "build-tb710fu-wifi.py",
   "build-tb710fu-bt.py",
+  "build-tb710fu-iris.py",
   "build-tb710fu-source-storage-archive.py",
 ]
 
@@ -138,6 +140,7 @@ kernel_args = [
   "kc-segment-release=0",
   "tb710fu-root-partition=unixnu",
   "smp=1",
+  "armcpu-edge=1",
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
   "data-persist=2",

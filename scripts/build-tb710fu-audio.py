@@ -37,12 +37,13 @@ C_SOURCES = [PACKAGE / name for name in (
     'Tb710fuAudioReach.c',
     'Tb710fuAudioGain.c',
     'Tb710fuAudioEngine.c',
+    'Tb710fuMicHw.c',
 )]
 # The metaclasses live in the service file; the bring-up file has no eager constructor.
 CPP_SOURCES = [(PACKAGE / 'Tb710fuAudio.cpp', False), (PACKAGE / 'Tb710fuAudioService.cpp', True)]
 HEADERS = [PACKAGE / name for name in (
     'Tb710fuAcf.h', 'Tb710fuGeniI2c.h', 'Tb710fuAw88461.h', 'Tb710fuGpr.h', 'Tb710fuAudioReach.h',
-    'Tb710fuAudioAbi.h', 'Tb710fuAudioEngine.h', 'Tb710fuAudioService.h')]
+    'Tb710fuAudioAbi.h', 'Tb710fuAudioEngine.h', 'Tb710fuAudioService.h', 'Tb710fuMicHw.h')]
 TARGET = 'arm64e-apple-ios27.0'
 ENTRY_POINTS = ('_tb710fu_audio_start', '__GLOBAL__sub_I_Tb710fuAudioService.cpp')
 FAMILY = ('IOAudio',)

@@ -1090,7 +1090,10 @@ void touch_loop(void)
     uint16_t pointerY = 0u;
     uint8_t reportBuf[TB710FU_NVT_POINT_REPORT_BYTES];
     uint64_t warmPollTicks = 0, lastContact = 0;
+    uint64_t recoveryCooldownTicks = 0, lastRecoveryMach = 0;
+    unsigned watchdogStreak = 0u;
     nanoseconds_to_absolutetime(250000000ull, &warmPollTicks);
+    nanoseconds_to_absolutetime(2000000000ull, &recoveryCooldownTicks);
 
     while (!gStop) {
         if (tb710fu_backlight_is_off()) {
@@ -1142,14 +1145,52 @@ void touch_loop(void)
                 continue;
             }
             errors++;
+            watchdogStreak++;
             __atomic_store_n(&gTouchErrors, errors, __ATOMIC_RELAXED);
             if (errors == 1u || (errors % 100u) == 0u)
                 TB710FU_LOG("touch: controller recovery/watchdog report (%u) byte0=0x%02x\n",
                             errors, reportBuf[0]);
+            if (watchdogStreak >= 10u && gTouchFw && gTouchFwBytes > 0u) {
+                const uint64_t now = mach_absolute_time();
+                if (lastRecoveryMach == 0u || now < lastRecoveryMach ||
+                    (now - lastRecoveryMach) >= recoveryCooldownTicks) {
+                    lastRecoveryMach = now;
+                    watchdogStreak = 0u;
+                    if (pointerId != 0u) {
+                        pointer_submit(0, pointerX, pointerY);
+                        pointerId = 0u;
+                    }
+                    if (gPrevTouchCount != 0u) {
+                        touch_submit(nullptr, 0);
+                    }
+                    waitForLift = false;
+                    struct tb710fu_nvt_dl_diag diag{};
+                    const int dlRc = tb710fu_nvt_download_firmware(&gChip, gTouchFw, gTouchFwBytes, &diag);
+                    struct tb710fu_nvt_fw_info fwInfo{};
+                    const uint32_t altBuf = (gChip.event_buf == TB710FU_NVT_EVENT_BUF_E)
+                                                ? TB710FU_NVT_EVENT_BUF
+                                                : TB710FU_NVT_EVENT_BUF_E;
+                    bool ok = (dlRc == TB710FU_NVT_OK) &&
+                              (tb710fu_nvt_read_fw_info(&gChip, gChip.event_buf, &fwInfo) == TB710FU_NVT_OK);
+                    if (!ok && dlRc == TB710FU_NVT_OK &&
+                        tb710fu_nvt_read_fw_info(&gChip, altBuf, &fwInfo) == TB710FU_NVT_OK) {
+                        gChip.event_buf = altBuf;
+                        ok = true;
+                    }
+                    if (ok) {
+                        __atomic_store_n(&gTouchFwVer, (uint32_t)fwInfo.fw_ver, __ATOMIC_RELAXED);
+                    }
+                    TB710FU_LOG("touch: watchdog fw reload rc=%d ok=%d fw=0x%02x buf=0x%06x rst=%02x %02x\n",
+                                dlRc, ok ? 1 : 0, ok ? fwInfo.fw_ver : 0u, gChip.event_buf,
+                                diag.reset_state[0], diag.reset_state[1]);
+                    continue;
+                }
+            }
             IOSleep(16);
             continue;
         }
         if (count < 0) continue;
+        watchdogStreak = 0u;
 
         /* Do not wake on touch while the panel is off; only the Power button wakes. */
         if (tb710fu_backlight_is_off()) {

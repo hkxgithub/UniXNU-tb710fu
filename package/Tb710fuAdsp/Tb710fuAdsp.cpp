@@ -56,7 +56,7 @@ extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 // link bits << 8, [6] RSC DRV id, [7] adsp.mbn KiB, [8] ms from the start call to "ready", [9] GLINK messages in, [10] out, [11] channels
 // up (bit per client) | version agreed << 14 | link broken << 15, [12] channel opens nobody serves, [13] last SCM x0, [14] its x1,
 // [15] votes: lcx index | lmx index << 8 | RSC done interrupts << 16 | RSC interrupt attach failure bit 23
-extern "C" {volatile int32_t native_tb710fu_adsp_stats[16]; char native_tb710fu_adsp_text[96];}
+extern "C" {volatile int32_t native_tb710fu_adsp_stats[16]; char native_tb710fu_adsp_text[96]; int tb710fu_adsp_trigger_als(int start);}
 
 namespace {
 enum Stage {
@@ -71,7 +71,7 @@ constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480,
 constexpr uint32_t kSpiIpcc = 229, kSpiRsc = 5;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
 constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16;
-constexpr unsigned kClients = 2, kQueue = 8, kMessageMax = 560;
+constexpr unsigned kClients = 6, kQueue = 8, kMessageMax = 1056;
 constexpr char kFirmwareDefault[] = "/private/var/firmware/qcom/sm8650/xiaoxin/gt";
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va;};
@@ -528,7 +528,10 @@ void applyClients() {
     IOLockLock(gClientLock);
     for (unsigned i = 0; i < gClientCount; ++i) {
         Tb710fuPowerLink &c = gClients[i];
-        if (!c.glink) c.glink = qcom_glink_channel(&gGlink, c.name, c.intent_size, c.intent_count, c.storage, &glue, &c, 0);
+        if (!c.glink) {
+            const int openNow = (strcmp(c.name, "IPCRTR") == 0) ? 1 : 0;
+            c.glink = qcom_glink_channel(&gGlink, c.name, c.intent_size, c.intent_count, c.storage, &glue, &c, openNow);
+        }
     }
     IOLockUnlock(gClientLock);
 }
@@ -730,7 +733,10 @@ void adspThread(void *, wait_result_t) {
     stage(StMapped);
     survey();
     stage(StSurveyed);
-    if (mode < 2 || !start() || !startGlink()) return;
+    if (mode < 2 || !start()) return;
+    /* Register IPCRTR QRTR ALS client before GLINK starts so ADSP's OPEN("IPCRTR") matches immediately. */
+    (void)tb710fu_adsp_trigger_als(1);
+    if (!startGlink()) return;
     // Retry a queued send well within the audio client's 250 ms command deadline.
     // Leave the worker idle when no client needs room or an intent.
     for (;;) {
@@ -802,6 +808,31 @@ extern "C" void tb710fu_adsp_report(void) {
     }
     IOLockUnlock(gClientLock);
     if (found) printf("TB710FU ADSP: adsp_apps queued=%u sent=%u rx_done=%u\n", queued, sent, done);
+}
+
+extern "C" void tb710fu_qrtr_als_start(void);
+extern "C" void tb710fu_qrtr_als_tick(void);
+
+static void alsWorkerThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "tb710fu-als");
+    for (;;) {
+        IOSleep(80);
+        tb710fu_qrtr_als_tick();
+    }
+}
+
+static volatile int gAlsStarted = 0;
+
+extern "C" int tb710fu_adsp_trigger_als(int start) {
+    if (!start) return __atomic_load_n(&gAlsStarted, __ATOMIC_ACQUIRE);
+    if (!__atomic_exchange_n(&gAlsStarted, 1, __ATOMIC_ACQ_REL)) {
+        tb710fu_qrtr_als_start();
+        thread_t alsThread = nullptr;
+        if (kernel_thread_start(alsWorkerThread, nullptr, &alsThread) == KERN_SUCCESS) {
+            thread_deallocate(alsThread);
+        }
+    }
+    return 1;
 }
 
 extern "C" void tb710fu_adsp_probe(void) {

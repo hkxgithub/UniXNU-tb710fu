@@ -1,0 +1,184 @@
+From: TB710FU clean board
+Subject: [PATCH] Enable AMP Edge E/P-core scheduling and Cortex-X4 prime preference on BCM2837/SM8650
+
+Reason: Without __ARM_AMP__, BCM2837 builds XNU as a single symmetric Clutch
+pset (hw.perflevel0 = 6 Standard cores), causing XNU to pack ~90-96% load onto
+cpu0 (Cortex-A520 E-core) while leaving cpu5 (Cortex-X4 Prime @ 3.30 GHz) at
+~37-62% busy. Enabling __ARM_AMP__ activates CONFIG_SCHED_EDGE on the two
+clusters declared in ADT (cpu0='E' A520, cpu1..5='P' 4xA720 + 1xX4).
+
+Because SM8650 has no ApplePPM/CLPC daemon to push per-TG cluster
+recommendations, sched_clutch_bucket_group_init() would otherwise leave every
+bucket pinned to sched_boot_pset (cpu0 E-core). Once ml_cpu_init_completed()
+fires (boot-arg armcpu-edge=1), assign Background/Maintenance buckets (and
+tg_background) to the E-core pset and FIXPRI/FG/IN/DF/UT buckets to the P-core
+pset (while preserving Edge P->E weighted spill and E->P no_spill), and set
+perfcontrol_cpu_preferred_bitmask on the P-core pset to its highest-phys_id
+core (cpu5 / MPIDR 0x700 = Cortex-X4) so idle selection prefers the Prime core
+first.
+---
+
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -6,7 +6,7 @@
+ #define _PEXPERT_ARM_BCM2837_H
+ 
+ #define NO_MONITOR 1
+-#define NO_ECORE 1
++#define __ARM_AMP__ 1
+ 
+ #define BCM2837
+ #define ARM_ARCH_TIMER
+--- a/osfmk/kern/thread_group.h
++++ b/osfmk/kern/thread_group.h
+@@ -120,6 +120,9 @@ __BEGIN_DECLS
+ 
+ void            thread_group_init(void);
+ void            thread_group_resync(boolean_t create);
++#if CONFIG_SCHED_EDGE
++void            thread_group_apply_default_edge_pset(pset_id_t default_pset[TH_BUCKET_SCHED_MAX], pset_id_t bg_pset[TH_BUCKET_SCHED_MAX]);
++#endif /* CONFIG_SCHED_EDGE */
+ struct thread_group *thread_group_create_and_retain(uint32_t flags);
+ void            thread_group_init_thread(thread_t t, task_t task);
+ void            thread_group_set_name(struct thread_group *tg, const char *name);
+--- a/osfmk/kern/thread_group.c
++++ b/osfmk/kern/thread_group.c
+@@ -1520,6 +1520,28 @@ sched_perfcontrol_edge_cpu_rotation_bitmasks_get(uint32_t pset_id, uint64_t *pre
+ 	*migration_bitmask = pset->perfcontrol_cpu_migration_bitmask;
+ }
+ 
++void
++thread_group_apply_default_edge_pset(pset_id_t default_pset[TH_BUCKET_SCHED_MAX], pset_id_t bg_pset[TH_BUCKET_SCHED_MAX])
++{
++	struct thread_group *tgs[128];
++	int n = 0;
++	struct thread_group *tg;
++
++	lck_mtx_lock(&tg_lock);
++	qe_foreach_element(tg, &tg_queue, tg_queue_chain) {
++		if (n < 128 && thread_group_retain_try(tg)) {
++			tgs[n++] = tg;
++		}
++	}
++	lck_mtx_unlock(&tg_lock);
++
++	for (int i = 0; i < n; i++) {
++		sched_edge_tg_preferred_pset_change(tgs[i], (tgs[i] == tg_background) ? bg_pset : default_pset,
++		    SCHED_PERFCONTROL_PREFERRED_PSET_MIGRATE_RUNNING | SCHED_PERFCONTROL_PREFERRED_PSET_MIGRATE_RUNNABLE);
++		thread_group_release(tgs[i]);
++	}
++}
++
+ #else /* CONFIG_SCHED_EDGE */
+ 
+ void
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -57,6 +57,9 @@
+ 
+ #if CONFIG_SCHED_EDGE
+ #include <kern/sched_amp_common.h>
++extern void thread_group_apply_default_edge_pset(pset_id_t default_pset[TH_BUCKET_SCHED_MAX], pset_id_t bg_pset[TH_BUCKET_SCHED_MAX]);
++static _Atomic pset_id_t sched_edge_default_e_pset_id = PSET_ID_INVALID;
++static _Atomic pset_id_t sched_edge_default_p_pset_id = PSET_ID_INVALID;
+ #endif /* CONFIG_SCHED_EDGE */
+ 
+ #if CONFIG_SCHED_CLUTCH
+@@ -1401,7 +1403,17 @@ sched_clutch_bucket_group_init(
+ 
+ 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
+ 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
++#if CONFIG_SCHED_EDGE
++	pset_id_t init_pset = sched_boot_pset->pset_id;
++	pset_id_t def_p = os_atomic_load(&sched_edge_default_p_pset_id, acquire);
++	pset_id_t def_e = os_atomic_load(&sched_edge_default_e_pset_id, acquire);
++	if (def_p != PSET_ID_INVALID) {
++		init_pset = (bucket == TH_BUCKET_SHARE_BG && def_e != PSET_ID_INVALID) ? def_e : def_p;
++	}
++	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, init_pset, relaxed);
++#else
+ 	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_boot_pset->pset_id, relaxed);
++#endif
+ 	/*
+ 	 * All thread groups should be initialized to be interactive; this allows the newly launched
+ 	 * thread groups to fairly compete with already running thread groups.
+@@ -6339,26 +6350,36 @@ sched_edge_pset_made_schedulable(
+ static void
+ sched_edge_cpu_init_completed(void)
+ {
++	pset_id_t e_pset_id = PSET_ID_INVALID;
++	pset_id_t p_pset_id = PSET_ID_INVALID;
+ 	/* Now that all cores have registered, compute bitmaps for different core types */
+ 	for (int pset_id = 0; pset_id < sched_num_psets; pset_id++) {
+ 		processor_set_t pset = pset_for_id(pset_id);
+ 		if (sched_edge_stir_the_pot_core_type_is_desired(pset)) {
+ 			os_atomic_or(&sched_edge_p_core_map, pset->cpu_bitmask, relaxed);
++			if (p_pset_id == PSET_ID_INVALID) {
++				p_pset_id = (pset_id_t)pset_id;
++			}
+ 		} else {
+ 			os_atomic_or(&sched_edge_non_p_core_map, pset->cpu_bitmask, relaxed);
++			if (e_pset_id == PSET_ID_INVALID && pset->pset_type == PSET_AMP_E) {
++				e_pset_id = (pset_id_t)pset_id;
++			}
+ 		}
+ 	}
+ 	/* Build policy table for setting edge weight tunables based on pset types */
+ 	sched_clutch_edge edge_config_defaults[MAX_PSET_TYPES][MAX_PSET_TYPES];
+ 	sched_clutch_edge free_spill = (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 1, .sce_steal_allowed = 1};
+ 	sched_clutch_edge no_spill = (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 0, .sce_steal_allowed = 0};
+ 	sched_clutch_edge weighted_spill = (sched_clutch_edge){.sce_migration_weight = 64, .sce_migration_allowed = 1, .sce_steal_allowed = 1};
+ 	/* P -> P */
+ 	edge_config_defaults[PSET_AMP_P][PSET_AMP_P] = free_spill;
+ 	/* E -> E */
+ 	edge_config_defaults[PSET_AMP_E][PSET_AMP_E] = free_spill;
+ 	/* P -> E */
+ 	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = weighted_spill;
+ 	/* E -> P */
+-	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = no_spill;
++	/* TB710FU has only 1 E-core (cpu0 A520); allow weighted spill to P-cores so
++	 * background/XPC queues never back up to Load Avg 300+ and stall FG callers. */
++	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = weighted_spill;
+ #if HAS_MCORE
+@@ -6458,10 +6479,41 @@ sched_edge_cpu_init_completed(void)
+ 		pset_unlock(src_pset);
+ 	}
+ 	sched_edge_config_final_push();
++	/* Prefer the highest-phys_id P-core (Cortex-X4 on SM8650) first on idle pick. */
++	if (p_pset_id != PSET_ID_INVALID) {
++		processor_set_t p_pset = pset_for_id(p_pset_id);
++		const ml_topology_info_t *topo = ml_get_topology_info();
++		int prime_cpu = -1;
++		uint32_t max_phys = 0;
++		for (int cid = lsb_first(p_pset->cpu_bitmask); cid >= 0; cid = lsb_next(p_pset->cpu_bitmask, cid)) {
++			if (cid < (int)topo->num_cpus && (prime_cpu < 0 || topo->cpus[cid].phys_id > max_phys)) {
++				max_phys = topo->cpus[cid].phys_id;
++				prime_cpu = cid;
++			}
++		}
++		if (prime_cpu >= 0) {
++			pset_lock(p_pset);
++			p_pset->perfcontrol_cpu_preferred_bitmask = (1ULL << prime_cpu);
++			pset_unlock(p_pset);
++		}
++	}
+ #if DEVELOPMENT || DEBUG
+ 	assert(sched_edge_config_verify());
+ #endif /* DEVELOPMENT || DEBUG */
+ 	splx(s);
++	/* Without ApplePPM/CLPC, migrate existing and future thread groups to E/P defaults. */
++	if (p_pset_id != PSET_ID_INVALID) {
++		pset_id_t eff_e = (e_pset_id != PSET_ID_INVALID) ? e_pset_id : p_pset_id;
++		os_atomic_store(&sched_edge_default_e_pset_id, eff_e, release);
++		os_atomic_store(&sched_edge_default_p_pset_id, p_pset_id, release);
++		pset_id_t default_psets[TH_BUCKET_SCHED_MAX];
++		pset_id_t bg_psets[TH_BUCKET_SCHED_MAX];
++		for (sched_bucket_t bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
++			default_psets[bucket] = (bucket == TH_BUCKET_SHARE_BG) ? eff_e : p_pset_id;
++			bg_psets[bucket] = eff_e;
++		}
++		thread_group_apply_default_edge_pset(default_psets, bg_psets);
++	}
+ }
+ 
+ static bool

@@ -14,7 +14,9 @@ Clean-room [UniXNU](https://github.com/UniXNU/UniXNU) device port bringing nativ
 | --- | --- |
 | **SoC** | Qualcomm Snapdragon 8 Gen 3 (`SM8650Q-AB`, 6-core: 1× Cortex-X4 + 3× Cortex-A720 + 2× Cortex-A520) |
 | **GPU** | Qualcomm Adreno 750v2 (`A750`, GMU + HFI + SMMU, DCVS up to 903 MHz, zero Vulkan / zero Turnip) |
-| **Display** | 11.1" 3200 × 2000 120 Hz LCD (`lenovo,nt36532-wqhd`), 4-pipe zero-copy DPU direct scanout (`VIG0..3`), dual Silergy SY7758 I2C backlight (`i2c6`/`i2c2` @ `0x2e`) |
+| **Display** | 11.1" 3200 × 2000 60/120/144 Hz LCD (`lenovo,nt36532-wqhd`), 4-pipe zero-copy DPU direct scanout (`VIG0..3`), dual Silergy SY7758 I2C backlight (`i2c6`/`i2c2` @ `0x2e`) |
+| **Video Decode** | Qualcomm SM8650 Iris33 VPU (`vpu33_4v.mbn`) + Apps SMMU + `VtParavirt` hardware H.264 / HEVC decode (`VTDecompressionSession`) |
+| **USB / OTG** | SM8650 DWC3 + `AppleUSBXHCI` vtable bridge + UCSI automatic Device/Host role switching (`Tb710fuOtg`, default `tb710fu-otg=1`) |
 | **Touch & Keys** | Novatek NT36532 over QUP1 SE4 SPI (`spi@a90000`, 108-byte point reports) + PMK8550/PM8550 SPMI keys + COM5 virtual HID keyboard (`type <text>`) |
 | **Storage** | Internal UFS (`ufshc@1d84000`, APFS System + persistent writable Data volume) |
 | **Battery** | PMK8550 + PM8550 via ADSP PAS/GLINK (`IOPMPowerSource`) |
@@ -34,14 +36,18 @@ Every status below reflects **actual on-device hardware verification** on TB710F
 | **UEFI & XNU Boot** | **Hardware Verified** | Clean-room UEFI + strict prelinked `kernel.macho` (`26C5035r`), `COM5` USB CDC-ACM live console & diagnostic shell (`help`, `ls`, `cat`, `stat`, `ioreg`, `ps`, `disp`, `frame`, `gpu`, `bl`, `input`, `type`, `wifi`, `edl`, `reboot`) |
 | **Internal UFS & APFS** | **Hardware Verified** | Boots from internal UFS APFS System volume with persistent writable Data volume (`autoLoginUser`) |
 | **CPU EPSS & L3 DVFS** | **Hardware Verified** | `Tb710fuCpuFreq` (`tb710fu-cpufreq=4`) lifts SM8650 boot floor across all 4 domains (`d0=2265`, `d1=2956`, `d2=3302`, `d3=2956`, `L3=2035 MHz`) |
-| **120 Hz Display & DPU Scanout** | **Hardware Verified** | Native 3200 × 2000 120 Hz (`vsync=120`, `fb-gamma=2`, `tb710fu-dpu-scanout=1`, `dpu-scanout=2`), 100% zero-copy 4-pipe DPU direct scanout (`VIG0..3`, `copy=0`, `misses=0`), notch-free ADT |
+| **60/120/144 Hz Display & DPU Scanout** | **Hardware Verified** | Native 3200 × 2000 60/120/144 Hz (`vsync=120`, `fb-gamma=2`, `tb710fu-dpu-scanout=1`, `dpu-scanout=2`), 100% zero-copy 4-pipe DPU direct scanout (`VIG0..3`, `copy=0`, `misses=0`), notch-free ADT (60/120→144 Hz single-frame transition flash deferred) |
 | **Adreno 750 GPU (`NativeMetal`)** | **Hardware Verified** | Zero-Vulkan `NativeMetal@60f4f9f` (`stage=9/9 live=1`, `faults=g:0/gmu:0/gpu:0`, DCVS `903 MHz`, full macOS Desktop, Dock, Control Center, WallpaperAerials) |
+| **Video Decode (`Iris33` + `VtParavirt`)** | **Hardware Verified** | SM8650 Iris33 (`vpu33_4v.mbn`, `phase=2 stage=6 err=0 cb=61 asid=189 oas=36 fault=0 vtpv_rc=1`), end-to-end `VTDecompressionSession` (`RequireHardwareAcceleratedVideoDecoder`) verified for H.264 & HEVC (`DecCreate=0 usingHW=1`) |
+| **USB Host / OTG (`Tb710fuOtg`)** | **Integrated (`dev`)** | PR #3 merged (`mode=1` auto UCSI role switching, `AppleUSBXHCI` vtable cloned, `Tb710fuOtgStatus` Stage 5 active without breaking COM5 CDC; external USB drive Host-mode plug-in verification pending) |
 | **Wi-Fi 7 (WCN7850)** | **Hardware Verified** | `wifi=5` — Stage 4 READY, 2.4/5 GHz RF scan (30–80 APs), `org.unixnu.wifi.control` + `unixnu-wpa_supplicant`, native `IO80211Controller` (`en1`, `IFNET_SUBFAMILY_WIFI`, `Apple80211` UserClient); **connected via macOS Control Center / System Settings** (>1 GB real traffic, zero drops) |
 | **Bluetooth (WCN7850)** | **Hardware Verified** | `bt=4` — 3 Mbaud <1 s firmware load (`hmtbtfw20.tlv` + `hmtnv20.bin`, `BTFW.HAMILTON.2.0.1-00442-PATCHZ-1`), QCA IBS (`0xFE/0xFD/0xFC`), Apple/Broadcom VSC shim (`0xFC79`/`0xFC5A`/`0x0C5A`/`0x0C5B` + LE `oat`), `/dev/cu.BLTH` + native `bluetooth` IOService; **`BlueTool` + `bluetoothd` online and working via macOS Control Center / System Settings** |
 | **Touchscreen & Virtual Keyboard** | **Hardware Verified** | NT36532 SPI (`tb710fu-touch=3`) 108-byte multi-touch + SPMI Power/Vol keys (`tb710fu-keys=1`) + `TB710FU Keyboard` virtual USB HID keyboard (`type <text>` over COM5) |
 | **Backlight PM & Sleep/Wake** | **Hardware Verified** | Dual SY7758 (`i2c6`/`i2c2` @ `0x2e`, `tb710fu-backlight=2`) with native brightness controls, Display PM hooks and short-press Power sleep/wake |
 | **Battery (ADSP GLINK)** | **Hardware Verified** | `Tb710fuAdsp` + `Tb710fuBattery` (`IOPMPowerSource`), live battery percentage & voltage in menu bar |
 | **Internal Speakers** | **Hardware Verified** | `TB710FU Speakers` is the native CoreAudio stereo output at 48 kHz. All four amplifiers enabled output during the stereo test, and the user confirmed normal playback after the fourth amplifier was restored. |
+| **Internal Microphone (WCD9395)** | **In Progress (`dev`)** | ADSP PRM votes (`MACRO`/`DCODEC`/`TX_CORE_MCLK`) verified `status=0`; `swr2` (`0x06D30000`) frame-gen bring-up and CoreAudio input HAL deployment in progress |
+| **Auto-Brightness (ALS / SSC)** | **In Progress (`dev`)** | QRTR ↔ SSC (`sns_client_api` `0x190 @ 5:21`) verified; physical sensor registration (FastRPC registry or direct QUP I2C ALS polling) in progress |
 | **Camera** | **Planned** | Camera sensor support |
 
 ---
@@ -65,8 +71,10 @@ Every status below reflects **actual on-device hardware verification** on TB710F
 | `package/Tb710fuA750/` | Adreno 750v2 GMU/HFI/SMMU/DCVS kernel driver (`libTb710fuA750.a`) |
 | `package/GopDisplayStart.cpp`, `package/GopDisplaySupport.cpp` | macOS 27 `IOMobileFramebufferLegacy` runtime vtable adoption, 120 Hz zero-copy 4-pipe DPU direct scanout, PM hooks, and `frame` capture |
 | `package/Tb710fuInput/` | NT36532 GENI SPI touchscreen, SPMI hardware buttons, virtual HID keyboard (`type`), QUP1 clock voter, and dual SY7758 GENI I2C backlight PM |
-| `package/Tb710fuAdsp/`, `package/Tb710fuPower/` | ADSP PAS/GLINK transport and `IOPMPowerSource` battery driver |
-| `package/Tb710fuAudio/`, `hal/` | AudioReach playback graph, AW88461 amplifier control, and the CoreAudio HAL |
+| `package/Tb710fuAdsp/`, `package/Tb710fuPower/` | ADSP PAS/GLINK/QRTR transport, SSC ALS diagnostics, and `IOPMPowerSource` battery driver |
+| `package/Tb710fuIris/` | SM8650 Iris33 VPU + Apps SMMU + VFS firmware loader + `VtParavirt` hardware H.264/HEVC video decode (`libTb710fuIris.a`) |
+| `package/Tb710fuOtg/` | SM8650 DWC3 + `AppleUSBXHCI` vtable bridge + UCSI automatic USB Host/Device role manager (`libTb710fuOtg.a`) |
+| `package/Tb710fuAudio/`, `hal/` | AudioReach playback/capture graph, AW88461 amplifier control, WCD9395/`swr2` mic bring-up, and the CoreAudio HAL |
 | `package/Tb710fuCpuFreq.cpp`, `package/Tb710fuEthernet.cpp` | SM8650 EPSS/L3 frequency scaling and synthetic `en0` for `clocksyncd` |
 | `package/Tb710fuUsbCdc/` | DWC3 USB CDC-ACM early console, panic loop, and interactive COM5 diagnostic shell |
 | `package/Tb710fuSourceStorage/`, `package/Source*.cpp` | Internal UFS + APFS root binding (`libTb710fuSourceStorage.a`) |
