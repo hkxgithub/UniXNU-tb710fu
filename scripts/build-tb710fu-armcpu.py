@@ -1,14 +1,8 @@
 #!/usr/bin/env python3
-"""Build TB710FU ArmCpu archive with SM8650 SPI IPI distributor race fix.
+"""Build the pinned ArmCpu sleep driver with TB710FU LPI and PON support.
 
-Origin-Commit: breezeczz/UniXNU-caihong@5052611 (patches/armcpu/opd2404-spi-ipi-routes.patch)
-Reason: Upstream ArmCpu::initCPU() calls spiIpiConfigure() on every secondary CPU in
-parallel without locking, performing concurrent RMW on shared GICD_IGROUPR[31] and
-GICD_ICFGR[63] for SPI IPIs 1008..1015 without masking ICENABLER or waiting for RWP.
-On SM8650 (6 cores), that race corrupts IPI group/trigger routing, causing random Group-0
-FIQ resets and multi-minute TLB shootdown stalls during dyld shared cache munmap.
-Program all board SPI IPI routes once on CPU 0 before releasing secondary CPUs, and make
-armcpu_ipi_sent atomic. Never edits fetched .work/UniXNU/ sources.
+The upstream driver already serializes boot CPU SPI-IPI setup. Preserve its
+resume path and the existing board-specific PCIe LPI dispatch.
 """
 import hashlib
 import importlib.util
@@ -81,55 +75,24 @@ def sha(path):
 
 def transform_armcpu(text):
     patches = (
-        (
-            'volatile uint32_t armcpu_gic_boot[8];\n',
-            'volatile uint32_t armcpu_gic_boot[8];\n'
-            'volatile uint32_t armcpu_tb710fu_spi_ipi_config;\n',
-        ),
-        (
-            '  write32 (dist, 0x100 + (id / 32) * 4, 1U << (id % 32));\n'
-            '  __asm__ volatile ("dsb sy" ::: "memory");\n'
-            '}\n',
-            '  write32 (dist, 0x100 + (id / 32) * 4, 1U << (id % 32));\n'
-            '  __asm__ volatile ("dsb sy" ::: "memory");\n'
-            '}\n\n'
-            'static bool waitClear (uintptr_t base, unsigned offset, uint32_t mask);\n\n'
-            '// Program every selected SPI IPI route once on CPU 0 before secondary CPUs start.\n'
-            'static void configureBootSpiIpis (uintptr_t dist)\n'
-            '{\n'
-            '  const auto *topology = ml_get_topology_info ();\n'
-            '  uint32_t mask = 0;\n'
-            '  for (unsigned i = 0; i < topology->num_cpus; ++i) {\n'
-            '    const unsigned core = ml_get_cpu_number (topology->cpus[i].phys_id);\n'
-            '    if (core < ARMCPU_SMP_SLOTS) mask |= 1U << ((kIpiSpiBase + core) % 32);\n'
-            '  }\n'
-            '  const unsigned word = (kIpiSpiBase / 32) * 4;\n'
-            '  write32 (dist, 0x180 + word, mask);\n'
-            '  if (!waitClear (dist, 0, 1U << 31)) panic ("TB710FU: cannot mask SPI IPIs for setup");\n'
-            '  write32 (dist, 0x280 + word, mask);\n'
-            '  for (unsigned i = 0; i < topology->num_cpus; ++i) {\n'
-            '    const uint32_t affinity = topology->cpus[i].phys_id;\n'
-            '    const unsigned core = ml_get_cpu_number (affinity);\n'
-            '    if (core < ARMCPU_SMP_SLOTS) spiIpiConfigure (dist, core, affinity);\n'
-            '  }\n'
-            '  armcpu_tb710fu_spi_ipi_config = read32 (dist, 0xc00 + (kIpiSpiBase / 16) * 4);\n'
-            '}\n',
-        ),
-        (
-            '    enableGic ();\n'
-            '    if (gSpiIpi) { spiIpiConfigure (gDist, logicalId, affinity); }\n',
-            '    enableGic ();\n',
-        ),
-        (
-            '  enableGic ();\n'
-            '  if (gSpiIpi) { spiIpiConfigure (gDist, logicalId, affinity); }\n',
-            '  enableGic ();\n'
-            '  if (gSpiIpi) { configureBootSpiIpis (gDist); }\n',
-        ),
-        (
-            '  armcpu_ipi_sent = armcpu_ipi_sent + 1;\n',
-            '  __atomic_fetch_add (&armcpu_ipi_sent, 1, __ATOMIC_RELAXED);\n',
-        ),
+        # Always arm a deadline in the experimental configuration, even if
+        # PMIC observer reads fail. No change to the default sleep-disabled boot.
+        ('    gSleepWakeAfterS = wakeAfter;',
+         '    gSleepWakeAfterS = wakeAfter && wakeAfter <= 86400 ? wakeAfter : 30;'),
+        # No driver owns the shared PMIC interrupt yet. Use the existing
+        # virtual timer to sample PON without acknowledging other APIDs.
+        ('  const uint64_t tickTicks = board != nullptr && board->tick != nullptr && board->tick_s != 0 ? uint64_t (board->tick_s) * gCounterHz : 0;',
+         '  const uint64_t tickTicks = board && board->should_wake ? gCounterHz / 50u : 0;'),
+        ('        board->tick ();',
+         '        if (board->should_wake (kVirtualTimerPpi)) { reason = ArmcpuWakeSource; }'),
+        ('      if (event == ArmcpuTimerWake) {',
+         '      if (reason == ArmcpuWakeSource) { break; }\n'
+         '      if (event == ArmcpuTimerWake) {'),
+        # LPIs are outside the GICD SPI mask. Leave the pending MSI for its
+        # normal driver on resume instead of spinning on HPPIR with IRQs masked.
+        ('    if (intid >= 1020) { continue; }',
+         '    if (intid >= 8192) { reason = ArmcpuWakeStorm; break; }\n'
+         '    if (intid >= 1020) { continue; }'),
         # GICv3 LPI dispatch. Origin: fakerUZI/tb710fu-macos
         # patches/armcpu/0001-dispatch-gicv3-lpis.patch (same board). A PCIe MSI
         # on SM8650 arrives as an LPI (INTID >= 8192); the pinned handler treats
@@ -175,7 +138,7 @@ def transform_armcpu(text):
             '      }\n'
             '    }\n'
             '    armcpu_irq_phase=6;\n'
-            '    __asm__ volatile ("msr icc_eoir1_el1, %0; isb" :: "r" (id) : "memory");\n'
+            '    __asm__ volatile ("msr icc_eoir1_el1, %0\\n\\tisb" :: "r" (id) : "memory");\n'
             '  }\n',
             '    } else {\n'
             '      core.deviceInterrupts = core.deviceInterrupts + 1;\n'
@@ -193,7 +156,7 @@ def transform_armcpu(text):
             '      }\n'
             '    }\n'
             '    armcpu_irq_phase=6;\n'
-            '    __asm__ volatile ("msr icc_eoir1_el1, %0; isb" :: "r" (id) : "memory");\n'
+            '    __asm__ volatile ("msr icc_eoir1_el1, %0\\n\\tisb" :: "r" (id) : "memory");\n'
             '    // This board does not configure extended peripheral IRQs. Complete the\n'
             '    // acknowledge without touching legacy distributor registers or draining\n'
             '    // an unowned level source forever.\n'
@@ -219,7 +182,11 @@ def main():
     framework = catalog.resolve().parent
     target = load_helper('tb710fu_armcpu_target', framework / 'scripts/kernel_target.py')
 
-    src = framework / 'drivers/ArmCpu/ArmCpu.cpp'
+    driver = tree / 'refer/Tb710fuArmCpu'
+    src = driver / 'ArmCpu.cpp'
+    revision = subprocess.check_output(['git', '-C', str(driver), 'rev-parse', 'HEAD'], text=True).strip()
+    if revision != '7620b6517dd101e13467d1bf7eb27602ea6b2d2a':
+        raise SystemExit('Unexpected ArmCpu revision')
     if not src.is_file():
         raise SystemExit(f'Missing pinned ArmCpu source: {src}')
 
@@ -263,7 +230,7 @@ def main():
         '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
         '-Wno-c99-designator', '-Wno-reorder-init-list',
         '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier',
-        '-Wno-overriding-option', '-I', str(tree / '.cache/xnu-work/osfmk'),
+        '-Wno-overriding-option', '-I', str(tree / '.cache/xnu-work/osfmk'), '-I', str(driver),
     ])
     cmd = [f'--target={target.TRIPLE}' if v.startswith('--target=') else v for v in cmd]
     (out / 'compile-command.json').write_text(json.dumps(cmd, indent=2) + '\n')
@@ -285,7 +252,7 @@ def main():
             p = records / name
             if p.is_file():
                 p.unlink()
-    print(f'ArmCpu (TB710FU SPI-IPI fix): -Werror build and {target.TRIPLE} object audit passed')
+    print(f'ArmCpu (TB710FU standby + LPI): -Werror build and {target.TRIPLE} object audit passed')
 
 
 if __name__ == '__main__':

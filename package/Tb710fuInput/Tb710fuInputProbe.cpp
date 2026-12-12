@@ -31,6 +31,13 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMessage.h>
+#include "ArmCpuSleep.h"
+#include "Tb710fuStandby.h"
+
+extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *);
+extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats;
+extern "C" unsigned int tb710fu_wake_ready;
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -1446,6 +1453,71 @@ void touch_start(void)
 
 /* ---- key path ---- */
 
+// TB710FU Ubuntu DT: PMK8550 PON 0x13 bit 7. PDC pin 1 / INTID 513
+// is shared by the PMIC arbiter. Do not consume or clear other APIDs.
+// Only the boot CPU runs in the wait. Use the bounded SPMI observer
+// already mapped for keys. No sleeping, logging or HID calls in this path.
+Tb710fuWakeFilter gWakeFilter;
+uint32_t gKeyResume;
+uint32_t gWakeByPower;
+
+void prepareStandby()
+{
+    gWakeFilter = {};
+    __atomic_store_n(&gWakeByPower, 0u, __ATOMIC_RELEASE);
+}
+
+int checkStandbyPower(uint32_t intid)
+{
+    if (intid != 27u) return 0; // ArmCpu virtual timer PPI
+    uint8_t value = 0;
+    const int rc = tb710fu_spmi_read8(&gSpmi, gKeys.pon_apid, TB710FU_PON_RT_STS, &value);
+    if (!gWakeFilter.sample(rc == 0, (value & TB710FU_PON_GEN3_KPDPWR) != 0)) return 0;
+    __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
+    return 1;
+}
+
+void restoreStandby()
+{
+    // Consumed by the normal poller before it can submit another HID report.
+    __atomic_store_n(&gKeyResume, 1u, __ATOMIC_RELEASE);
+}
+
+const armcpu_sleep_board gStandbyBoard = {
+    prepareStandby, checkStandbyPower, restoreStandby, nullptr, 0, nullptr, 0
+};
+
+IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *, vm_size_t)
+{
+    auto *root = ::IOService::getPMRootDomain();
+    const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE);
+    if (message == kIOMessageSystemWillPowerOn && power && root) {
+        root->claimSystemWakeEvent(root, 1u, "TB710FU power key");
+    } else if (message == kIOMessageSystemHasPoweredOn) {
+        const auto &st = armcpu_sleep_stats;
+        TB710FU_LOG("resume entries=%u reason=%u power=%u ticks=%u elapsed=%llu cpu_off_failures=%u\\n",
+                    st.entries, st.last_reason, power ? 1u : 0u, st.ticks,
+                    (unsigned long long)st.asleep_ticks, st.cpu_off_failures);
+        if (power && root) root->requestUserActive(gKeysDevice, "PowerButton");
+    }
+    return kIOReturnSuccess;
+}
+
+void registerStandby()
+{
+    unsigned enable = 0;
+    if (!PE_parse_boot_argn("platform-sleep", &enable, sizeof(enable)) || enable != 1) return;
+    uint8_t sample = 0;
+    if (!gKeys.have_pon || tb710fu_spmi_read8(&gSpmi, gKeys.pon_apid, TB710FU_PON_RT_STS, &sample) ||
+        !::IOService::getPMRootDomain() || armcpu_sleep_register(&gStandbyBoard) != 0 ||
+        !registerSleepWakeInterest(standbyNotice, nullptr, nullptr)) {
+        TB710FU_LOG("standby unavailable, retaining sleep-disabled\\n");
+        return;
+    }
+    __atomic_store_n(&tb710fu_wake_ready, 1u, __ATOMIC_RELEASE);
+    TB710FU_LOG("standby ready: PON and timer\\n");
+}
+
 void keys_loop(void);
 
 void keys_thread_entry(void *, wait_result_t)
@@ -1475,11 +1547,21 @@ void keys_loop(void)
     uint64_t pwrDownNs = 0u;
     uint64_t pwrSleepDeadlineNs = 0u;
     bool pwrSwallowed = false;
+    bool releasingWake = false;
+    uint64_t holdUntilNs = 0;
 
     while (!gStop) {
         uint8_t pressed = 0u;
         const uint64_t now = now_ns();
 
+        if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
+            pwrSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
+            prevStable = 0;
+            pwrSwallowed = false;
+            releasingWake = true;
+            tb710fu_key_filter_reset(&gKeyFilter);
+            keys_submit(0);
+        }
         if (pwrSleepDeadlineNs != 0u && now >= pwrSleepDeadlineNs) {
             pwrSleepDeadlineNs = 0u;
             if (!tb710fu_backlight_is_off()) {
@@ -1491,6 +1573,10 @@ void keys_loop(void)
         }
 
         if (tb710fu_keys_sample(&gSpmi, &gKeys, &pressed) == 0) {
+            if (releasingWake) {
+                releasingWake = (pressed & TB710FU_KEY_SAMPLE_POWER) != 0;
+                pressed &= (uint8_t)~TB710FU_KEY_SAMPLE_POWER;
+            }
             /* Two identical 10 ms samples cover the 15 ms debounce the board
              * DTS declares. Repeat is left to macOS: the HID event driver
              * generates it while a Consumer usage stays set. */
@@ -1521,6 +1607,10 @@ void keys_loop(void)
                 } else {
                     pwrSwallowed = false;
                     pwrDownNs = now;
+                    // macOS debounces Consumer Power for 350 ms. Keep short
+                    // taps visible to loginwindow only when resume is armed.
+                    if (__atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE))
+                        holdUntilNs = now + 420000000ull;
                     TB710FU_LOG("keys: power down (awake)\n");
                 }
             }
@@ -1539,6 +1629,7 @@ void keys_loop(void)
             }
 
             uint8_t hidSample = cur;
+            if (now < holdUntilNs && !pwrSwallowed) hidSample |= TB710FU_KEY_SAMPLE_POWER;
             if (pwrSwallowed) hidSample = (uint8_t)(hidSample & ~TB710FU_KEY_SAMPLE_POWER);
             keys_submit(tb710fu_keys_hid_bits(hidSample));
             prevStable = cur;
@@ -1606,6 +1697,7 @@ void keys_start(void)
     thread_deallocate(gKeysThread);
     gKeysThread = nullptr;
     __atomic_store_n(&gKeysReady, 1u, __ATOMIC_RELEASE);
+    registerStandby();
     TB710FU_LOG("keys: poll thread running\n");
 
     gKeyboardDevice = create_hid_device("TB710FU Keyboard", 0x01u, 0x06u, 0x17EFu, 0x0004u,
@@ -1895,6 +1987,7 @@ extern "C" int tb710fu_input_start(void)
  * so a stopped subsystem cannot be restarted in the same boot. */
 extern "C" void tb710fu_input_stop(void)
 {
+    __atomic_store_n(&tb710fu_wake_ready, 0u, __ATOMIC_RELEASE);
     gStop = 1;
     TB710FU_LOG("stop requested\n");
 }

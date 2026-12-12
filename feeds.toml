@@ -21,3 +21,10 @@ name = "XnuPrelink"
 kind = "kit"
 git = "https://github.com/UniXNU/XnuPrelink.git"
 commit = "440589b0c31625f17edf363e24b3c82c51c70bb9"
+
+# Same ArmCpu revision as UniXNU's SM8650 serial SPI-IPI and resume integration.
+[[source]]
+name = "Tb710fuArmCpu"
+kind = "refer"
+git = "https://github.com/UniXNU/ArmCpu.git"
+commit = "7620b6517dd101e13467d1bf7eb27602ea6b2d2a"

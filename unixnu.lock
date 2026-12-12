@@ -12,6 +12,9 @@ commit = "7edb88fbae296fb7c8ce2f64e115e116e566d51c"
 [source."ShengUfsPort"]
 commit = "8f7ea0f20edef952a62233275c2e1ac659f281e2"
 
+[source."Tb710fuArmCpu"]
+commit = "7620b6517dd101e13467d1bf7eb27602ea6b2d2a"
+
 [source."corecrypto-2023"]
 commit = "11fba65b12d8830630e248dfa8344caf8b065f26"
 

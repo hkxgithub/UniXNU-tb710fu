@@ -56,7 +56,7 @@ CPP_SOURCES = [PACKAGE / name for name in (
     'Tb710fuBacklightPm.cpp',
 )]
 HEADERS = [PACKAGE / name for name in (
-    'Tb710fuInputHardware.h', 'Tb710fuInputConfig.h', 'Tb710fuInputHidSlots.h',
+    'Tb710fuStandby.h', 'Tb710fuInputHardware.h', 'Tb710fuInputConfig.h', 'Tb710fuInputHidSlots.h',
     'Tb710fuInput.h', 'Tb710fuMem.h', 'Tb710fuGeni.h', 'GeniI2c.h',
     'Tb710fuBacklightCore.h', 'Tb710fuBacklightControl.h', 'Tb710fuNvt.h', 'Tb710fuNvtFirmware.h',
     'Tb710fuTracker.h', 'Tb710fuHid.h', 'Tb710fuSpmi.h', 'Tb710fuKeys.h',
@@ -413,7 +413,7 @@ def main():
     archive.unlink(missing_ok=True)
     objects, commands = [], {}
     xnu = tree / '.cache/xnu-work'
-    includes = [PACKAGE, xnu / 'osfmk', xnu / 'libkern', xnu / 'bsd']
+    includes = [PACKAGE, tree / 'refer/Tb710fuArmCpu', xnu / 'osfmk', xnu / 'libkern', xnu / 'bsd']
 
     for source in C_SOURCES + BSD_SOURCES:
         output = OUT / (source.stem + '.o')

@@ -21,3 +21,4 @@ patches/xnu/0037-tb710fu-dlil-scheduler-checkpoints.patch whitespace=-space-befo
 patches/xnu/0038-tb710fu-queue-cdc-before-storage.patch whitespace=-space-before-tab,-blank-at-eol
 patches/xnu/0039-tb710fu-raw-bsd-checkpoints.patch whitespace=-space-before-tab,-blank-at-eol
 patches/ufs/0010-event-driven-root-publication.patch whitespace=-blank-at-eol
+patches/xnu/core/0024-tb710fu-platform-sleep.patch whitespace=-space-before-tab,-blank-at-eol
