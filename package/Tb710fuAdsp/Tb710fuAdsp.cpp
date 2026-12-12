@@ -71,7 +71,7 @@ constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480,
 constexpr uint32_t kSpiIpcc = 229, kSpiRsc = 5;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
 constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16;
-constexpr unsigned kClients = 6, kQueue = 8, kMessageMax = 1056;
+constexpr unsigned kClients = 8, kQueue = 16, kMessageMax = 1200;
 constexpr char kFirmwareDefault[] = "/private/var/firmware/qcom/sm8650/xiaoxin/gt";
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va;};
@@ -127,6 +127,7 @@ namespace {
 Tb710fuPowerLink gClients[kClients];
 uint32_t gClientCount;
 IOLock *gClientLock;
+IOLock *volatile gAppsSmmuLock;
 
 void wake(uint32_t bits) {
     __atomic_fetch_or(&gPending, bits, __ATOMIC_RELEASE);
@@ -734,8 +735,11 @@ void adspThread(void *, wait_result_t) {
     survey();
     stage(StSurveyed);
     if (mode < 2 || !start()) return;
-    /* Register IPCRTR QRTR ALS client before GLINK starts so ADSP's OPEN("IPCRTR") matches immediately. */
-    (void)tb710fu_adsp_trigger_als(1);
+    unsigned alsMode = 0;
+    if (!PE_parse_boot_argn("tb710fu-als", &alsMode, sizeof alsMode) || !alsMode) {
+        /* Register legacy IPCRTR QRTR ALS probe only when Tb710fuSensors (tb710fu-als=1) is inactive. */
+        (void)tb710fu_adsp_trigger_als(1);
+    }
     if (!startGlink()) return;
     // Retry a queued send well within the audio client's 250 ms command deadline.
     // Leave the worker idle when no client needs room or an intent.
@@ -785,6 +789,25 @@ extern "C" int tb710fu_power_link_send(Tb710fuPowerLink *c, const void *data, ui
     IOLockUnlock(gClientLock);
     wake(kEvSend);
     return 0;
+}
+
+extern "C" int tb710fu_adsp_is_ready(void) {
+    return gGlinkStarted && native_tb710fu_adsp_stats[0] >= StGlink && !(gSlave & kFatal);
+}
+
+extern "C" int tb710fu_adsp_has_fatal(void) {
+    return (gSlave & kFatal) != 0;
+}
+
+extern "C" IOLock *tb710fu_apps_smmu_lock(void) {
+    IOLock *lock = __atomic_load_n(&gAppsSmmuLock, __ATOMIC_ACQUIRE);
+    if (lock) return lock;
+    IOLock *fresh = IOLockAlloc(), *expected = nullptr;
+    if (!fresh) return nullptr;
+    if (__atomic_compare_exchange_n(&gAppsSmmuLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return fresh;
+    IOLockFree(fresh);
+    return expected;
 }
 
 extern "C" void tb710fu_adsp_report(void) {

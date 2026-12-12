@@ -390,6 +390,34 @@ uint32_t gBlVoteBefore = 0u;
 uint32_t gBlVoteHeld = 0u;
 uint32_t gBlVoteAfter = 0u;
 
+// Ambient-light auto-brightness state (protected by gBlLock)
+int gAutoEnabled = 0;
+bool gAutoHasLux = false;
+bool gAutoJumpNext = true;
+uint32_t gAutoLastMlux = 0u;
+uint32_t gAutoEmaMlux = 0u;
+uint32_t gAutoBaseLevel = 0u;
+uint32_t gAutoGoalLevel = 0u;
+int32_t gAutoTrim = 0;
+uint32_t gAutoSets = 0u;
+
+static uint32_t clamp_auto_level(int32_t v)
+{
+    if (v < 40) return 40u;
+    if (v > (int32_t)TB710FU_SY7758_MAX_LEVEL) return TB710FU_SY7758_MAX_LEVEL;
+    return (uint32_t)v;
+}
+
+static void record_manual_trim_locked(uint32_t level)
+{
+    if (!gAutoEnabled || !gAutoHasLux || !gAutoBaseLevel) return;
+    int32_t delta = (int32_t)level - (int32_t)gAutoBaseLevel;
+    if (delta < -2800) delta = -2800;
+    if (delta > 2800) delta = 2800;
+    gAutoTrim = delta;
+    gAutoGoalLevel = clamp_auto_level((int32_t)gAutoBaseLevel + gAutoTrim);
+}
+
 EngineState gEngines[2] = {
     {TB710FU_I2C6_BASE, UINT64_C(0x0F138000), 6u, 0x62Cu, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
      {0, 0}, 0, 0, false, false, true, 0, 0, 0, false, 0, 0},
@@ -709,6 +737,7 @@ void apply_native_brightness(thread_call_param_t, thread_call_param_t)
     const uint32_t level = static_cast<uint32_t>(request);
     if (level) {
         if (set_panel_level_locked(level) == 0) {
+            record_manual_trim_locked(level);
             __atomic_add_fetch(&gBlNativeSets, 1u, __ATOMIC_RELAXED);
         } else {
             // A failed attempt only clears its own target so a repeated
@@ -786,7 +815,10 @@ extern "C" bool tb710fu_backlight_power(bool on)
     gBlLastResult = run_backlight_op(on ? kOpPowerOn : kOpPowerOff, 0u);
     if (gBlLastResult == 0) {
         __atomic_store_n(&gBlPanelOff, on ? 0u : 1u, __ATOMIC_RELEASE);
-        if (on) ++gBlWakes;
+        if (on) {
+            ++gBlWakes;
+            gAutoJumpNext = true;
+        }
         else ++gBlSleeps;
         BL_LOG("power %s ok (sleeps=%u wakes=%u level=%u/%u)\n",
                on ? "ON" : "OFF", gBlSleeps, gBlWakes, gEngines[0].curLevel, gEngines[1].curLevel);
@@ -851,9 +883,112 @@ extern "C" int tb710fu_backlight_panel_set(int percent)
     IOLock *lock = ensure_bl_lock();
     if (!lock) return ENOMEM;
     IOLockLock(lock);
-    const int error = set_panel_level_locked(tb710fu_backlight_level_for_percent((unsigned)percent));
+    const uint32_t level = tb710fu_backlight_level_for_percent((unsigned)percent);
+    const int error = set_panel_level_locked(level);
+    if (error == 0) record_manual_trim_locked(level);
     IOLockUnlock(lock);
     return error;
+}
+
+extern "C" void tb710fu_backlight_auto_enable(int enabled)
+{
+    IOLock *lock = ensure_bl_lock();
+    if (!lock) return;
+    IOLockLock(lock);
+    gAutoEnabled = enabled ? 1 : 0;
+    if (gAutoEnabled) gAutoJumpNext = true;
+    IOLockUnlock(lock);
+}
+
+extern "C" int tb710fu_backlight_auto_get_enabled(void)
+{
+    IOLock *lock = ensure_bl_lock();
+    if (!lock) return 0;
+    IOLockLock(lock);
+    const int v = gAutoEnabled;
+    IOLockUnlock(lock);
+    return v;
+}
+
+extern "C" void tb710fu_backlight_auto_lux(uint32_t milli_lux)
+{
+    IOLock *lock = ensure_bl_lock();
+    if (!lock) return;
+    IOLockLock(lock);
+    gAutoLastMlux = milli_lux;
+    if (!gAutoHasLux || gAutoJumpNext) {
+        gAutoEmaMlux = milli_lux;
+    } else {
+        // Asymmetric EMA: 40% new weight on brightening, 25% on darkening for calm indoor feel
+        const uint32_t w = (milli_lux > gAutoEmaMlux) ? 4u : 2u;
+        gAutoEmaMlux = (uint32_t)(((uint64_t)gAutoEmaMlux * (10u - w) + (uint64_t)milli_lux * w) / 10u);
+    }
+    gAutoHasLux = true;
+    const uint32_t base = tb710fu_backlight_level_for_mlux(gAutoEmaMlux);
+    const uint32_t goal = clamp_auto_level((int32_t)base + gAutoTrim);
+    const uint32_t cur = gEngines[0].savedLevel ? gEngines[0].savedLevel : base;
+    const uint32_t diff = (goal > cur) ? (goal - cur) : (cur - goal);
+    // Deadband of 40 levels (~1%) unless jumping immediately on wake or large swing
+    if (gAutoJumpNext || !gAutoBaseLevel || diff >= 40u) {
+        gAutoBaseLevel = base;
+        gAutoGoalLevel = goal;
+    }
+    if (gAutoEnabled && gAutoJumpNext && panel_level_supported() && !tb710fu_backlight_is_off()) {
+        if (set_panel_level_locked(gAutoGoalLevel) == 0) {
+            ++gAutoSets;
+            gAutoJumpNext = false;
+        }
+    }
+    IOLockUnlock(lock);
+}
+
+extern "C" bool tb710fu_backlight_auto_tick(void)
+{
+    IOLock *lock = ensure_bl_lock();
+    if (!lock) return false;
+    IOLockLock(lock);
+    if (!gAutoEnabled || !gAutoHasLux || !gAutoGoalLevel || !panel_level_supported() || tb710fu_backlight_is_off()) {
+        IOLockUnlock(lock);
+        return false;
+    }
+    const uint32_t cur = gEngines[0].savedLevel;
+    const uint32_t goal = gAutoGoalLevel;
+    if (!cur || cur == goal) {
+        IOLockUnlock(lock);
+        return false;
+    }
+    uint32_t next = goal;
+    if (!gAutoJumpNext) {
+        const uint32_t dist = (goal > cur) ? (goal - cur) : (cur - goal);
+        uint32_t step = dist / 4u;
+        if (step < 24u) step = 24u;
+        if (step > 140u) step = 140u;
+        if (dist <= step) {
+            next = goal;
+        } else {
+            next = (goal > cur) ? (cur + step) : (cur - step);
+        }
+    }
+    if (set_panel_level_locked(next) == 0) {
+        ++gAutoSets;
+        gAutoJumpNext = false;
+    }
+    const bool more = (gEngines[0].savedLevel != goal);
+    IOLockUnlock(lock);
+    return more;
+}
+
+extern "C" void tb710fu_backlight_auto_get_info(uint32_t *out_mlux, int32_t *out_trim,
+                                                uint32_t *out_goal, uint32_t *out_cur)
+{
+    IOLock *lock = ensure_bl_lock();
+    if (!lock) return;
+    IOLockLock(lock);
+    if (out_mlux) *out_mlux = gAutoLastMlux;
+    if (out_trim) *out_trim = gAutoTrim;
+    if (out_goal) *out_goal = gAutoGoalLevel;
+    if (out_cur)  *out_cur  = gEngines[0].savedLevel;
+    IOLockUnlock(lock);
 }
 
 extern "C" bool tb710fu_backlight_start_native(int *percent)
