@@ -34,6 +34,7 @@ archives = [
   "build-tb710fu-gop-display.py",
   "build-tb710fu-a750.py",
   "build-tb710fu-power.py",
+  "build-tb710fu-otg.py",
   "build-tb710fu-adsp.py",
   "build-tb710fu-audio.py",
   "build-tb710fu-input.py",
