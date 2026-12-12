@@ -781,13 +781,12 @@ extern "C" void native_legacy_blank_power(bool off)
         }
     }
     if (gBlankPowerMode < 1 || !gBlankBacklightCall) return;
-    if (off) {
-        if (tb710fu_backlight_is_off()) return;
-        __atomic_store_n(&gBlankDesired, 0, __ATOMIC_RELEASE);
-        thread_call_enter(gBlankBacklightCall);
-    } else {
-        if (!__atomic_load_n(&gBlankOwnsOff, __ATOMIC_ACQUIRE)) return;
-        __atomic_store_n(&gBlankDesired, 1, __ATOMIC_RELEASE);
+    // A frame can arrive before the OFF call runs, or during its I2C
+    // transfer. Publish both edges even before the worker owns the blank.
+    // THREAD_CALL_OPTIONS_ONCE re-runs a busy call after the current pass.
+    const int desired = off ? 0 : 1;
+    if (__atomic_exchange_n(&gBlankDesired, desired, __ATOMIC_ACQ_REL) != desired ||
+        (!off && __atomic_load_n(&gBlankOwnsOff, __ATOMIC_ACQUIRE))) {
         thread_call_enter(gBlankBacklightCall);
     }
 }
@@ -796,6 +795,14 @@ extern "C" void native_legacy_power_transition(bool on)
 {
     static int lastState = -1;
     const int next = on ? 1 : 0;
+    if (on) {
+        // Cancel older queued blank requests even when the panel still
+        // appears on. Leave unrelated manual blanking to its owner.
+        native_legacy_blank_power(false);
+        if (gWranglerBacklightCall &&
+            !__atomic_exchange_n(&gWranglerDesired, 1, __ATOMIC_ACQ_REL))
+            thread_call_enter(gWranglerBacklightCall);
+    }
     if (lastState == next && tb710fu_backlight_is_off() == !on) {
         return;
     }

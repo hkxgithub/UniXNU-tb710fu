@@ -29,6 +29,7 @@ extern "C" {
 extern uint64_t tb710fu_cpu_idle_mach(int cpu);
 extern bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 extern uint64_t tb710fu_touch_last_mach(void);
+extern bool tb710fu_backlight_is_off(void);
 extern int tb710fu_a750_temp_deci_c(void);
 }
 
@@ -481,7 +482,9 @@ void governorThread(void *, wait_result_t) {
 
     for (;;) {
         // Deep idle may poll slower; framing and any load keep the 16 ms cadence.
-        IOSleep(fastPoll ? 8 : (deepIdle ? kDeepIdleSleepMs : 16u));
+        const bool quietPanel = deepIdle && !fastPoll && tb710fu_backlight_is_off();
+        IOSleep(quietPanel ? 64u : (fastPoll ? 8 : (deepIdle ? kDeepIdleSleepMs : 16u)));
+        const bool screenOff = tb710fu_backlight_is_off();
         const uint64_t t = mach_absolute_time();
         const uint64_t dt = t - lastT;
         lastT = t;
@@ -491,11 +494,17 @@ void governorThread(void *, wait_result_t) {
         absolutetime_to_nanoseconds(dt, &ns);
         winNs += ns;
 
+        // Background GPU jobs still count toward load. They should not
+        // request a display FPS floor while the physical LEDs are off.
+        if (screenOff) {
+            highFpsEnd = frameEnd = subWinNs = 0;
+            subWinCount = 0;
+        }
         if (frameAbs) {
             uint32_t now = 0, retNow = 0;
             if (native_adreno_fences(&now, &retNow)) {
                 const uint32_t delta = now - submits;
-                if (delta != 0u) {
+                if (!screenOff && delta != 0u) {
                     frameEnd = t + frameAbs;
                     subWinCount += delta;
                 }
@@ -515,7 +524,7 @@ void governorThread(void *, wait_result_t) {
             }
         }
         const uint64_t lastTouch = tb710fu_touch_last_mach();
-        const bool touchBoost = (lastTouch != 0 && t >= lastTouch && (t - lastTouch) < touchBoostAbs);
+        const bool touchBoost = !screenOff && (lastTouch != 0 && t >= lastTouch && (t - lastTouch) < touchBoostAbs);
         const bool highFps = (t < highFpsEnd) || touchBoost;
         const bool framing = (t < frameEnd) || highFps;
         if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
