@@ -255,6 +255,13 @@ static void unmapWindow(Window &w)
 
 static inline uint32_t rd(const Window &w, uint32_t off) { return w.va[off / 4]; }
 static inline void wr(const Window &w, uint32_t off, uint32_t v) { w.va[off / 4] = v; barrier(); }
+static inline uint32_t smmuRd(const Window &w, uint32_t off)
+{
+    const volatile uint32_t *p = w.va + (off / 4u);
+    uint32_t v = 0;
+    __asm__ volatile("ldr %w0, [%1]\ndsb sy" : "=r"(v) : "r"(p) : "memory");
+    return v;
+}
 static inline void smmuWr(const Window &w, uint32_t off, uint32_t v)
 {
     volatile uint32_t *p = w.va + (off / 4u);
@@ -500,9 +507,9 @@ static bool setupCamSmmu()
     IOLock *smmuLock = tb710fu_apps_smmu_lock ? tb710fu_apps_smmu_lock() : nullptr;
     if (smmuLock) IOLockLock(smmuLock);
 
-    const uint32_t idr0 = rd(gCam.smmu, 0x20u);
-    const uint32_t idr1 = rd(gCam.smmu, 0x24u);
-    const uint32_t idr2 = rd(gCam.smmu, 0x28u);
+    const uint32_t idr0 = smmuRd(gCam.smmu, 0x20u);
+    const uint32_t idr1 = smmuRd(gCam.smmu, 0x24u);
+    const uint32_t idr2 = smmuRd(gCam.smmu, 0x28u);
     const unsigned count = (idr0 & 255u) > 128u ? 128u : (idr0 & 255u);
     const unsigned banks = idr1 & 255u;
     const unsigned pages = 1u << (((idr1 >> 28) & 7u) + 1u);
@@ -515,9 +522,9 @@ static bool setupCamSmmu()
 
     bool usedBank[128]{};
     for (unsigned i = 0; i < count; ++i) {
-        const uint32_t smr = rd(gCam.smmu, 0x800u + 4u * i);
+        const uint32_t smr = smmuRd(gCam.smmu, 0x800u + 4u * i);
         if (!(smr & 0x80000000u)) continue;
-        const uint32_t s2cr = rd(gCam.smmu, 0xc00u + 4u * i);
+        const uint32_t s2cr = smmuRd(gCam.smmu, 0xc00u + 4u * i);
         if (((s2cr >> 16) & 3u) == 0u && (s2cr & 255u) < banks)
             usedBank[s2cr & 255u] = true;
     }
@@ -526,9 +533,9 @@ static bool setupCamSmmu()
     for (unsigned ub = 0; ub < banks; ++ub) {
         if (usedBank[ub]) continue;
         const uint32_t cb = (pages + ub) * 4096u;
-        const uint32_t sctlr = rd(gCam.smmu, cb);
-        const uint32_t cbar = rd(gCam.smmu, 0x1000u + 4u * ub);
-        const uint32_t cba2r = rd(gCam.smmu, 0x1800u + 4u * ub);
+        const uint32_t sctlr = smmuRd(gCam.smmu, cb);
+        const uint32_t cbar = smmuRd(gCam.smmu, 0x1000u + 4u * ub);
+        const uint32_t cba2r = smmuRd(gCam.smmu, 0x1800u + 4u * ub);
         if (!(sctlr & 1u) && cbar == 0u && cba2r == 0u) {
             bank = ub;
             break;
@@ -544,8 +551,8 @@ static bool setupCamSmmu()
     smmuWr(gCam.smmu, cb, 0u);
     smmuWr(gCam.smmu, 0x1800u + 4u * bank, 1u);       // CBA2R.VA64 = 1
     smmuWr(gCam.smmu, 0x1000u + 4u * bank, 0x10000u); // CBAR.TYPE = S1_TRANS_S2_BYPASS
-    if (rd(gCam.smmu, cb) != 0u || rd(gCam.smmu, 0x1800u + 4u * bank) != 1u ||
-        rd(gCam.smmu, 0x1000u + 4u * bank) != 0x10000u) {
+    if (smmuRd(gCam.smmu, cb) != 0u || smmuRd(gCam.smmu, 0x1800u + 4u * bank) != 1u ||
+        smmuRd(gCam.smmu, 0x1000u + 4u * bank) != 0x10000u) {
         gCam.smmuStatus = 0x30000u | (bank << 8);
         if (smmuLock) IOLockUnlock(smmuLock);
         return false;
@@ -559,7 +566,7 @@ static bool setupCamSmmu()
         unsigned freeSlot = count;
         bool reused = false, conflict = false;
         for (unsigned i = 0; i < count; ++i) {
-            const uint32_t smr = rd(gCam.smmu, 0x800u + 4u * i);
+            const uint32_t smr = smmuRd(gCam.smmu, 0x800u + 4u * i);
             if (!(smr & 0x80000000u)) {
                 if (freeSlot == count) freeSlot = i;
                 continue;
@@ -567,7 +574,7 @@ static bool setupCamSmmu()
             const uint16_t existingId = smr & 0x7fffu;
             const uint16_t existingMask = (smr >> 16) & 0x7fffu;
             if ((existingId & ~existingMask) == (sid & ~existingMask)) {
-                const uint32_t s2cr = rd(gCam.smmu, 0xc00u + 4u * i);
+                const uint32_t s2cr = smmuRd(gCam.smmu, 0xc00u + 4u * i);
                 if ((((s2cr >> 16) & 3u) == 1u) || (s2cr == bank)) {
                     reused = true;
                 } else {
@@ -579,9 +586,9 @@ static bool setupCamSmmu()
         if (conflict || (!reused && freeSlot >= count)) continue;
         if (!reused) {
             smmuWr(gCam.smmu, 0xc00u + 4u * freeSlot, bank);
-            if (rd(gCam.smmu, 0xc00u + 4u * freeSlot) != bank) continue;
+            if (smmuRd(gCam.smmu, 0xc00u + 4u * freeSlot) != bank) continue;
             smmuWr(gCam.smmu, 0x800u + 4u * freeSlot, 0x80000000u | sid);
-            if (rd(gCam.smmu, 0x800u + 4u * freeSlot) != (0x80000000u | sid)) continue;
+            if (smmuRd(gCam.smmu, 0x800u + 4u * freeSlot) != (0x80000000u | sid)) continue;
         }
         mask |= (1u << s);
     }
@@ -1302,8 +1309,8 @@ static int32_t runCaptureTest(uint32_t sensorSel)
     st.vfeAddrStatus = rd(ife, 0x1478u);
     st.vfeOverflow   = rd(ife, 0x1268u);
     st.vfeViolation  = rd(ife, 0x1264u);
-    st.smmuGfsr      = rd(gCam.smmu, 0x48u);
-    st.smmuCbFsr     = rd(gCam.smmu, cbOff + 0x58u);
+    st.smmuGfsr      = smmuRd(gCam.smmu, 0x48u);
+    st.smmuCbFsr     = smmuRd(gCam.smmu, cbOff + 0x58u);
     st.phySt0        = rd(phy, 0x00c0u);
     st.phySt1        = rd(phy, 0x00c4u);
     st.phySt2        = rd(phy, 0x1014u);

@@ -737,7 +737,15 @@ static int32_t apps_std(SsrCore *c, const Call *k)
     case 30: return refuse(c, "rmdir", k->in_count > 1 ? &k->in[1] : 0);
     case 31: return std_stat(c, k);
     case 32: return refuse(c, "ftrunc", 0);
-    case 33: return refuse(c, "frename", k->in_count > 1 ? &k->in[1] : 0);
+    case 33: {
+        char path[SSP_PATH];
+        if (k->in_count > 1 && text_arg(&k->in[1]) &&
+            ssp_path((const char *)k->in[1].p, k->in[1].n, path, sizeof path) >= 0 &&
+            has_prefix(path, "/mnt/vendor/persist/sensors/")) {
+            return SSR_OK;
+        }
+        return refuse(c, "frename", k->in_count > 1 ? &k->in[1] : 0);
+    }
     default:
         c->status.unknown++;
         if (ordinary(c)) {
