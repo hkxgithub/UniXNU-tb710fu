@@ -372,7 +372,7 @@ struct CameraState {
     uint32_t streamYMin = 0;
     uint32_t streamYMax = 0;
     volatile int32_t focusPos = 280; // GT9772B DAC 160..560 (220=inf, 480=macro)
-    volatile int32_t orientMask = 4; // bit0=rearH bit1=rearV bit2=frontH(default 1) bit3=frontV bits4-5=rearBayer bits6-7=frontBayer
+    volatile int32_t orientMask = 7; // bit0=rearH(1) bit1=rearV(1) bit2=frontH(1) bit3=frontV(0) bits4-5=rearBayer bits6-7=frontBayer
     uint32_t arcAddr[4]{};           // mxc, mmcx, mx, MM1
     uint32_t arcNom[4]{};
     uint32_t mm0Addr = 0;
