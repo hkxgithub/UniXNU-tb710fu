@@ -404,6 +404,7 @@ IOReturn uvc_port_reset(IOService *port, uint32_t delayMs, uint32_t reason)
     raw = uvc_obj.read_bytes()
     sections, symbols = object_layout(raw)
     bindings = {sym: int(va_s, 16) + slide for sym, va_s in fixture['helpers'].items()}
+    data_syms = set()
 
     for key, sub_vt, sub_prefixes in (
         ('controller', '__ZTV27Tb710fuVirtualUvcController',
@@ -419,10 +420,9 @@ IOReturn uvc_port_reset(IOService *port, uint32_t delayMs, uint32_t reason)
         pure = set(c['pure_slots'])
 
         for sym, va_s in c['bindings'].items():
-            # Skip data symbols (gMetaClass / vtable): metaclasses are resolved dynamically at runtime!
-            if sym.endswith('10gMetaClassE') or sym.startswith('__ZTV'):
-                continue
             bindings[sym] = int(va_s, 16) + slide
+            if sym.endswith('10gMetaClassE') or sym.startswith('__ZTV'):
+                data_syms.add(sym)
 
         entries = object_vtable(raw, sections, symbols, sub_vt, len(slots))
         require(all(entries), f'{sub_vt}: missing entries in {len(slots)}-slot vtable')
@@ -449,8 +449,6 @@ IOReturn uvc_port_reset(IOService *port, uint32_t delayMs, uint32_t reason)
         slot_by_div = {d: i for i, (_, d) in enumerate(slots)}
         undef_base = {n for n, nt, _, _ in symbols if (nt & 0x0e) == 0 and base_tag in n}
         for name in sorted(undef_base - set(bindings)):
-            require(not name.endswith('10gMetaClassE') and not name.startswith('__ZTV'),
-                    f'unexpected data symbol reference {name}')
             if name in override_by_sym:
                 bindings[name] = override_by_sym[name]
                 continue
@@ -458,12 +456,15 @@ IOReturn uvc_port_reset(IOService *port, uint32_t delayMs, uint32_t reason)
             require(slot is not None and slot not in pure, f'{name}: unresolved {base_cls} concrete slot')
             bindings[name] = slots[slot][0] + slide
 
-    # 3. Emit CODE-ONLY BTI/B adapter stubs + .original collection addresses (XnuPrelink relocate_original_stubs)
+    # 3. Emit BTI/B adapter stubs + .original collection addresses (XnuPrelink relocate_original_stubs)
     asm_text = '.section __TEXT_EXEC,__text,regular,pure_instructions\n.p2align 2\n'
     asm_addr = ''
     for name, va in sorted(bindings.items()):
-        asm_addr += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
-        asm_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+        if name in data_syms:
+            asm_addr += f'.globl {name}\n.set {name}, {va:#x}\n'
+        else:
+            asm_addr += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+            asm_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
     (OUT / 'uvc-bindings.S').write_text(asm_text)
     (OUT / 'uvc-addresses.S').write_text(asm_addr)
 
