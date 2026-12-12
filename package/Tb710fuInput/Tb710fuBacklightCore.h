@@ -101,6 +101,9 @@ unsigned tb710fu_backlight_level_for_swap_nits(uint64_t bits);
 unsigned tb710fu_backlight_level_for_percent(unsigned percent);
 unsigned tb710fu_backlight_percent_for_level(unsigned level);
 
+/* Logarithmic ambient-light (milli-lux) -> SY7758 12-bit level (1..4080). */
+unsigned tb710fu_backlight_level_for_mlux(uint32_t milli_lux);
+
 enum tb710fu_backlight_pair_result {
     TB710FU_BACKLIGHT_APPLIED,
     TB710FU_BACKLIGHT_FAILED,
