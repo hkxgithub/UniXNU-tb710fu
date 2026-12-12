@@ -255,6 +255,12 @@ static void unmapWindow(Window &w)
 
 static inline uint32_t rd(const Window &w, uint32_t off) { return w.va[off / 4]; }
 static inline void wr(const Window &w, uint32_t off, uint32_t v) { w.va[off / 4] = v; barrier(); }
+static inline void smmuWr(const Window &w, uint32_t off, uint32_t v)
+{
+    volatile uint32_t *p = w.va + (off / 4u);
+    uint32_t reg = v;
+    __asm__ volatile("str %w0, [%1]\ndsb sy" :: "r"(reg), "r"(p) : "memory");
+}
 static inline void upd(const Window &w, uint32_t off, uint32_t mask, uint32_t val)
 {
     wr(w, off, (rd(w, off) & ~mask) | (val & mask));
@@ -535,9 +541,9 @@ static bool setupCamSmmu()
     }
 
     const uint32_t cb = (pages + bank) * 4096u;
-    wr(gCam.smmu, cb, 0u);
-    wr(gCam.smmu, 0x1800u + 4u * bank, 1u);       // CBA2R.VA64 = 1
-    wr(gCam.smmu, 0x1000u + 4u * bank, 0x10000u); // CBAR.TYPE = S1_TRANS_S2_BYPASS
+    smmuWr(gCam.smmu, cb, 0u);
+    smmuWr(gCam.smmu, 0x1800u + 4u * bank, 1u);       // CBA2R.VA64 = 1
+    smmuWr(gCam.smmu, 0x1000u + 4u * bank, 0x10000u); // CBAR.TYPE = S1_TRANS_S2_BYPASS
     if (rd(gCam.smmu, cb) != 0u || rd(gCam.smmu, 0x1800u + 4u * bank) != 1u ||
         rd(gCam.smmu, 0x1000u + 4u * bank) != 0x10000u) {
         gCam.smmuStatus = 0x30000u | (bank << 8);
@@ -572,9 +578,9 @@ static bool setupCamSmmu()
         }
         if (conflict || (!reused && freeSlot >= count)) continue;
         if (!reused) {
-            wr(gCam.smmu, 0xc00u + 4u * freeSlot, bank);
+            smmuWr(gCam.smmu, 0xc00u + 4u * freeSlot, bank);
             if (rd(gCam.smmu, 0xc00u + 4u * freeSlot) != bank) continue;
-            wr(gCam.smmu, 0x800u + 4u * freeSlot, 0x80000000u | sid);
+            smmuWr(gCam.smmu, 0x800u + 4u * freeSlot, 0x80000000u | sid);
             if (rd(gCam.smmu, 0x800u + 4u * freeSlot) != (0x80000000u | sid)) continue;
         }
         mask |= (1u << s);
@@ -906,13 +912,14 @@ static bool ensureSubsysReady()
     }
 
     if (!gCam.subsysMapped) {
+        printf("TB710FU Camera: step map-subsys\n");
         if (!mapWindow(gCam.gcc, kGccBase, 0x30000u) ||
             !mapWindow(gCam.camcc, kCamCcBase, kCamCcSize) ||
             !mapWindow(gCam.cpas, kCamCpasBase, 0x1000u) ||
             !mapWindow(gCam.cci0, kCamCci0Base, 0x1000u) ||
             !mapWindow(gCam.csiphy1, kCsiphy1Base, 0x2000u) ||
             !mapWindow(gCam.csiphy4, kCsiphy4Base, 0x2000u) ||
-            !mapWindow(gCam.ifeLite0, kIfeLite0Base, 0x2800u) ||
+            !mapWindow(gCam.ifeLite0, kIfeLite0Base, 0x3000u) ||
             !mapCameraGpios()) {
             gCam.err = -3;
             return false;
@@ -921,6 +928,8 @@ static bool ensureSubsysReady()
     }
 
     if (!gCam.clocksInit) {
+        printf("TB710FU Camera: step clocks+gdsc (camcc=%p cpas=%p cci0=%p ife=%p)\n",
+               gCam.camcc.va, gCam.cpas.va, gCam.cci0.va, gCam.ifeLite0.va);
         upd(gCam.gcc, kGccCamAhb, 1u, 1u);
         upd(gCam.gcc, kGccCamXo, 1u, 1u);
         upd(gCam.gcc, kGccCamQmipN, 3u, 1u);
@@ -982,6 +991,7 @@ static bool ensureSubsysReady()
         (void)cbcrEnable(gCam.camcc, kCamIfeLiteCphyCb, true);
         (void)cbcrEnable(gCam.camcc, kCamIfeLiteCbcr, true);
 
+        printf("TB710FU Camera: step cpas-qch+cci-reset\n");
         // CPAS / CAMNOC Q-channel handshake
         gCam.qchBefore = rd(gCam.cpas, 0x0060u);
         wr(gCam.cpas, 0x005cu, 0x1u);
@@ -1604,6 +1614,8 @@ static bool bringUpSubsysForProbe()
     gCam.rearPresent = (gCam.rearRc == 0 && gCam.rearId == 0x560d42u);
 
     // Pre-configure Apps SMMU bypass + 2x6 MiB ping-pong DMA buffers at boot while RAM is unfragmented
+    printf("TB710FU Camera: step smmu+dma (front=%u/0x%x rear=%u/0x%x)\n",
+           unsigned(gCam.frontPresent), gCam.frontId, unsigned(gCam.rearPresent), gCam.rearId);
     (void)setupCamSmmu();
     (void)allocDmaBuffer();
 
@@ -1620,7 +1632,7 @@ static bool bringUpSubsysForProbe()
 static void cameraWorker(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "tb710fu-camera");
-    IOSleep(6000);
+    IOSleep(10000);
     (void)bringUpSubsysForProbe();
     tb710fu_uvc_start();
     thread_terminate(current_thread());

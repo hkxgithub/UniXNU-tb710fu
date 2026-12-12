@@ -352,12 +352,42 @@ static int32_t refuse(SsrCore *c, const char *what, const Buf *name)
     return SSR_EUNSUPPORTED;
 }
 
+static int has_prefix(const char *s, const char *p)
+{
+    uint32_t i = 0;
+    for (; p[i]; ++i) if (s[i] != p[i]) return 0;
+    return 1;
+}
+
+static int32_t open_sink(SsrCore *c, const char *path, uint32_t *fd)
+{
+    SntText t;
+    for (uint32_t i = 0; i < SSR_FILES; ++i) {
+        if (c->file[i].used) continue;
+        c->file[i].used = 2;
+        c->file[i].entry = 0;
+        c->file[i].position = 0;
+        *fd = i + 16;
+        c->status.opens++;
+        if (rationed(c, &c->open_lines, kOpenLines)) {
+            begin(c, &t, "sink ");
+            snt_str(&t, path);
+            end(c);
+        }
+        return SSR_OK;
+    }
+    return SSR_ENOMEMORY;
+}
+
 static int32_t std_open(SsrCore *c, const Buf *name, const Buf *mode, uint32_t *fd)
 {
     char path[SSP_PATH];
     if (!text_arg(name) || !text_arg(mode)) return SSR_EBADPARM;
-    if (write_mode(mode)) return refuse(c, "write open", name);
     if (ssp_path((const char *)name->p, name->n, path, sizeof path) < 0) return SSR_EFAILED;
+    if (write_mode(mode)) {
+        if (has_prefix(path, "/mnt/vendor/persist/sensors/")) return open_sink(c, path, fd);
+        return refuse(c, "write open", name);
+    }
     const int index = ssp_find(&c->pack, path);
     if (index < 0) {
         missing(c, "missing", path);
@@ -416,6 +446,11 @@ static int32_t std_read(SsrCore *c, const Call *k)
     SsrFile *f = file_of(c, get32(k->in[0].p));
     const uint32_t asked = get32(k->in[0].p + 4);
     if (!f || asked > k->out[1].n) return SSR_EBADPARM;
+    if (f->used == 2) {
+        put32(k->out[0].p, 0);
+        put32(k->out[0].p + 4, 1);
+        return SSR_OK;
+    }
     SspEntry e;
     ssp_entry(&c->pack, f->entry, &e);
     const uint64_t left = f->position < e.size ? e.size - f->position : 0;
@@ -427,6 +462,18 @@ static int32_t std_read(SsrCore *c, const Call *k)
     c->status.bytes += n;
     put32(k->out[0].p, n);
     put32(k->out[0].p + 4, n < asked);
+    return SSR_OK;
+}
+
+static int32_t std_write(SsrCore *c, const Call *k)
+{
+    if (k->in_count < 2 || k->in[0].n < 8 || k->out_count < 1 || k->out[0].n < 8) return SSR_EBADPARM;
+    SsrFile *f = file_of(c, get32(k->in[0].p));
+    if (!f || f->used != 2) return refuse(c, "fwrite", 0);
+    const uint32_t n = k->in[1].n;
+    f->position += n;
+    put32(k->out[0].p, n);
+    put32(k->out[0].p + 4, 0);
     return SSR_OK;
 }
 
@@ -459,11 +506,15 @@ static int32_t std_seek(SsrCore *c, const Call *k)
     if (k->in_count < 1 || k->in[0].n < 12) return SSR_EBADPARM;
     SsrFile *f = file_of(c, get32(k->in[0].p));
     if (!f) return SSR_EBADPARM;
-    SspEntry e;
-    ssp_entry(&c->pack, f->entry, &e);
+    uint64_t fsize = f->position;
+    if (f->used == 1) {
+        SspEntry e;
+        ssp_entry(&c->pack, f->entry, &e);
+        fsize = e.size;
+    }
     const int64_t offset = (int32_t)get32(k->in[0].p + 4);
     const uint32_t whence = get32(k->in[0].p + 8);
-    const int64_t base = whence == 0 ? 0 : whence == 1 ? (int64_t)f->position : whence == 2 ? (int64_t)e.size : -1;
+    const int64_t base = whence == 0 ? 0 : whence == 1 ? (int64_t)f->position : whence == 2 ? (int64_t)fsize : -1;
     if (base < 0 || base + offset < 0) return SSR_EFAILED;
     f->position = (uint64_t)(base + offset);
     return SSR_OK;
@@ -474,8 +525,12 @@ static int32_t std_position(SsrCore *c, const Call *k)
     if (k->in_count < 1 || k->in[0].n < 4) return SSR_EBADPARM;
     SsrFile *f = file_of(c, get32(k->in[0].p));
     if (!f) return SSR_EBADPARM;
-    SspEntry e;
-    ssp_entry(&c->pack, f->entry, &e);
+    uint64_t fsize = f->position;
+    if (f->used == 1) {
+        SspEntry e;
+        ssp_entry(&c->pack, f->entry, &e);
+        fsize = e.size;
+    }
     switch (k->method) {
     case 8:                                       /* ftell */
         if (k->out_count < 1 || k->out[0].n < 4) return SSR_EBADPARM;
@@ -483,14 +538,14 @@ static int32_t std_position(SsrCore *c, const Call *k)
         return SSR_OK;
     case 10:                                      /* flen */
         if (k->out_count < 1 || k->out[0].n < 8) return SSR_EBADPARM;
-        put64(k->out[0].p, e.size);
+        put64(k->out[0].p, fsize);
         return SSR_OK;
     case 11:                                      /* rewind */
         f->position = 0;
         return SSR_OK;
     case 12:                                      /* feof */
         if (k->out_count < 1 || k->out[0].n < 4) return SSR_EBADPARM;
-        put32(k->out[0].p, f->position >= e.size);
+        put32(k->out[0].p, f->position >= fsize);
         return SSR_OK;
     default:                                      /* ferror (13): there are none */
         if (k->out_count < 1 || k->out[0].n < 4) return SSR_EBADPARM;
@@ -653,7 +708,7 @@ static int32_t apps_std(SsrCore *c, const Call *k)
         return SSR_OK;
     case 3: return std_close(c, k);
     case 4: return std_read(c, k);
-    case 5: return refuse(c, "fwrite", 0);
+    case 5: return std_write(c, k);
     case 8: case 10: case 11: case 12: case 13: return std_position(c, k);
     case 9: return std_seek(c, k);
     case 15: return std_print(c, k);
@@ -666,7 +721,15 @@ static int32_t apps_std(SsrCore *c, const Call *k)
         return rc;
     case 20: return std_gets(c, k);
     case 22: return std_exists(c, k);
-    case 24: return refuse(c, "fremove", k->in_count > 1 ? &k->in[1] : 0);
+    case 24: {
+        char path[SSP_PATH];
+        if (k->in_count > 1 && text_arg(&k->in[1]) &&
+            ssp_path((const char *)k->in[1].p, k->in[1].n, path, sizeof path) >= 0 &&
+            has_prefix(path, "/mnt/vendor/persist/sensors/")) {
+            return SSR_OK;
+        }
+        return refuse(c, "fremove", k->in_count > 1 ? &k->in[1] : 0);
+    }
     case 26: return std_opendir(c, k);
     case 27: return std_closedir(c, k);
     case 28: return std_readdir(c, k);
