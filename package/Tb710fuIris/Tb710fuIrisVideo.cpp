@@ -29,6 +29,7 @@ extern "C" {
 
 boolean_t pmap_valid_page(ppnum_t);
 IOLock *tb710fu_rpmh_tcs2_lock(void);
+IOLock *tb710fu_apps_smmu_lock(void) __attribute__((weak_import));
 uint32_t tb710fu_rpmh_irq_update(uintptr_t, uint32_t, uint32_t);
 int tb710fu_cdc_smmu_settled(void) __attribute__((weak_import));
 int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
@@ -409,12 +410,47 @@ int loadFirmwareImage()
     if (!rc && !mapWindow(region, TB710FU_IRIS_REGION_BASE, TB710FU_IRIS_REGION_BYTES, kIOMapWriteCombineCache))
         rc = -ENOMEM;
     if (!rc) {
+        // IODeviceMemory(kIOMapWriteCombineCache) maps as Device-GRE on XNU arm64e:
+        // bzero() issues `dc zva` which faults with ESR 0x96000061 (Alignment fault),
+        // and memcpy() may issue unaligned vector stores. Use explicit volatile writes.
+        auto mmioCopy = [](volatile uint8_t *dst, const uint8_t *src, size_t len) {
+            size_t i = 0;
+            while (i < len && (reinterpret_cast<uintptr_t>(dst + i) & 7u)) {
+                dst[i] = src[i];
+                ++i;
+            }
+            while (i + 8u <= len) {
+                uint64_t word = 0;
+                memcpy(&word, src + i, sizeof(word));
+                *reinterpret_cast<volatile uint64_t *>(dst + i) = word;
+                i += 8u;
+            }
+            while (i < len) {
+                dst[i] = src[i];
+                ++i;
+            }
+        };
+        auto mmioZero = [](volatile uint8_t *dst, size_t len) {
+            size_t i = 0;
+            while (i < len && (reinterpret_cast<uintptr_t>(dst + i) & 7u)) {
+                dst[i] = 0u;
+                ++i;
+            }
+            while (i + 8u <= len) {
+                *reinterpret_cast<volatile uint64_t *>(dst + i) = 0ull;
+                i += 8u;
+            }
+            while (i < len) {
+                dst[i] = 0u;
+                ++i;
+            }
+        };
         for (unsigned i = 0; i < fw->image.count; ++i) {
             const auto &seg = fw->image.segment[i];
             if (!seg.load) continue;
-            uint8_t *dest = const_cast<uint8_t *>(region.va) + fw->offsets[i];
-            if (seg.file_size) memcpy(dest, fw->file + seg.file_offset, seg.file_size);
-            if (seg.memory_size > seg.file_size) bzero(dest + seg.file_size, seg.memory_size - seg.file_size);
+            volatile uint8_t *dest = region.va + fw->offsets[i];
+            if (seg.file_size) mmioCopy(dest, fw->file + seg.file_offset, seg.file_size);
+            if (seg.memory_size > seg.file_size) mmioZero(dest + seg.file_size, seg.memory_size - seg.file_size);
         }
         barrier();
         unmap(region);
@@ -626,12 +662,14 @@ bool startPlatform()
     tb710fu_video_stats[0] = StMapped;
 
     {
+        IOLock *smmuLock = tb710fu_apps_smmu_lock ? tb710fu_apps_smmu_lock() : nullptr;
+        if (smmuLock) IOLockLock(smmuLock);
         const struct sm8550_apps_smmu_io io = {nullptr, smmuRead, smmuWrite};
         int rc = sm8550_apps_smmu_pick(&io, kSids, 2, &v.domain);
-        if (rc) { fail(StDomain, rc); return false; }
+        if (rc) { if (smmuLock) IOLockUnlock(smmuLock); fail(StDomain, rc); return false; }
         static const uint8_t oas[6] = {32, 36, 40, 42, 44, 48};
         const unsigned code = (v.domain.id2 >> 4) & 15, output = code < 6 ? oas[code] : 0;
-        if (!output) { fail(StDomain, -ENOTSUP); return false; }
+        if (!output) { if (smmuLock) IOLockUnlock(smmuLock); fail(StDomain, -ENOTSUP); return false; }
         v.tables.limit = UINT64_C(1) << output;
         v.tables.provider = {&v.tables, TablePages::allocate, TablePages::find, TablePages::overlaps};
         const struct qcom_iris_mmu_memory memory = {nullptr, hostAllocate, hostRelease};
@@ -647,6 +685,7 @@ bool startPlatform()
         for (unsigned i = 0; !rc && i < 3; ++i)
             rc = qcom_iris_mmu_map_fixed(&v.mmu, kDevicePages[i].iova, kDevicePages[i].physical, 4096, 0, 2);
         if (!rc) rc = sm8550_apps_smmu_route(&io, &v.domain);
+        if (smmuLock) IOLockUnlock(smmuLock);
         tb710fu_video_stats[2] = (int32_t)(v.domain.bank | (v.domain.asid << 8) | (output << 24));
         tb710fu_video_stats[15] = (int32_t)v.mmu.last_status;
         if (rc) { fail(StDomain, rc); return false; }

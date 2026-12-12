@@ -41,6 +41,14 @@ int tb710fu_backlight_panel_set(int percent);
 bool tb710fu_backlight_start_native(int *percent);
 void tb710fu_backlight_submit_native(uint64_t bits);
 
+/* Ambient-light auto-brightness control (fed by Tb710fuSensors STK6B9X ALS). */
+void tb710fu_backlight_auto_enable(int enabled);
+int  tb710fu_backlight_auto_get_enabled(void);
+void tb710fu_backlight_auto_lux(uint32_t milli_lux);
+bool tb710fu_backlight_auto_tick(void);
+void tb710fu_backlight_auto_get_info(uint32_t *out_mlux, int32_t *out_trim,
+                                     uint32_t *out_goal, uint32_t *out_cur);
+
 /* COM5 diagnostic report for touch and hardware keys. */
 void tb710fu_input_report(void);
 

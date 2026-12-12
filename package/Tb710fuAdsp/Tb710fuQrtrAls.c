@@ -661,9 +661,9 @@ static int als_start_sysctl SYSCTL_HANDLER_ARGS
     return err;
 }
 
-SYSCTL_PROC(_kern, OID_AUTO, tb710fu_auto_brightness,
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_qrtr_auto_brightness,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-    NULL, 0, auto_brightness_sysctl, "I", "TB710FU automatic display brightness (0=off, 1=on)");
+    NULL, 0, auto_brightness_sysctl, "I", "TB710FU legacy QRTR ALS auto-brightness (0=off, 1=on)");
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_als_start,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,

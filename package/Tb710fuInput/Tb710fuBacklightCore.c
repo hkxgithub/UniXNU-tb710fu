@@ -120,6 +120,45 @@ unsigned tb710fu_backlight_percent_for_level(unsigned level)
     return percent > 0u ? percent : 1u;
 }
 
+unsigned tb710fu_backlight_level_for_mlux(uint32_t milli_lux)
+{
+    /* Integer log2 Q8 approximation of milli-lux (50 mLux .. 40,000,000 mLux)
+     * interpolated over TB710FU's verified logarithmic curve (5%..100% of 4080). */
+    static const struct {
+        uint16_t x_q8;   /* floor(log2(mLux) * 256) */
+        uint16_t level;  /* SY7758 12-bit target (1..4080) */
+    } curve[] = {
+        { 1445u,  204u }, /*     0.05 lux ->   5% */
+        { 2551u,  286u }, /*     1.0  lux ->   7% */
+        { 2977u,  408u }, /*     3.16 lux ->  10% */
+        { 3402u,  612u }, /*    10.0  lux ->  15% */
+        { 3827u,  898u }, /*    31.6  lux ->  22% */
+        { 4252u, 1346u }, /*   100.0  lux ->  33% */
+        { 4677u, 1918u }, /*   316.2  lux ->  47% */
+        { 5103u, 2652u }, /*  1000.0  lux ->  65% */
+        { 5528u, 3264u }, /*  3162.3  lux ->  80% */
+        { 5953u, 3794u }, /* 10000.0  lux ->  93% */
+        { 6464u, 4080u }, /* 40000.0  lux -> 100% */
+    };
+    const unsigned count = (unsigned)(sizeof(curve) / sizeof(curve[0]));
+    if (milli_lux <= 50u) return curve[0].level;
+    if (milli_lux >= 40000000u) return curve[count - 1u].level;
+
+    unsigned msb = 31u - (unsigned)__builtin_clz(milli_lux);
+    unsigned frac = (msb >= 8u) ? ((milli_lux >> (msb - 8u)) & 0xffu)
+                                : ((milli_lux << (8u - msb)) & 0xffu);
+    const unsigned x = (msb << 8) | frac;
+    if (x <= curve[0].x_q8) return curve[0].level;
+    for (unsigned i = 1u; i < count; ++i) {
+        if (x <= curve[i].x_q8) {
+            const unsigned x0 = curve[i - 1u].x_q8, x1 = curve[i].x_q8;
+            const unsigned y0 = curve[i - 1u].level, y1 = curve[i].level;
+            return y0 + ((y1 - y0) * (x - x0) + (x1 - x0) / 2u) / (x1 - x0);
+        }
+    }
+    return curve[count - 1u].level;
+}
+
 enum tb710fu_backlight_pair_result tb710fu_backlight_apply_pair(
     const struct tb710fu_backlight_pair_io *io, unsigned level)
 {

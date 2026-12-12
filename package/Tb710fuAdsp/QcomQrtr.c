@@ -7,7 +7,7 @@ static void put16(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v
 static void put32(uint8_t *p, uint32_t v) {put16(p, v); put16(p + 2, v >> 16);}
 
 #define CTRL_BYTES 20u  /* command and four words */
-#define MAX_PACKET 1024u
+#define MAX_PACKET (QCOM_QRTR_HEADER + QCOM_QRTR_MAX_DATA)
 
 void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *send_context)
 {
@@ -21,8 +21,8 @@ void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *s
 static int emit(QcomQrtr *q, uint32_t type, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
 {
     uint8_t packet[MAX_PACKET];
-    const uint32_t padded = (length + 3u) & ~3u;
-    if (QCOM_QRTR_HEADER + padded > sizeof packet) return -1;
+    if (length > QCOM_QRTR_MAX_DATA) return -1;
+    const uint32_t padded = (length + 3) & ~3u;
     put32(packet, 1);
     put32(packet + 4, type);
     put32(packet + 8, q->local_node);
@@ -47,7 +47,7 @@ static int control(QcomQrtr *q, uint32_t command, const uint32_t words[4])
 
 static void announce(QcomQrtr *q, unsigned i)
 {
-    if (!q->local[i].service) return;
+    if (!q->local[i].service) return;  /* a client port (qcom_qrtr_add_client): it receives answers, it is not a server */
     const uint32_t words[4] = {q->local[i].service, q->local[i].instance, q->local_node, q->local[i].port};
     control(q, QCOM_QRTR_NEW_SERVER, words);
 }
@@ -58,8 +58,29 @@ int qcom_qrtr_add_service(QcomQrtr *q, uint32_t service, uint32_t instance, uint
     const unsigned i = q->local_count++;
     q->local[i].service = service; q->local[i].instance = instance; q->local[i].port = port;
     q->local[i].receive = receive; q->local[i].context = context;
-    if (q->hello_received && service) announce(q, i);
+    if (q->hello_received) announce(q, i);
     return 0;
+}
+
+int qcom_qrtr_add_client(QcomQrtr *q, uint32_t port, QcomQrtrReceive receive, void *context)
+{
+    return qcom_qrtr_add_service(q, 0, 0, port, receive, context);
+}
+
+int qcom_qrtr_remove_port(QcomQrtr *q, uint32_t port)
+{
+    for (uint32_t i = 0; i < q->local_count; ++i) {
+        if (q->local[i].port != port) continue;
+        q->local[i] = q->local[--q->local_count];
+        return 0;
+    }
+    return -1;
+}
+
+int qcom_qrtr_del_client(QcomQrtr *q, uint32_t port)
+{
+    const uint32_t words[4] = {q->local_node, port, 0, 0};
+    return control(q, QCOM_QRTR_DEL_CLIENT, words);
 }
 
 void qcom_qrtr_start(QcomQrtr *q)
@@ -89,6 +110,38 @@ static void remote_server(QcomQrtr *q, const uint8_t *w, int add)
     q->remote_count++;
 }
 
+/* UniXNU-piano (2026-11-12, the change PianoWifi's WifiQrtr.c made for P21, docs/drivers/wifi.md section 10.26, ported to the DSP's
+ * link): the flow-control answer as the router protocol has it. A sender that sets confirm_rx counts the packets it has sent to one
+ * destination node:port and stops sending to it at its high-water mark (net/qrtr: ten packets, the confirmation asked for on the
+ * fifth) until a RESUME_TX names that destination. The payload's client node and port are therefore the receiver's own address
+ * (ours: the data packet's destination), and the packet goes from that port to the sender's node:port (net/qrtr's form). The
+ * original put the sender's own address in the payload and sent it from the control port, which resumes nothing: a DSP service that
+ * asks for confirmation would go quiet after its tenth packet to one of our ports (charger_pd's answers, the servreg notifier, a
+ * client port). An answer the link refuses is kept and sent again by qcom_qrtr_poll. */
+static int resume_tx(QcomQrtr *q, uint32_t node, uint32_t port, uint32_t our_port)
+{
+    uint8_t pkt[CTRL_BYTES] = {0};
+    put32(pkt, QCOM_QRTR_RESUME_TX);
+    put32(pkt + 4, q->local_node);
+    put32(pkt + 8, our_port);
+    if (!emit(q, QCOM_QRTR_RESUME_TX, our_port, node, port, pkt, sizeof pkt)) {
+        q->resumes_sent++;
+        q->resume_owed = 0;
+        return 0;
+    }
+    q->resume_owed = 1;
+    q->resume_node = node;
+    q->resume_port = port;
+    q->resume_from = our_port;
+    return -1;
+}
+
+int qcom_qrtr_poll(QcomQrtr *q)
+{
+    if (!q || !q->resume_owed) return 0;
+    return resume_tx(q, q->resume_node, q->resume_port, q->resume_from) ? -1 : 1;
+}
+
 int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
 {
     if (length < QCOM_QRTR_HEADER || le32(packet) != 1) {q->rx_bad++; return -1;}
@@ -96,6 +149,12 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
     const uint32_t confirm = le32(packet + 16), size = le32(packet + 20), dst_port = le32(packet + 28);
     if (size > length - QCOM_QRTR_HEADER) {q->rx_bad++; return -1;}
     const uint8_t *data = packet + QCOM_QRTR_HEADER;
+    /* Control packets carry their command again in the payload. Server changes need all four words. */
+    if (type != QCOM_QRTR_DATA &&
+        (size < 4 || le32(data) != type || ((type == QCOM_QRTR_NEW_SERVER || type == QCOM_QRTR_DEL_SERVER) && size < CTRL_BYTES))) {
+        q->rx_bad++;
+        return -1;
+    }
     q->rx_packets++;
     if (type == QCOM_QRTR_DATA) {
         q->rx_data++;
@@ -103,14 +162,12 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
         while (i < q->local_count && q->local[i].port != dst_port) ++i;
         if (i < q->local_count) q->local[i].receive(q->local[i].context, q, dst_port, src_node, src_port, data, size);
         else q->rx_unrouted++;
-        if (confirm) {  /* the sender waits for this before it sends more to the port */
-            const uint32_t words[4] = {src_node, src_port, 0, 0};
-            if (!control(q, QCOM_QRTR_RESUME_TX, words)) q->resumes_sent++;
+        if (confirm) {  /* the sender waits for this before it sends more to the port (UniXNU-piano: resume_tx) */
+            q->rx_confirms++;
+            resume_tx(q, src_node, src_port, dst_port);
         }
         return 0;
     }
-    /* control packets carry their command again in the payload */
-    if (size < 4) {q->rx_bad++; return -1;}
     switch (type) {
     case QCOM_QRTR_HELLO:
         q->remote_node = src_node;
@@ -120,13 +177,13 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
         break;
     case QCOM_QRTR_NEW_SERVER:
     case QCOM_QRTR_DEL_SERVER:
-        if (size >= CTRL_BYTES) remote_server(q, data + 4, type == QCOM_QRTR_NEW_SERVER);
+        remote_server(q, data + 4, type == QCOM_QRTR_NEW_SERVER);
         break;
     case QCOM_QRTR_BYE:
         q->remote_count = 0;
         q->hello_received = 0;
         break;
-    default:
+    default:  /* DEL_CLIENT, RESUME_TX (we never ask), PING, lookups (the remote keeps its own name service) */
         break;
     }
     return 0;
@@ -188,10 +245,11 @@ uint32_t qcom_servloc_answer(const QcomPdDomain *domains, unsigned count, const 
     const uint8_t *name = qcom_qmi_tlv(&m, 0x01, &name_size);
     const uint8_t *skip = qcom_qmi_tlv(&m, 0x10, &offset_size);
     if (!name || name_size > NAME_MAX_ || (skip && offset_size != 4)) return 0;
-    while (name_size && !name[name_size - 1]) --name_size;
+    while (name_size && !name[name_size - 1]) --name_size;  /* a sender may count the terminating zero */
     const uint32_t first = skip ? le32(skip) : 0;
     if (capacity < QCOM_QMI_HEADER + 7 + 5 + 5 + 4) return 0;
     uint8_t *p = out + QCOM_QMI_HEADER;
+    /* result: success, no error */
     p[0] = 0x02; put16(p + 1, 4); put32(p + 3, 0); p += 7;
     uint32_t total = 0, listed = 0;
     uint8_t *list = p + 5 + 5, *entry = list + 4;
@@ -205,12 +263,13 @@ uint32_t qcom_servloc_answer(const QcomPdDomain *domains, unsigned count, const 
         entry[0] = (uint8_t)n;
         for (uint32_t b = 0; b < n; ++b) entry[1 + b] = (uint8_t)domains[i].domain[b];
         entry += 1 + n;
-        put32(entry, domains[i].instance);
+        put32(entry, domains[i].instance);  /* instance, then service data valid (no) and service data */
         entry[4] = 0;
         put32(entry + 5, 0);
         entry += 9;
         listed++;
     }
+    /* total domains, the database revision, then the list (a one-byte count before its entries) */
     p[0] = 0x10; put16(p + 1, 2); put16(p + 3, total); p += 5;
     p[0] = 0x11; put16(p + 1, 2); put16(p + 3, 1); p += 5;
     if (listed) {

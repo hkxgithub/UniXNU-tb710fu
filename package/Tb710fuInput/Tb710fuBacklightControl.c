@@ -32,3 +32,19 @@ static int panel_brightness_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_brightness,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, panel_brightness_sysctl, "I", "TB710FU panel brightness in percent");
+
+static int auto_brightness_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    int val = tb710fu_backlight_auto_get_enabled();
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    tb710fu_backlight_auto_enable(val != 0);
+    return 0;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_auto_brightness,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, auto_brightness_sysctl, "I", "TB710FU ambient-light auto-brightness enable (0/1)");

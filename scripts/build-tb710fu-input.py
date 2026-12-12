@@ -178,6 +178,42 @@ def defer_constructor(obj, late, init, required=True):
     return True
 
 
+def relocate_text_rodata(obj_path):
+    """Move __TEXT,__const/__cstring/__literal*/__os_log into __DATA_CONST to keep __PRELINK_TEXT lean."""
+    data = bytearray(obj_path.read_bytes())
+    if struct.unpack_from('<I', data)[0] != 0xfeedfacf:
+        return 0
+    ncmds = struct.unpack_from('<I', data, 16)[0]
+    off = 32
+    rename_map = {
+        b'__const': b'__tb_const',
+        b'__cstring': b'__tb_cstr',
+        b'__literal4': b'__tb_lit4',
+        b'__literal8': b'__tb_lit8',
+        b'__literal16': b'__tb_lit16',
+        b'__os_log': b'__tb_oslog',
+    }
+    moved = 0
+    for _ in range(ncmds):
+        cmd, sz = struct.unpack_from('<II', data, off)
+        if cmd == 0x19:
+            nsects = struct.unpack_from('<I', data, off + 64)[0]
+            for i in range(nsects):
+                s = off + 72 + i * 80
+                sect = bytes(data[s:s + 16]).rstrip(b'\0')
+                seg = bytes(data[s + 16:s + 32]).rstrip(b'\0')
+                if seg == b'__TEXT' and sect in rename_map:
+                    data[s:s + 16] = rename_map[sect].ljust(16, b'\0')
+                    data[s + 16:s + 32] = b'__DATA_CONST'.ljust(16, b'\0')
+                    flags = struct.unpack_from('<I', data, s + 64)[0]
+                    struct.pack_into('<I', data, s + 64, flags & ~0xff)
+                    moved += 1
+        off += sz
+    if moved:
+        obj_path.write_bytes(bytes(data))
+    return moved
+
+
 def invalidate_link(digest):
     records = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
     target = records / 'mach.development.bcm2837.unstripped.noctf'
@@ -390,6 +426,7 @@ def main():
         (OUT / (source.stem + '.log')).write_text(result.stdout)
         if result.returncode:
             raise SystemExit(f'{source.name}:\nCMD: {" ".join(command)}\n{result.stdout[-6000:]}')
+        relocate_text_rodata(output)
         target.check_object(output.read_bytes(), source.name)
         objects.append(output)
 
@@ -403,9 +440,11 @@ def main():
         (OUT / (source.stem + '.log')).write_text(result.stdout)
         if result.returncode:
             raise SystemExit(f'{source.name}:\n{result.stdout[-6000:]}')
+        relocate_text_rodata(output)
         target.check_object(output.read_bytes(), source.name)
         late = output.with_suffix('.late.o')
         if defer_constructor(output, late, '__GLOBAL__sub_I_' + source.name, required=False):
+            relocate_text_rodata(late)
             target.check_object(late.read_bytes(), source.name + ' deferred')
             objects.append(late)
         else:

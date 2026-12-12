@@ -18,6 +18,8 @@ extern "C" void tb710fu_battery_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fu
 extern "C" void tb710fu_battery_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_otg_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuOtg.cpp") __attribute__((weak_import));
 extern "C" void tb710fu_otg_start(void) __attribute__((weak_import));
+extern "C" void tb710fu_sensors_start(void) __attribute__((weak_import));
+extern "C" void tb710fu_camera_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_adsp_probe(void) __attribute__((weak_import));
 extern "C" int tb710fu_iris_validate_boot_firmware(void) __attribute__((weak_import));
 extern "C" void tb710fu_iris_query_pas(void);
@@ -270,8 +272,21 @@ extern "C" void native_tb710fu_services_start(void)
         tb710fu_battery_start();
     }
 
+    /* Sensors / ALS (tb710fu-als=1): pre-inflates sensors.pack from NGPUADD2 BEFORE
+     * native_gpu_addon_release() and registers FastRPC + IPCRTR GLINK channels ahead
+     * of ADSP boot so STK6B9X ambient light feeds smooth auto-brightness. */
+    if (tb710fu_sensors_start) {
+        tb710fu_sensors_start();
+    }
+
     if (tb710fu_otg_start) {
         tb710fu_otg_start();
+    }
+
+    /* Camera / Virtual UVC (tb710fu-cam=1): Rear OV13B10 + Front GC13A2 via SM8650
+     * CamSS + pure-kernel Virtual UVC 1.1 matched natively by UVCAssistant. */
+    if (tb710fu_camera_start) {
+        tb710fu_camera_start();
     }
 
     /* Display bring-up used to run here unconditionally, about 1.5 s before the

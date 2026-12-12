@@ -38,6 +38,8 @@ archives = [
   "build-tb710fu-adsp.py",
   "build-tb710fu-audio.py",
   "build-tb710fu-input.py",
+  "build-tb710fu-sensors.py",
+  "build-tb710fu-camera.py",
   "build-tb710fu-wifi.py",
   "build-tb710fu-bt.py",
   "build-tb710fu-iris.py",
