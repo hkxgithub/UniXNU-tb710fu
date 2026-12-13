@@ -1060,6 +1060,7 @@ void Tb710fuAudioDevice::tickOnce()
             graph.failures++;
         }
         // Start command deadlines only when the remote GLINK channel can answer.
+        uint64_t tickNow = now;
         if (graph.step != Tb710fuGraphFailed && linkReady()) {
             if (graphConfig.tdm.interface == 1u && graphConfig.tdm.ws_source == 1u &&
                 !speakerClockToken && graph.step != Tb710fuGraphSpfProbe)
@@ -1067,8 +1068,18 @@ void Tb710fuAudioDevice::tickOnce()
             if (options.enableCapture && !micClockSent && graph.step != Tb710fuGraphSpfProbe)
                 requestMicClocks();
             serviceRing();
-            (void)tb710fu_graph_timeout(&graph, now);
-            (void)tb710fu_graph_pump(&graph, now);
+            (void)tb710fu_graph_timeout(&graph, tickNow);
+            bool holdForMicHw = false;
+            if (options.enableCapture && graph.step == Tb710fuGraphMicPrepare && !graph.waiting && !micHwInitDone) {
+                if (micClockReady == 7u) {
+                    initMicHardware();
+                    tickNow = nowUs();
+                } else {
+                    holdForMicHw = true;
+                }
+            }
+            if (!holdForMicHw)
+                (void)tb710fu_graph_pump(&graph, tickNow);
         }
         if (graph.step == Tb710fuGraphFailed) {
             lastError = graph.last_error ? graph.last_error : Tb710fuAudioErrorGraph;
@@ -1076,8 +1087,9 @@ void Tb710fuAudioDevice::tickOnce()
             static uint32_t reportedStep = 0xffffffffu;
             if (reportedStep != graph.step) {
                 reportedStep = graph.step;
-                printf("TB710FU audio: graph failed err=0x%x status=0x%x timeouts=%u rx=%u foreign=%u\n",
-                       lastError, graph.last_status, graph.timeouts, graph.gpr.received, graph.foreign);
+                printf("TB710FU audio: graph failed err=0x%x status=0x%x timeouts=%u rx=%u foreign=%u rd=(%u,%u) wr=(%u,%u)\n",
+                       lastError, graph.last_status, graph.timeouts, graph.gpr.received, graph.foreign,
+                       graph.read_started, graph.read_done, graph.write_started, graph.write_done);
                 if (graph.data_completion)
                     printf("TB710FU audio: outstanding PCM result=%d token=%u addr=0x%llx handle=0x%x bytes=%u\n",
                            graph.data_completion, graph.token, (unsigned long long)graph.data_address,
@@ -1095,11 +1107,13 @@ void Tb710fuAudioDevice::tickOnce()
         if (graph.step == Tb710fuGraphRunning)
             stage = graph.config.map_buffer ? Tb710fuAudioStreaming : Tb710fuAudioGraphOpen;
         if (stage == Tb710fuAudioStreaming && graph.step == Tb710fuGraphRunning) {
-            enablePlaybackAmps(now);
-            // Do not touch LPASS MMIO until all three ADSP clock votes have succeeded.
-            if (options.enableCapture && (streamMask & 2u) && !micHwInitDone && micClockReady == 7u)
+            enablePlaybackAmps(tickNow);
+            // Fallback in case capture was enabled after graph start.
+            if (options.enableCapture && (streamMask & 2u) && !micHwInitDone && micClockReady == 7u) {
                 initMicHardware();
-            if (micHwOk) pumpCaptureReads(now);
+                tickNow = nowUs();
+            }
+            if (micHwOk) pumpCaptureReads(tickNow);
         }
     }
     /* Sampled outside the link branch so a dropped GLINK channel cannot hide the ring's state. */
