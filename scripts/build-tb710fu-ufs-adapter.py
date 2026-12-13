@@ -20,6 +20,7 @@ PATCHES = (
     # 32-slot IRQ-driven completion, zero-copy DMA, 16-slot bounce pool, adaptive spin,
     # 4 MiB APFS transfer limits, 10s/15s SCSI timeouts, and tb710fu-root-partition.
     ROOT / 'patches/ufs/0013-tb710fu-sm8650-ufs4-irq-zerocopy.patch',
+    ROOT / 'patches/ufs/0014-tb710fu-split-root-data-partition.patch',
 )
 
 

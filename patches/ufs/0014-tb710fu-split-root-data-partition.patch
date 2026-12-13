@@ -1,0 +1,177 @@
+Subject: [PATCH] tb710fu: decouple persistent Data partition via tb710fu-data-partition boot-arg
+
+Allows placing the read-only SHNGROOT image on one GPT partition (e.g.
+tb710fu-root-partition=super) while keeping the persistent SHNGDATA
+store, diagnostic log, and export region on a separate GPT partition
+(e.g. tb710fu-data-partition=userdata). Defaults to the root partition
+when unset (100% backward compatible). Enforces disjoint LBA ranges and
+refuses targeting steamos.
+
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index e9dcbd4..c998147 100755
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -1523,6 +1523,7 @@ static uint32_t be32w (const uint8_t *at)
+ #include "RootPublication.h"
+ 
+ const char *gRootPartitionName = "userdata";
++const char *gDataPartitionName = nullptr;
+ 
+ }
+ 
+@@ -2897,6 +2898,11 @@ bool NativeUfs::start (IOService *provider)
+       rootPartition[0] != '\0') {
+     gRootPartitionName = rootPartition;
+   }
++  static char dataPartition[32];
++  if (PE_parse_boot_arg_str ("tb710fu-data-partition", dataPartition, sizeof (dataPartition)) &&
++      dataPartition[0] != '\0') {
++    gDataPartitionName = dataPartition;
++  }
+   native_ufs_probe_requested = probe != 0;
+   // Default: match for observability only, never touch the controller. Hardware work runs once,
+   // from the root-device personality; the ufshc nub match stays observation-only.
+@@ -3037,7 +3043,7 @@ bool NativeUfs::startRoot (IOService *provider)
+     IOFree (layout, sizeof (RootLayout));
+     return false;
+   }
+-  gStoreGeometry = { true, layout->userdataFirst, layout->userdataLast, layout->imageBytes, layout->gptEntriesLba,
++  gStoreGeometry = { true, layout->dataFirst, layout->dataLast, layout->dataImageBytes, layout->gptEntriesLba,
+                      layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount };
+   gRootObjects = layout->objects;
+   for (unsigned i = 0; i < layout->objects; ++i) gRootObject[i] = layout->object[i];
+diff --git a/RootLayout.h b/RootLayout.h
+index 235b05b..d4f9694 100755
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -3,6 +3,7 @@
+ // Shared production parser. Requires hostRead4k, SHA256, diagnostics and C memory primitives.
+ // ---- LUN 0 GPT and the root-image manifest -------------------------------------------------
+ extern const char *gRootPartitionName;
++extern const char *gDataPartitionName;
+ 
+ struct RootWindow {
+   char name[32];
+@@ -12,8 +13,10 @@ struct RootWindow {
+ };
+ 
+ struct RootLayout {
+-  uint64_t userdataFirst, userdataLast;   // 4096-byte LBAs on LUN 0
++  uint64_t userdataFirst, userdataLast;   // 4096-byte LBAs on LUN 0 (root image partition)
++  uint64_t dataFirst, dataLast;           // 4096-byte LBAs on LUN 0 (persistent Data & log partition)
+   uint64_t imageBytes;                    // size of the flashed root image from the manifest (0 when none)
++  uint64_t dataImageBytes;                // root image bytes occupying data partition (0 when split across partitions)
+   uint64_t gptEntriesLba;                 // GPT facts recorded for the persistent store's before/after comparison
+   uint32_t gptHeaderCrc, gptEntriesCrc, gptEntryCount;
+   uint32_t windows;
+@@ -110,7 +113,24 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+   const char *wanted = gRootPartitionName ? gRootPartitionName : "userdata";
+   size_t wantedLen = 0;
+   while (wanted[wantedLen] && wantedLen <= 31) wantedLen++;
++  const char *dataWanted = (gDataPartitionName && gDataPartitionName[0] != '\0') ? gDataPartitionName : wanted;
++  size_t dataWantedLen = 0;
++  while (dataWanted[dataWantedLen] && dataWantedLen <= 31) dataWantedLen++;
++  const bool splitData = (wantedLen != dataWantedLen) || (memcmp (wanted, dataWanted, wantedLen) != 0);
++  // Refuse targeting the dual-boot Ubuntu/SteamOS root partition for macOS Data writes.
++  if (splitData && dataWantedLen == 7 && memcmp (dataWanted, "steamos", 7) == 0) {
++    *why = "forbidden data partition";
++    return false;
++  }
++  auto matchGptName = [] (const uint8_t *entry, const char *name, size_t len) -> bool {
++    if (len == 0 || len > 31) return false;
++    for (unsigned c = 0; c < len; c++) {
++      if (entry[56 + 2 * c] != static_cast<uint8_t> (name[c]) || entry[57 + 2 * c] != 0) return false;
++    }
++    return entry[56 + 2 * len] == 0 && entry[57 + 2 * len] == 0;
++  };
+   bool found = false;
++  bool foundData = false;
+   for (uint32_t index = 0; index < count; index++) {
+     const uint8_t *entry = gScratch + index * 128;
+     if (!rootEntryUsed (entry)) continue;
+@@ -126,28 +146,42 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+         return false;
+       }
+     }
+-    bool match = wantedLen > 0 && wantedLen <= 31;
+-    for (unsigned c = 0; match && c < wantedLen; c++) {
+-      if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {
+-        match = false;
+-        break;
+-      }
+-    }
+-    if (match && entry[56 + 2 * wantedLen] != 0) match = false;
+-    if (match) {
++    if (matchGptName (entry, wanted, wantedLen)) {
+       if (found) {
+         *why = "duplicate userdata partition";
+         return false;
+       }
+-      layout->userdataFirst = le64 (entry + 32);
+-      layout->userdataLast = le64 (entry + 40);
++      layout->userdataFirst = entryFirst;
++      layout->userdataLast = entryLast;
+       found = true;
+     }
++    if (splitData && matchGptName (entry, dataWanted, dataWantedLen)) {
++      if (foundData) {
++        *why = "duplicate data partition";
++        return false;
++      }
++      layout->dataFirst = entryFirst;
++      layout->dataLast = entryLast;
++      foundData = true;
++    }
+   }
+   if (!found || layout->userdataLast < layout->userdataFirst) {
+     *why = "no userdata partition";
+     return false;
+   }
++  if (splitData) {
++    if (!foundData || layout->dataLast < layout->dataFirst) {
++      *why = "no data partition";
++      return false;
++    }
++    if (layout->userdataFirst <= layout->dataLast && layout->dataFirst <= layout->userdataLast) {
++      *why = "data partition overlaps root";
++      return false;
++    }
++  } else {
++    layout->dataFirst = layout->userdataFirst;
++    layout->dataLast = layout->userdataLast;
++  }
+   gRootDiagnostic.first = layout->userdataFirst;
+   gRootDiagnostic.last = layout->userdataLast;
+   gRootDiagnostic.stage = "root manifest";
+@@ -221,6 +255,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+         }
+         if (bounds) {
+           layout->imageBytes = imageBytes;
++          layout->dataImageBytes = splitData ? 0ULL : imageBytes;
+           layout->manifestStatus = 0;
+         } else {
+           layout->windows = layout->objects = 0;
+diff --git a/tests/RootLayout.cpp b/tests/RootLayout.cpp
+index 103cc8a..2c9bc85 100755
+--- a/tests/RootLayout.cpp
++++ b/tests/RootLayout.cpp
+@@ -14,6 +14,7 @@ constexpr unsigned kDataMax=131072;
+ static UfsRootDiagnostics gRootDiagnostic;
+ static uint8_t header[4096],entries[16384],manifest[4096];
+ const char *gRootPartitionName = "userdata";
++const char *gDataPartitionName = nullptr;
+ static uint64_t userdata=8;
+ static unsigned reads;
+ static bool failRead;
+diff --git a/tests/RootPathBridge.cpp b/tests/RootPathBridge.cpp
+index 913c545..3e57e9d 100755
+--- a/tests/RootPathBridge.cpp
++++ b/tests/RootPathBridge.cpp
+@@ -13,6 +13,7 @@ constexpr IOReturn kIOReturnNotPrivileged=0xe00002c1;
+ extern "C" int vr_host_open(const uint8_t *,size_t,const uint8_t *,uint64_t,vr_view *);
+ extern "C" int vr_host_block(const vr_view *,uint64_t,const void *,size_t);
+ const char *gRootPartitionName = "userdata";
++const char *gDataPartitionName = nullptr;
+ static RootLayout layout;
+ static std::vector<uint8_t> envelope;
+ static vr_view verified;
