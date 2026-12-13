@@ -44,6 +44,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0004-universal-high-refresh-rate-displaylink-unlock.patch",
     "patches/native-metal/0005-a750-route-linear-color-passes-to-sysmem.patch",
     "patches/native-metal/0006-a750-fix-fs-prefetch-ij-write-disable.patch",
+    "patches/native-metal/0007-fix-coreimage-msl-and-vfx-weather.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (

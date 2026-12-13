@@ -2187,19 +2187,62 @@ void teardown(Session *s) {
 // or dset/eset for it: only that the codec runs on hardware, which dcop/ecop answer, is listed.
 void supportedProperties(Client *c, const Header &h) {
     Plist *p = new Plist();
-    uint8_t buffer[384];
-    if (!p) return;
-    const int typeKeys[2] = {p->string("PropertyType"), p->string("ReadWriteStatus")};
-    const int typeValues[2] = {p->string("Boolean"), p->string("ReadOnly")};
-    const int names[1] = {p->string(h.type == cc("dsup") ? "UsingHardwareAcceleratedVideoDecoder" : "UsingHardwareAcceleratedVideoEncoder")};
-    const int values[1] = {p->dict(typeKeys, typeValues, 2)};
-    const int supported = p->dict(names, values, 1);
-    Writer w(buffer, sizeof buffer);
-    w.header(h.type, FlagReply, h.uuid, h.request);
-    w.s32(cc(",err"), 0);
-    w.plist(cc(",sup"), *p, supported);
-    sendToGuest(c, w, buffer);
+    uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(4096));
+    if (p && buffer) {
+        const int typeKeys[2] = {p->string("PropertyType"), p->string("ReadWriteStatus")};
+        const int boolRoVals[2] = {p->string("Boolean"), p->string("ReadOnly")};
+        const int boolRo = p->dict(typeKeys, boolRoVals, 2);
+        int supported = 0;
+        if (h.type == cc("dsup")) {
+            const int names[1] = {p->string("UsingHardwareAcceleratedVideoDecoder")};
+            const int values[1] = {boolRo};
+            supported = p->dict(names, values, 1);
+        } else {
+            // Advertise standard VideoToolbox / AVVideoOutputSettings encoder properties
+            // (all accepted by eset/emul/epfr) so AVFoundation / QuickTime Player movie
+            // recording does not fail with kVTPropertyNotSupportedErr on avc1/hvc1.
+            static const struct { const char *name; const char *ptype; const char *rw; } kEncProps[] = {
+                {"UsingHardwareAcceleratedVideoEncoder", "Boolean", "ReadOnly"},
+                {"AverageBitRate",                       "Number",  "ReadWrite"},
+                {"DataRateLimits",                       "Array",   "ReadWrite"},
+                {"MaxKeyFrameInterval",                  "Number",  "ReadWrite"},
+                {"MaxKeyFrameIntervalDuration",          "Number",  "ReadWrite"},
+                {"AllowFrameReordering",                 "Boolean", "ReadWrite"},
+                {"AllowTemporalCompression",             "Boolean", "ReadWrite"},
+                {"AllowOpenGOP",                         "Boolean", "ReadWrite"},
+                {"ExpectedFrameRate",                    "Number",  "ReadWrite"},
+                {"BaseLayerFrameRate",                   "Number",  "ReadWrite"},
+                {"ProfileLevel",                         "String",  "ReadWrite"},
+                {"H264EntropyMode",                      "String",  "ReadWrite"},
+                {"Quality",                              "Number",  "ReadWrite"},
+                {"RealTime",                             "Boolean", "ReadWrite"},
+                {"MaximizePowerEfficiency",              "Boolean", "ReadWrite"},
+                {"Priority",                             "Number",  "ReadWrite"},
+                {"MaxFrameDelayCount",                   "Number",  "ReadWrite"},
+                {"CleanAperture",                        "Dictionary", "ReadWrite"},
+                {"PixelAspectRatio",                     "Dictionary", "ReadWrite"},
+                {"ColorPrimaries",                       "String",  "ReadWrite"},
+                {"TransferFunction",                     "String",  "ReadWrite"},
+                {"YCbCrMatrix",                          "String",  "ReadWrite"},
+            };
+            constexpr int kCount = int(sizeof(kEncProps) / sizeof(kEncProps[0]));
+            int names[kCount];
+            int values[kCount];
+            for (int i = 0; i < kCount; ++i) {
+                names[i] = p->string(kEncProps[i].name);
+                const int pv[2] = {p->string(kEncProps[i].ptype), p->string(kEncProps[i].rw)};
+                values[i] = p->dict(typeKeys, pv, 2);
+            }
+            supported = p->dict(names, values, kCount);
+        }
+        Writer w(buffer, 4096);
+        w.header(h.type, FlagReply, h.uuid, h.request);
+        w.s32(cc(",err"), 0);
+        w.plist(cc(",sup"), *p, supported);
+        sendToGuest(c, w, buffer);
+    }
     delete p;
+    if (buffer) IOFree(buffer, 4096);
 }
 
 bool hevcOffered() {
