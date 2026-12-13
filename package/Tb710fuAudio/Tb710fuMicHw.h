@@ -36,6 +36,7 @@ typedef struct {
     uint32_t tx_fs;
     uint32_t va_clk;
     uint32_t va_top;
+    uint32_t va_swr;
     uint32_t swr_cfg;
     uint32_t swr_ee;
     uint32_t swr_clk;

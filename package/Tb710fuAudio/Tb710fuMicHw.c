@@ -128,13 +128,23 @@ int tb710fu_mic_hw_init(uintptr_t tlmm_va, uintptr_t lpass_tlmm_va, uintptr_t va
     }
     st.stage = 1u;
 
-    /* 2. Enable VA macro fsgen + TX macro MCLK/FS_CNT/SWR clocks (matching Linux lpass-tx-macro.c). */
+    /* 2. Enable VA macro fsgen + VA SWR clock (sm8550/sm8650 has_swr_master=true)
+     *    + TX macro MCLK/FS_CNT/SWR clocks (matching Linux lpass-va-macro.c & lpass-tx-macro.c). */
     mmio_rmw(vamacro_va, 0x0000u, 1u, 1u);
     mmio_rmw(vamacro_va, 0x0004u, 3u, 3u);  /* enable + clear FS counter */
     mmio_rmw(vamacro_va, 0x0004u, 3u, 1u);
     mmio_rmw(vamacro_va, 0x0080u, 2u, 2u);  /* broadcast frame sync */
+    mmio_rmw(vamacro_va, 0x00D0u, 0xEEu, 0xCCu); /* CDC_VA_TOP_CSR_SWR_MIC_CTL0 DIV1 */
+    mmio_rmw(vamacro_va, 0x00D4u, 0xEEu, 0xCCu); /* CDC_VA_TOP_CSR_SWR_MIC_CTL1 DIV1 */
+    mmio_rmw(vamacro_va, 0x00D8u, 0xEEu, 0xCCu); /* CDC_VA_TOP_CSR_SWR_MIC_CTL2 DIV1 */
+    mmio_rmw(vamacro_va, 0x0008u, 2u, 2u);  /* CDC_VA_SWR_RESET_ENABLE */
+    delay_us(100u);
+    mmio_rmw(vamacro_va, 0x0008u, 1u, 1u);  /* CDC_VA_SWR_CLK_ENABLE */
+    mmio_rmw(vamacro_va, 0x0008u, 2u, 0u);  /* clear VA SWR reset */
+    delay_us(2000u);
     st.va_clk = mmio_rd(vamacro_va, 0x0000u);
     st.va_top = mmio_rd(vamacro_va, 0x0080u);
+    st.va_swr = mmio_rd(vamacro_va, 0x0008u);
     mmio_rmw(txmacro_va, 0x0000u, 1u, 1u);
     mmio_rmw(txmacro_va, 0x0004u, 1u, 1u);
     mmio_rmw(txmacro_va, 0x0090u, 1u, 1u);
