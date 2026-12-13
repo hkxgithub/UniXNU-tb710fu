@@ -134,15 +134,17 @@ int tb710fu_mic_hw_init(uintptr_t tlmm_va, uintptr_t lpass_tlmm_va, uintptr_t va
     mmio_rmw(vamacro_va, 0x0004u, 3u, 1u);
     mmio_rmw(vamacro_va, 0x0080u, 2u, 2u);  /* broadcast frame sync */
     st.va_clk = mmio_rd(vamacro_va, 0x0000u);
-    mmio_rmw(txmacro_va, 0x0090u, 1u, 1u);
+    st.va_top = mmio_rd(vamacro_va, 0x0080u);
     mmio_rmw(txmacro_va, 0x0000u, 1u, 1u);
     mmio_rmw(txmacro_va, 0x0004u, 1u, 1u);
+    mmio_rmw(txmacro_va, 0x0090u, 1u, 1u);
     mmio_rmw(txmacro_va, 0x0008u, 2u, 2u);
     delay_us(100u);
     mmio_rmw(txmacro_va, 0x0008u, 1u, 1u);
     mmio_rmw(txmacro_va, 0x0008u, 2u, 0u);
     delay_us(2000u);
     st.tx_mclk = mmio_rd(txmacro_va, 0x0000u);
+    st.tx_fs   = mmio_rd(txmacro_va, 0x0004u);
     st.tx_swr  = mmio_rd(txmacro_va, 0x0008u);
     st.tx_freq = mmio_rd(txmacro_va, 0x0090u);
     st.stage = 2u;
@@ -153,8 +155,6 @@ int tb710fu_mic_hw_init(uintptr_t tlmm_va, uintptr_t lpass_tlmm_va, uintptr_t va
         if (out) *out = st;
         return -1;
     }
-    mmio_wr(swr2_va, SWRM_COMP_SW_RESET, 1u);
-    delay_us(200u);
     mmio_wr(swr2_va, SWRM_MCP_FRAME_CTRL_BANK(0u), 0x0Fu); /* rows=50 (1), cols=16 (7) */
     mmio_wr(swr2_va, SWRM_ENUMERATOR_CFG_ADDR, 1u);
     mmio_rmw(swr2_va, SWRM_MCP_CFG_ADDR, 0x1Fu << 17, 0x1Fu << 17);
@@ -174,6 +174,11 @@ int tb710fu_mic_hw_init(uintptr_t tlmm_va, uintptr_t lpass_tlmm_va, uintptr_t va
         delay_us(500u);
     }
     st.mcp_status = mmio_rd(swr2_va, SWRM_MCP_STATUS);
+    st.swr_cfg = mmio_rd(swr2_va, SWRM_COMP_CFG_ADDR);
+    st.swr_ee = mmio_rd(swr2_va, SWRM_LINK_MANAGER_EE);
+    st.swr_clk = mmio_rd(swr2_va, SWRM_V2_0_CLK_CTRL);
+    st.swr_int = mmio_rd(swr2_va, SWRM_V2_0_INT_STATUS);
+    st.swr_link_ee0 = mmio_rd(swr2_va, 0x4064u);
     st.stage = 3u;
 
     if (!(st.link_status & 1u) || st.link_status == UINT32_MAX) goto failed;
