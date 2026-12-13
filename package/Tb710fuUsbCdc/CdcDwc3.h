@@ -125,6 +125,7 @@ struct tb710fu_dwc3 {
     // It is never cleared, because a transport failure before a panic (which
     // clears DEVTEN/RUN_STOP) must not hide the channel from the panic shell.
     uint8_t adopted;
+    uint8_t yielded;
 };
 
 // The XNU adapter must first validate live role/clocks/PHY/SMMU and permanent,
@@ -141,6 +142,7 @@ int tb710fu_dwc3_start(struct tb710fu_dwc3 *, const struct tb710fu_dwc3_ops *,
 void tb710fu_dwc3_poll(struct tb710fu_dwc3 *);
 void tb710fu_dwc3_enable_event_irq(struct tb710fu_dwc3 *);
 void tb710fu_dwc3_stop(struct tb710fu_dwc3 *, const char *reason);
+int tb710fu_dwc3_yield(struct tb710fu_dwc3 *);
 // A panic stops the worker that normally drives the controller. This re-asserts
 // only the state start()/stop() own - pull-up and device events - and reclaims
 // every endpoint before re-arming EP0, leaving every DMA address untouched, so

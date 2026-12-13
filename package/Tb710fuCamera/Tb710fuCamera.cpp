@@ -28,7 +28,6 @@
 #include "Tb710fuCameraTables.h"
 
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void) __attribute__((weak_import));
-extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t, uint32_t, uint32_t) __attribute__((weak_import));
 extern "C" IOLock *tb710fu_apps_smmu_lock(void) __attribute__((weak_import));
 
 namespace {
@@ -405,8 +404,8 @@ static bool rpmhSend(uint32_t count, const uint32_t *addrs, const uint32_t *vals
     if (tb710fu_rpmh_tcs2_lock && !rpmhLock) return false;
     if (rpmhLock) IOLockLock(rpmhLock);
 
-    const uint32_t waitMask = rd(gCam.rsc, own + layout.wait_for_cmpl);
-    if (waitMask == UINT32_MAX || (rd(gCam.rsc, tcs + layout.irq_status) & bit) ||
+    const uint32_t irqEn = rd(gCam.rsc, tcs);
+    if (irqEn == UINT32_MAX || (rd(gCam.rsc, tcs + layout.irq_status) & bit) ||
         rd(gCam.rsc, own + layout.status) != 1) {
         if (rpmhLock) IOLockUnlock(rpmhLock);
         return false;
@@ -418,18 +417,7 @@ static bool rpmhSend(uint32_t count, const uint32_t *addrs, const uint32_t *vals
         if (rpmhLock) IOLockUnlock(rpmhLock);
         return false;
     }
-    uint32_t irqBefore = 0;
-    const uintptr_t irqReg = reinterpret_cast<uintptr_t>(gCam.rsc.va) + static_cast<uintptr_t>(tcs);
-    if (tb710fu_rpmh_irq_update) {
-        irqBefore = tb710fu_rpmh_irq_update(irqReg, bit, bit);
-        if (irqBefore == UINT32_MAX) {
-            if (rpmhLock) IOLockUnlock(rpmhLock);
-            return false;
-        }
-    } else {
-        irqBefore = rd(gCam.rsc, tcs);
-        wr(gCam.rsc, tcs, irqBefore | bit);
-    }
+    wr(gCam.rsc, tcs, irqEn | bit);
     for (unsigned i = 0; i < n; ++i) wr(gCam.rsc, tcs + ops[i].offset, ops[i].value);
     bool done = false;
     for (unsigned i = 0; i < 3000; ++i) {
@@ -443,11 +431,7 @@ static bool rpmhSend(uint32_t count, const uint32_t *addrs, const uint32_t *vals
     n = qcom_rpmh_finish(&layout, kOwnedTcs, ops, 32);
     for (unsigned i = 0; i < n; ++i) wr(gCam.rsc, tcs + ops[i].offset, ops[i].value);
     wr(gCam.rsc, own + layout.wait_for_cmpl, 0);
-    if (tb710fu_rpmh_irq_update) {
-        (void)tb710fu_rpmh_irq_update(irqReg, bit, 0u);
-    } else {
-        wr(gCam.rsc, tcs, (rd(gCam.rsc, tcs) & ~bit) | (irqBefore & bit));
-    }
+    wr(gCam.rsc, tcs, (rd(gCam.rsc, tcs) & ~bit) | (irqEn & bit));
     if (rpmhLock) IOLockUnlock(rpmhLock);
     return done;
 }
@@ -545,19 +529,14 @@ static bool setupCamSmmu()
             usedBank[s2cr & 255u] = true;
     }
 
-    // Scan top-down from banks - 9 (skipping top 8 UFS banks and low TZ/HV XPU-protected banks),
-    // matching Sm8550AppsSmmu.c and CdcHardware.h. Check CBAR/CBA2R before touching the CB page.
     unsigned bank = banks;
-    const unsigned startBank = banks > 9u ? banks - 9u : banks - 2u;
-    for (unsigned step = 0; step < startBank; ++step) {
-        const unsigned ub = startBank - step;
+    for (unsigned ub = 0; ub < banks; ++ub) {
         if (usedBank[ub]) continue;
-        const uint32_t cbar = smmuRd(gCam.smmu, 0x1000u + 4u * ub);
-        const uint32_t cba2r = smmuRd(gCam.smmu, 0x1800u + 4u * ub);
-        if (cbar != 0u || cba2r != 0u) continue;
         const uint32_t cb = (pages + ub) * 4096u;
         const uint32_t sctlr = smmuRd(gCam.smmu, cb);
-        if (!(sctlr & 1u)) {
+        const uint32_t cbar = smmuRd(gCam.smmu, 0x1000u + 4u * ub);
+        const uint32_t cba2r = smmuRd(gCam.smmu, 0x1800u + 4u * ub);
+        if (!(sctlr & 1u) && cbar == 0u && cba2r == 0u) {
             bank = ub;
             break;
         }
@@ -580,18 +559,16 @@ static bool setupCamSmmu()
     }
 
     // msm_cam_smmu_ife: SIDs 0x800 and 0x820 -> exact Stage-1 bypass SMRs
-    // Prefer SMR slots >= 32 (CDC uses 0..15, Iris uses 16..31) to avoid slot races.
     static const uint16_t kCamSids[2] = {0x800u, 0x820u};
     uint32_t mask = 0;
     for (unsigned s = 0; s < 2; ++s) {
         const uint16_t sid = kCamSids[s];
-        unsigned freeSlot = count, fallbackSlot = count;
+        unsigned freeSlot = count;
         bool reused = false, conflict = false;
         for (unsigned i = 0; i < count; ++i) {
             const uint32_t smr = smmuRd(gCam.smmu, 0x800u + 4u * i);
             if (!(smr & 0x80000000u)) {
-                if (i >= 32u && freeSlot == count) freeSlot = i;
-                else if (fallbackSlot == count) fallbackSlot = i;
+                if (freeSlot == count) freeSlot = i;
                 continue;
             }
             const uint16_t existingId = smr & 0x7fffu;
@@ -606,7 +583,6 @@ static bool setupCamSmmu()
                 break;
             }
         }
-        if (freeSlot == count) freeSlot = fallbackSlot;
         if (conflict || (!reused && freeSlot >= count)) continue;
         if (!reused) {
             smmuWr(gCam.smmu, 0xc00u + 4u * freeSlot, bank);

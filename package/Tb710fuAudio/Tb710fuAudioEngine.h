@@ -34,7 +34,7 @@ extern "C" {
  * keeps four periods queued and refills on every completion, and Linux's ALSA front end pre-fills the
  * whole ring the same way. With one command in flight the sink had nothing to render, never consumed
  * the period, and never answered a WRITE_DATA. */
-#define TB710FU_GRAPH_DATA_DEPTH 8u
+#define TB710FU_GRAPH_DATA_DEPTH (2u * TB710FU_AUDIO_CHUNKS)
 
 typedef struct {
     int (*send)(void *context, const uint8_t *packet, uint32_t bytes);
@@ -100,6 +100,8 @@ typedef struct {
         int completion;         /* Tb710fuArWriteDone or Tb710fuArReadDone */
         uint64_t deadline_us;
     } data[TB710FU_GRAPH_DATA_DEPTH];
+    uint32_t discard_reads;     /* pre-stop requests remain owned until READ_DONE */
+    uint32_t discard_completed;
     uint32_t data_count;        /* commands in flight */
     uint64_t data_address;      /* the oldest outstanding command, for the failure report */
     uint32_t data_bytes;
@@ -123,6 +125,14 @@ int tb710fu_graph_timeout(Tb710fuAudioGraph *graph, uint64_t now_us);
 
 /* Next slot submit_data() will reserve, or TB710FU_GRAPH_DATA_DEPTH if full. */
 unsigned tb710fu_graph_free_slot(const Tb710fuAudioGraph *graph);
+
+/* Under stateLock, select a free physical period independently from the command slot.
+ * Playback owns the first half of the map, capture owns the second. */
+int tb710fu_graph_period(const Tb710fuAudioGraph *graph, int capture, uint32_t *offset);
+void tb710fu_graph_retire_reads(Tb710fuAudioGraph *graph);
+int tb710fu_capture_publish(Tb710fuAudioSharedHeader *ring, const volatile uint8_t *dma,
+                            uint32_t offset, uint32_t bytes, uint32_t channels, uint32_t bits);
+int tb710fu_capture_consume(Tb710fuAudioSharedHeader *ring, uint32_t chunk);
 
 /* Queue a chunk within the mapped region. Return 0 when sent, 1 when the queue is full, and -1 when
  * the request is invalid or the graph is unavailable. */

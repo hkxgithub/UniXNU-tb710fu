@@ -228,6 +228,8 @@ int tb710fu_graph_packet(Tb710fuAudioGraph *graph, const uint8_t *data, uint32_t
             graph->foreign++;
             return 0;
         }
+        graph->discard_completed = (graph->discard_reads >> slot) & 1u;
+        graph->discard_reads &= ~(1u << slot);
         graph->data[slot].token = 0;
         if (graph->data_count) --graph->data_count;
         if (graph->data_count) {
@@ -353,6 +355,82 @@ unsigned tb710fu_graph_free_slot(const Tb710fuAudioGraph *graph)
     return slot;
 }
 
+/* A command slot is not a DMA address. Check all active byte ranges, including
+ * requests that predate a stream restart. No addition past UINT64_MAX. */
+static int in_use(const Tb710fuAudioGraph *g, uint64_t address, uint32_t bytes)
+{
+    for (unsigned i = 0; i < TB710FU_GRAPH_DATA_DEPTH; ++i) {
+        if (!g->data[i].token) continue;
+        const uint64_t start = g->data[i].address;
+        if (address >= start ? address - start < g->data[i].bytes : start - address < bytes)
+            return 1;
+    }
+    return 0;
+}
+
+int tb710fu_graph_period(const Tb710fuAudioGraph *g, int capture, uint32_t *offset)
+{
+    if (!g || !offset || g->step != Tb710fuGraphRunning || !g->handle ||
+        (capture && !g->config.open_capture) || g->buffer_bytes < 2u * TB710FU_AUDIO_SHARED_BYTES ||
+        g->buffer_address > UINT64_MAX - (2u * TB710FU_AUDIO_SHARED_BYTES - 1u)) return -1;
+    if (tb710fu_graph_free_slot(g) == TB710FU_GRAPH_DATA_DEPTH) return 1;
+    const uint32_t base = capture ? TB710FU_AUDIO_SHARED_BYTES : 0;
+    for (unsigned i = 0; i < TB710FU_AUDIO_CHUNKS; ++i) {
+        const uint32_t pos = base + i * TB710FU_AUDIO_CHUNK_BYTES;
+        if (!in_use(g, g->buffer_address + pos, TB710FU_AUDIO_CHUNK_BYTES)) {
+            *offset = pos;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void tb710fu_graph_retire_reads(Tb710fuAudioGraph *g)
+{
+    for (unsigned i = 0; i < TB710FU_GRAPH_DATA_DEPTH; ++i)
+        if (g->data[i].token && g->data[i].completion == Tb710fuArReadDone)
+            g->discard_reads |= 1u << i;
+}
+
+/* ARM Device mappings must not receive unaligned loads or bulk bzero. Read
+ * little-endian PCM samples as bytes. The HAL always receives stereo S16. */
+int tb710fu_capture_publish(Tb710fuAudioSharedHeader *ring, const volatile uint8_t *dma,
+                            uint32_t offset, uint32_t bytes, uint32_t channels, uint32_t bits)
+{
+    if (!ring || !dma || !bytes || (channels != 1 && channels != 2) ||
+        (bits != 16 && bits != 32) || offset > TB710FU_AUDIO_CHUNK_BYTES ||
+        bytes > TB710FU_AUDIO_CHUNK_BYTES - offset) return -1;
+    const uint32_t width = bits / 8u;
+    const uint32_t frame = width * channels;
+    if (bytes % frame || bytes / frame > TB710FU_AUDIO_PERIOD_FRAMES) return -1;
+    const uint32_t head = __atomic_load_n(&ring->captured, __ATOMIC_RELAXED);
+    const uint32_t tail = __atomic_load_n(&ring->fetched, __ATOMIC_ACQUIRE);
+    if (head - tail >= TB710FU_AUDIO_CHUNKS) return 1;
+    volatile uint16_t *dst = (volatile uint16_t *)((uint8_t *)ring + TB710FU_AUDIO_SHARED_HEADER +
+        TB710FU_AUDIO_SHARED_BYTES + (head % TB710FU_AUDIO_CHUNKS) * TB710FU_AUDIO_CHUNK_BYTES);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < bytes; i += frame) {
+        for (unsigned c = 0; c < 2; ++c) {
+            const volatile uint8_t *p = dma + offset + i + (channels == 1 ? 0 : c * width) + width - 2u;
+            dst[n++] = (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+        }
+    }
+    while (n < TB710FU_AUDIO_CHUNK_BYTES / 2u) dst[n++] = 0;
+    __atomic_store_n(&ring->captured, head + 1u, __ATOMIC_RELEASE);
+    return 0;
+}
+
+int tb710fu_capture_consume(Tb710fuAudioSharedHeader *ring, uint32_t chunk)
+{
+    if (!ring) return -1;
+    const uint32_t tail = __atomic_load_n(&ring->fetched, __ATOMIC_RELAXED);
+    const uint32_t head = __atomic_load_n(&ring->captured, __ATOMIC_ACQUIRE);
+    if (head == tail || head - tail > TB710FU_AUDIO_CHUNKS || chunk != tail % TB710FU_AUDIO_CHUNKS)
+        return -1;
+    __atomic_store_n(&ring->fetched, tail + 1u, __ATOMIC_RELEASE);
+    return 0;
+}
+
 static int submit_data(Tb710fuAudioGraph *graph, uint64_t offset, uint32_t bytes, uint64_t now_us,
                        int capture)
 {
@@ -368,6 +446,7 @@ static int submit_data(Tb710fuAudioGraph *graph, uint64_t offset, uint32_t bytes
 
     uint8_t packet[TB710FU_GPR_MAX_PACKET];
     const uint64_t address = graph->buffer_address + offset;
+    if (in_use(graph, address, bytes)) return 1;
     const uint32_t token = graph->gpr.next_token + 1u;
     const uint32_t size = capture
         ? tb710fu_ar_read(packet, sizeof packet, &graph->gpr, token, address, graph->handle, bytes)

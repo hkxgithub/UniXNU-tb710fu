@@ -64,8 +64,9 @@ char native_tb710fu_audio_owner[32];
 /* The plugin's counters, copied out of the shared header's reserved words by tickOnce so the
  * free-standing report can print them. Slot order matches the kTrace enum in the HAL:
  * 0 HasProperty, 1 GetPropertyDataSize, 2 GetPropertyData, 3 StartIO, 4 StopIO, 5 refused
- * queries, 6 the last refused selector, 7 reserved. */
+ * queries, 6 the last refused selector, 7 dropped capture periods (kernel). */
 volatile int32_t native_tb710fu_audio_hal[8];
+static volatile uint32_t micReport[5];
 uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value) __attribute__((weak_import));
 vm_offset_t tb710fu_cdc_smmu_va(void) __attribute__((weak_import));
 }
@@ -605,8 +606,6 @@ void Tb710fuAudioDevice::initMicHardware()
 {
     if (micHwInitDone || !options.enableCapture) return;
     micHwInitDone = 1u;
-    /* Allow ADSP to process the PRM MACRO/DCODEC/TX_CORE_MCLK votes queued by requestMicClocks(). */
-    IOSleep(100);
     IOMemoryDescriptor *dTlmm = IOMemoryDescriptor::withPhysicalAddress(kTlmmBase, kTlmmBytes, kIODirectionInOut);
     IOMemoryDescriptor *dLpi = IOMemoryDescriptor::withPhysicalAddress(TB710FU_LPASS_TLMM_BASE, TB710FU_LPASS_TLMM_SIZE, kIODirectionInOut);
     IOMemoryDescriptor *dVa = IOMemoryDescriptor::withPhysicalAddress(TB710FU_LPASS_VAMACRO_BASE, TB710FU_LPASS_VAMACRO_SIZE, kIODirectionInOut);
@@ -624,7 +623,7 @@ void Tb710fuAudioDevice::initMicHardware()
     if (dSwr) dSwr->release();
     Tb710fuMicHwStatus st = {};
     int rc = -1;
-    if (mTlmm && mTx && mSwr) {
+    if (mTlmm && mLpi && mVa && mTx && mSwr) {
         rc = tb710fu_mic_hw_init((uintptr_t)mTlmm->getVirtualAddress(),
                                  mLpi ? (uintptr_t)mLpi->getVirtualAddress() : 0u,
                                  mVa ? (uintptr_t)mVa->getVirtualAddress() : 0u,
@@ -633,9 +632,11 @@ void Tb710fuAudioDevice::initMicHardware()
                                  &micDelayUs, &st);
     }
     micHwOk = (rc == 0) ? 1u : 0u;
-    printf("TB710FU audio: mic hw init rc=%d stage=%u va=0x%x tx=(0x%x,0x%x,0x%x) swr_ver=0x%x st=0x%x link=0x%x mcp=0x%x slv=0x%x dev=%u chip=0x%04x\n",
-           rc, st.stage, st.va_clk, st.tx_mclk, st.tx_swr, st.tx_freq,
-           st.swr_version, st.swr_status, st.link_status, st.mcp_status, st.slave_status, st.slave_dev, st.chip_id);
+    printf("TB710FU audio: mic hw init rc=%d stage=%u va=(0x%x,0x%x,0x%x) tx=(0x%x,0x%x,0x%x,0x%x) swr_ver=0x%x st=0x%x link=0x%x cfg=0x%x ee=0x%x clk=0x%x int=0x%x mcp=0x%x slv=0x%x dev=%u chip=0x%04x variant=%u\n",
+           rc, st.stage, st.va_clk, st.va_top, st.va_swr, st.tx_mclk, st.tx_fs, st.tx_swr, st.tx_freq,
+           st.swr_version, st.swr_status, st.link_status,
+           st.swr_cfg, st.swr_ee, st.swr_clk, st.swr_int,
+           st.mcp_status, st.slave_status, st.slave_dev, st.chip_id, st.variant);
     if (mSwr) mSwr->release();
     if (mTx) mTx->release();
     if (mVa) mVa->release();
@@ -647,12 +648,10 @@ void Tb710fuAudioDevice::pumpCaptureReads(uint64_t now)
 {
     if (!options.enableCapture || !graph.handle || !playbackMap || !sharedHeader) return;
     if (!(streamMask & 2u)) return;
-    const uint32_t inFlight = graph.read_started > graph.read_done ? graph.read_started - graph.read_done : 0u;
-    for (uint32_t k = inFlight; k < TB710FU_AUDIO_CHUNKS; ++k) {
-        const uint32_t dmaSlot = 4u + (captureQueued % TB710FU_AUDIO_CHUNKS);
-        const uint32_t dmaOffset = dmaSlot * TB710FU_AUDIO_CHUNK_BYTES;
+    for (uint32_t n = 0; n < TB710FU_AUDIO_CHUNKS; ++n) {
+        uint32_t dmaOffset = 0;
+        if (tb710fu_graph_period(&graph, 1, &dmaOffset)) break;
         if (tb710fu_graph_read(&graph, dmaOffset, TB710FU_AUDIO_CHUNK_BYTES, now) != 0) break;
-        captureQueued++;
     }
 }
 
@@ -1001,6 +1000,9 @@ void Tb710fuAudioDevice::serviceRing()
             if (micClockTokens[mi] && answer.token == micClockTokens[mi] && answer.src_port == TB710FU_GPR_PORT_PRM) {
                 printf("TB710FU audio: prm mic[%u] response kind=%d opcode=0x%x status=0x%x\n",
                        mi, kind, answer.opcode, answer.status);
+                const bool response = (kind == Tb710fuArPrmDone && answer.opcode == TB710FU_AR_OP_PRM_REQUEST_DONE) ||
+                    (kind == Tb710fuArBasicResult && answer.result_opcode == TB710FU_AR_OP_PRM_REQUEST);
+                if (response && !answer.status) micClockReady |= 1u << mi;
                 micPrmMatched = true;
                 break;
             }
@@ -1008,17 +1010,28 @@ void Tb710fuAudioDevice::serviceRing()
         if (micPrmMatched) continue;
         const uint32_t activeStep = graph.step;
         const uint32_t prevReadDone = graph.read_done;
-        if (tb710fu_graph_packet(&graph, packet, length) < 0) {
+        const uint32_t prevForeign = graph.foreign;
+        const int gprRc = tb710fu_graph_packet(&graph, packet, length);
+        if (graph.foreign != prevForeign && graph.foreign <= 8u) {
+            printf("TB710FU audio: foreign#%u len=%u kind=%d op=0x%x src=0x%x tok=%u st=0x%x addr=0x%llx h=0x%x db=%u off=%u\n",
+                   graph.foreign, length, kind, answer.opcode, answer.src_port, answer.token,
+                   answer.status, (unsigned long long)answer.address, answer.handle,
+                   answer.data_bytes, answer.offset);
+        }
+        if (gprRc < 0) {
             lastError = Tb710fuAudioErrorGraph;
             native_tb710fu_audio_stats[9] = (int32_t)graph.step;
             native_tb710fu_audio_stats[10] = (int32_t)graph.last_status;
             printf("TB710FU audio: graph refused step %u status 0x%x\n", activeStep, graph.last_status);
             tb710fu_audio_note("graph stopped at step %u status 0x%x\n", graph.step, graph.last_status);
         } else {
-            if (graph.read_done > prevReadDone && playbackMap && sharedHeader &&
+            if (graph.read_done != prevReadDone && !graph.discard_completed && (streamMask & 2u) &&
+                playbackMap && sharedHeader &&
                 answer.address >= sharedDspAddress) {
                 const uint64_t dmaOff = answer.address - sharedDspAddress;
-                if (dmaOff + TB710FU_AUDIO_CHUNK_BYTES <= playbackMap->getLength()) {
+                if (dmaOff >= TB710FU_AUDIO_SHARED_BYTES && dmaOff < 2u * TB710FU_AUDIO_SHARED_BYTES &&
+                    dmaOff % TB710FU_AUDIO_CHUNK_BYTES == 0 &&
+                    dmaOff + TB710FU_AUDIO_CHUNK_BYTES <= playbackMap->getLength()) {
                     const uintptr_t srcVa = playbackMap->getVirtualAddress() + (uintptr_t)dmaOff;
                     uint64_t ctr = 0;
                     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
@@ -1026,14 +1039,10 @@ void Tb710fuAudioDevice::serviceRing()
                     for (uintptr_t at = srcVa & ~(line - 1u); at < srcVa + TB710FU_AUDIO_CHUNK_BYTES; at += line)
                         __asm__ volatile("dc ivac, %0" :: "r"(at) : "memory");
                     __asm__ volatile("dsb sy" ::: "memory");
-                    const uint32_t capIdx = sharedHeader->captured % TB710FU_AUDIO_CHUNKS;
-                    const uint32_t dstOff = TB710FU_AUDIO_SHARED_HEADER + TB710FU_AUDIO_SHARED_BYTES +
-                                            capIdx * TB710FU_AUDIO_CHUNK_BYTES;
-                    auto *dst = reinterpret_cast<volatile uint32_t *>(
-                        reinterpret_cast<char *>(sharedHeader) + dstOff);
-                    const auto *src = reinterpret_cast<const volatile uint32_t *>(srcVa);
-                    for (uint32_t w = 0; w < TB710FU_AUDIO_CHUNK_BYTES / 4u; ++w) dst[w] = src[w];
-                    sharedHeader->captured = sharedHeader->captured + 1u;
+                    const int rc = tb710fu_capture_publish(sharedHeader,
+                        reinterpret_cast<const volatile uint8_t *>(srcVa), answer.offset, answer.data_bytes,
+                        options.captureChannels, options.captureBits);
+                    if (rc) ++captureDrops;
                 }
             }
             native_tb710fu_audio_stats[9] = (int32_t)graph.step;
@@ -1059,6 +1068,7 @@ void Tb710fuAudioDevice::tickOnce()
             graph.failures++;
         }
         // Start command deadlines only when the remote GLINK channel can answer.
+        uint64_t tickNow = now;
         if (graph.step != Tb710fuGraphFailed && linkReady()) {
             if (graphConfig.tdm.interface == 1u && graphConfig.tdm.ws_source == 1u &&
                 !speakerClockToken && graph.step != Tb710fuGraphSpfProbe)
@@ -1066,8 +1076,18 @@ void Tb710fuAudioDevice::tickOnce()
             if (options.enableCapture && !micClockSent && graph.step != Tb710fuGraphSpfProbe)
                 requestMicClocks();
             serviceRing();
-            (void)tb710fu_graph_timeout(&graph, now);
-            (void)tb710fu_graph_pump(&graph, now);
+            (void)tb710fu_graph_timeout(&graph, tickNow);
+            bool holdForMicHw = false;
+            if (options.enableCapture && graph.step == Tb710fuGraphMicPrepare && !graph.waiting && !micHwInitDone) {
+                if (micClockReady == 7u) {
+                    initMicHardware();
+                    tickNow = nowUs();
+                } else {
+                    holdForMicHw = true;
+                }
+            }
+            if (!holdForMicHw)
+                (void)tb710fu_graph_pump(&graph, tickNow);
         }
         if (graph.step == Tb710fuGraphFailed) {
             lastError = graph.last_error ? graph.last_error : Tb710fuAudioErrorGraph;
@@ -1075,8 +1095,9 @@ void Tb710fuAudioDevice::tickOnce()
             static uint32_t reportedStep = 0xffffffffu;
             if (reportedStep != graph.step) {
                 reportedStep = graph.step;
-                printf("TB710FU audio: graph failed err=0x%x status=0x%x timeouts=%u rx=%u foreign=%u\n",
-                       lastError, graph.last_status, graph.timeouts, graph.gpr.received, graph.foreign);
+                printf("TB710FU audio: graph failed err=0x%x status=0x%x timeouts=%u rx=%u foreign=%u rd=(%u,%u) wr=(%u,%u)\n",
+                       lastError, graph.last_status, graph.timeouts, graph.gpr.received, graph.foreign,
+                       graph.read_started, graph.read_done, graph.write_started, graph.write_done);
                 if (graph.data_completion)
                     printf("TB710FU audio: outstanding PCM result=%d token=%u addr=0x%llx handle=0x%x bytes=%u\n",
                            graph.data_completion, graph.token, (unsigned long long)graph.data_address,
@@ -1094,17 +1115,27 @@ void Tb710fuAudioDevice::tickOnce()
         if (graph.step == Tb710fuGraphRunning)
             stage = graph.config.map_buffer ? Tb710fuAudioStreaming : Tb710fuAudioGraphOpen;
         if (stage == Tb710fuAudioStreaming && graph.step == Tb710fuGraphRunning) {
-            enablePlaybackAmps(now);
-            if (options.enableCapture && (streamMask & 2u) && !micHwInitDone) initMicHardware();
-            if (micHwOk) pumpCaptureReads(now);
+            enablePlaybackAmps(tickNow);
+            // Fallback in case capture was enabled after graph start.
+            if (options.enableCapture && (streamMask & 2u) && !micHwInitDone && micClockReady == 7u) {
+                initMicHardware();
+                tickNow = nowUs();
+            }
+            if (micHwOk) pumpCaptureReads(tickNow);
         }
     }
     /* Sampled outside the link branch so a dropped GLINK channel cannot hide the ring's state. */
     native_tb710fu_audio_client[13] = sharedHeader ? (int32_t)sharedHeader->produced : -1;
     native_tb710fu_audio_client[14] = sharedHeader ? (int32_t)sharedHeader->consumed : -1;
     native_tb710fu_audio_client[15] = (int32_t)streamMask;
-    for (unsigned i = 0; i < 8u; ++i)
+    for (unsigned i = 0; i < sizeof(sharedHeader->reserved) / sizeof(sharedHeader->reserved[0]); ++i)
         native_tb710fu_audio_hal[i] = sharedHeader ? (int32_t)sharedHeader->reserved[i] : -1;
+    native_tb710fu_audio_hal[7] = (int32_t)captureDrops;
+    micReport[0] = micClockReady;
+    micReport[1] = micHwOk;
+    micReport[2] = graph.read_started;
+    micReport[3] = sharedHeader ? __atomic_load_n(&sharedHeader->captured, __ATOMIC_ACQUIRE) : 0;
+    micReport[4] = sharedHeader ? __atomic_load_n(&sharedHeader->fetched, __ATOMIC_ACQUIRE) : 0;
     IOLockUnlock(stateLock);
     native_tb710fu_audio_stats[0] = (int32_t)stage;
 }
@@ -1220,6 +1251,9 @@ extern "C" void tb710fu_audio_report(void)
            native_tb710fu_audio_hal[2], native_tb710fu_audio_hal[3],
            native_tb710fu_audio_hal[4], native_tb710fu_audio_hal[5],
            (unsigned)native_tb710fu_audio_hal[6]);
+    printf("TB710FU audio-mic: clocks=0x%x hw=%u submitted=%u done=%u captured=%u fetched=%u drops=%u\n",
+           micReport[0], micReport[1], micReport[2], (unsigned)native_tb710fu_audio_stats[14],
+           micReport[3], micReport[4], (unsigned)native_tb710fu_audio_hal[7]);
 }
 
 bool Tb710fuAudioDevice::setup()

@@ -9,19 +9,22 @@ import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BOARD_TOML = ROOT / "board.toml"
+BOOT_ARGS_LIMIT = 1020
 
 REQUIRED_DESKTOP_ARGS = (
     "native-source-storage=1",
     "native-ufs-root=1",
     "tb710fu-cdc=1",
-    "sheng-data-persist=2",
     "data-persist=2",
-    "ml-timeout-sched-preemption=0",
     "sched_preemption_disable_debug_mode=0",
-    "ml-timeout-interrupt-masked=0",
     "interrupt-masked-debug-mode=0",
     "tb710fu-gop=1",
     "tb710fu-gop-settle=2000",
+    "offline-legacy-validate=1",
+    "offline-legacy-transfer=1",
+    "offline-legacy-pm=1",
+    "offline-legacy-register=1",
+    "offline-legacy-cpu-present=1",
     "vsync=120",
     "vsync-fixed=1",
     "fb-gamma=2",
@@ -35,8 +38,7 @@ REQUIRED_DESKTOP_ARGS = (
     "tb710fu-cpufreq=4",
     "tb710fu-touch=3",
     "tb710fu-keys=1",
-    "tb710fu-backlight=1",
-    "tb710fu-dpu-scanout=1",
+    "tb710fu-backlight=2",
     "dpu-scanout=2",
     "wifi=5",
     "bt=4",
@@ -83,8 +85,7 @@ def load_boot_args(
             ordered.append(tok)
 
     joined = " ".join(ordered)
-    if len(joined) >= 1020:
-        raise ValueError(f"Boot args exceed DarwinBoot 1020-byte budget: {len(joined)}")
+    size = len(joined.encode("utf-8"))
     for bad in FORBIDDEN_ARGS:
         if bad in joined:
             raise ValueError(f"Forbidden boot-arg present: {bad}")
@@ -98,6 +99,15 @@ def load_boot_args(
             continue
         if req not in ordered:
             raise ValueError(f"Missing required TB710FU boot-arg in {board_path}: {req}")
+    # Validate all pins before compacting. The generated native_legacy_gamma_mode()
+    # in build-tb710fu-gop-display.py defaults to 2. Keep explicit overrides.
+    if (size >= BOOT_ARGS_LIMIT and "tb710fu-als=1" in ordered
+            and "fb-gamma=2" in ordered):
+        ordered.remove("fb-gamma=2")
+        joined = " ".join(ordered)
+        size = len(joined.encode("utf-8"))
+    if size >= BOOT_ARGS_LIMIT:
+        raise ValueError(f"Boot args exceed DarwinBoot {BOOT_ARGS_LIMIT}-byte budget: {size}")
     return joined
 
 
@@ -118,7 +128,7 @@ def main() -> int:
     text = load_boot_args(args.board, extra=args.extra, data_reset=args.data_reset,
                           experimental=args.experimental)
     if args.check:
-        print(f"PASS board.toml boot-args ({len(text)} B): {text}")
+        print(f"PASS board.toml boot-args ({len(text.encode('utf-8'))} B): {text}")
     else:
         print(text)
     return 0

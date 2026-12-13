@@ -76,6 +76,7 @@ static void write32(void *context, unsigned reg, uint32_t value)
             assert((f->regs[0xc200 / 4] & ((1u << 6) | (1u << 8))) == 0);
             assert((f->regs[0xc2c0 / 4] & (1u << 17)) == 0);
             f->reset_complete = 1;
+            memset(f->active, 0, sizeof(f->active));
             value &= ~(1u << 30);
         }
         // A core that never answers the request at all keeps the bit set even
@@ -890,8 +891,43 @@ static void test_event_budget_and_wrap(void){
     assert(f.core.event_position == (1600u * 4) % TB710FU_DWC3_EVENT_BYTES);
 }
 
+static void test_host_handoff(void)
+{
+    struct fixture fixture;
+    prepare(&fixture);
+    assert(start(&fixture, "TB710FUCDC001"));
+    for (unsigned cycle = 0; cycle < 2; ++cycle) {
+        connect(&fixture, 0);
+        configure(&fixture);
+        fixture.cancel_retires = 1;
+        fixture.halt_needs_event_ack = 1;
+        fixture.regs[0xc40c / 4] = 4;
+        assert(tb710fu_dwc3_yield(&fixture.core));
+        assert(!fixture.active[2]);
+        assert(fixture.halted && !fixture.core.running && !fixture.core.adopted);
+        assert(!tb710fu_dwc3_yield(&fixture.core));
+        fixture.reset_complete = 0;
+        fixture.producer = 0;
+        assert(start(&fixture, "TB710FUCDC001"));
+        assert(fixture.reset_complete && fixture.core.running && fixture.active[0]);
+    }
+    assert(tb710fu_dwc3_yield(&fixture.core));
+    const unsigned writes = fixture.address_writes;
+    fixture.block_reset = 1;
+    assert(!start(&fixture, "TB710FUCDC001"));
+    assert(fixture.core.failed && fixture.address_writes == writes);
+    assert(!start(&fixture, "TB710FUCDC001"));
+
+    prepare(&fixture);
+    assert(start(&fixture, "TB710FUCDC001"));
+    fixture.block_halt = 1;
+    assert(!tb710fu_dwc3_yield(&fixture.core));
+    assert(fixture.core.failed && !fixture.core.yielded);
+}
+
 int main(void)
 {
+    test_host_handoff();
     test_enumeration_and_normal_host_reset();
     test_full_speed_and_bounded_control_strings();
     test_firmware_pending_events_before_halt();

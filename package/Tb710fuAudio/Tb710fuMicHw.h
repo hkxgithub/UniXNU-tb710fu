@@ -28,11 +28,19 @@ typedef struct {
     uint32_t slave_status;
     uint32_t slave_dev;
     uint32_t chip_id;
+    uint32_t variant;
     uint32_t stage;
     uint32_t tx_mclk;
     uint32_t tx_swr;
     uint32_t tx_freq;
+    uint32_t tx_fs;
     uint32_t va_clk;
+    uint32_t va_top;
+    uint32_t va_swr;
+    uint32_t swr_cfg;
+    uint32_t swr_ee;
+    uint32_t swr_clk;
+    uint32_t swr_int;
 } Tb710fuMicHwStatus;
 
 int tb710fu_mic_hw_init(uintptr_t tlmm_va, uintptr_t lpass_tlmm_va, uintptr_t vamacro_va,

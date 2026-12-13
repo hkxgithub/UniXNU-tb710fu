@@ -961,11 +961,29 @@ static int core_reset(struct tb710fu_dwc3 *d, uint32_t pre)
     return 0;
 }
 
+int tb710fu_dwc3_yield(struct tb710fu_dwc3 *d)
+{
+    if (!d || !d->adopted || !d->running || d->failed || d->panic_mode) return 0;
+    const unsigned interrupts = (read_reg(d, GHWPARAMS1) >> 15) & 63u;
+    if (!interrupts || interrupts > 32) return fail(d, "invalid CDC event buffer count");
+    for (unsigned ep = 0; ep < 6; ++ep) cancel_endpoint(d, ep);
+    write_reg(d, DEVTEN, 0);
+    write_reg(d, DCTL, read_reg(d, DCTL) & ~RUN_STOP);
+    if (!halt_firmware(d, interrupts)) return fail(d, "CDC host handoff halt timeout");
+    d->running = d->configured = d->dtr = d->adopted = 0;
+    d->yielded = 1;
+    return 1;
+}
+
 int tb710fu_dwc3_start(struct tb710fu_dwc3 *d, const struct tb710fu_dwc3_ops *ops,
                        uint8_t *dma, uint64_t dma_physical,
                        uint16_t vendor_id, uint16_t product_id, const char *serial)
 {
-    if (d == NULL || d->dma != NULL || d->failed || d->running) return 0;
+    if (d == NULL || d->failed || d->running) return 0;
+    const int reclaim = d->yielded;
+    if (reclaim) {
+        if (dma != d->dma || dma_physical != d->dma_physical) return 0;
+    } else if (d->dma != NULL) return 0;
     if (ops == NULL || ops->read32 == NULL || ops->write32 == NULL ||
         ops->delay_us == NULL || ops->sync_for_cpu == NULL || ops->sync_for_device == NULL ||
         ops->log_read == NULL || ops->log_commit == NULL || dma == NULL ||
@@ -1030,6 +1048,8 @@ int tb710fu_dwc3_start(struct tb710fu_dwc3 *d, const struct tb710fu_dwc3_ops *op
         return fail(d, "firmware controller did not halt");
     d->reset_stage = (uint8_t)core_reset(d, pre);
     d->reset_trace[4] = read_reg(d, GSTS);
+    if (reclaim && d->reset_stage != 1 && d->reset_stage != 2)
+        return fail(d, "CDC reclaim reset did not complete");
     if (d->reset_stage == 0) {
         // The request was never answered and the retraction did not clear the
         // bit either, so the status still claims the core is in reset. Stopping

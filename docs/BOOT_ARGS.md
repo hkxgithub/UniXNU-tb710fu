@@ -2,7 +2,22 @@
 
 This document lists the kernel boot arguments used by the Lenovo TB710FU (`SM8650Q-AB`, Adreno 750, 3200×2000 panel, 8 GiB LPDDR5X) macOS 27.3 (`26C5035r`, XNU `12377.121.6`) port.
 
-## 1. Current Verified Graphical Desktop Baseline (`pl93` / `pl94`, 5 GiB RAM)
+## Current desktop and ALS
+
+Use `python3 tools/tb710fu_bootargs.py --check` for the current board or add
+`--extra tb710fu-als=1` for the sensor-enabled desktop. Keep
+`sched_preemption_disable_debug_mode=0` and `interrupt-masked-debug-mode=0`.
+On the v15 development kernel, dropping the former selected mode 2 with a
+120000-tick threshold (5 ms). The corrected v15 boot read back both modes as 0.
+
+The board uses 1014 bytes. Adding ALS would require 1028 bytes. The loader
+omits the redundant `fb-gamma=2` only when needed for ALS, after checking the
+board settings. The generated `native_legacy_gamma_mode()` already defaults to
+2. The tablet read back all 1017 bytes and `DefaultColorSpaceIsSRGB=Yes`.
+Verify `kern.bootargs` and `kern.sched_preemption_disable_debug_mode` on each
+new image. Use `kern.tb710fu_als_status` to check the current sensor service.
+
+## 1. Historical graphical desktop baseline (`pl93` / `pl94`, 5 GiB RAM)
 
 ```text
 -v serial=3 debug=0x14e kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0
@@ -53,7 +68,7 @@ tb710fu-touch=3 tb710fu-keys=1
 | `smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1` | `1` | Enables 8-core SMP bring-up and SPI/self IPI delivery. |
 | `timebase-hz=24000000` | `24000000` | Sets ARM generic timer frequency (24 MHz on SM8650). |
 | `kern.maxvnodes=65536` | `65536` | Prevents `vnode: table is full` jetsam kills under full macOS desktop. |
-| `ml-timeout-sched-preemption=0 sched_preemption_disable_debug_mode=0` | `0` | Disables 5 ms preemption-disable debug panic on DEVELOPMENT kernel. |
+| `sched_preemption_disable_debug_mode=0` | board override `0` | Turns off the preemption-disable debug check. The older `ml-timeout-sched-preemption` flag was dropped in `46d551b`. |
 | `kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0 kc-segment-release=0` | — | XNU memory/prelink stability flags required on arm64e macOS 27.3. |
 | `exec-log=1` | `1` | Logs process `exec`/`exit` lines to serial console for diagnostics. |
 
@@ -90,3 +105,4 @@ tb710fu-touch=3 tb710fu-keys=1
 | **Audio** (`Tb710fuAudio`) | `audio=1..12` (plus optional `audio-rate`, `audio-tdm-*`, `audio-gpr-*`) | Prelinked; default off, ready for staged hardware verification. |
 | **Wi-Fi 7** (`Tb710fuWifi`) | `wifi=1..5` (optional `wifi-smmu-bank=N`) | Prelinked; default off, ready for staged hardware verification. |
 | **Bluetooth** (`Tb710fuBluetooth`) | `bt=1..3` (optional `tb710fu-bt-log`, `tb710fu-bt-speed`, `tb710fu-bt-fw`, `tb710fu-bt-bdaddr`) | Prelinked; default off, ready for staged hardware verification. |
+| **USB-C OTG / USB3** (`Tb710fuOtg`) | `tb710fu-otg=0..2` (default `1` UCSI auto role switch), `tb710fu-otg-usb3=0..8` (default `8` SuperSpeed 5 Gbps with early-U3 enumeration resume; `0` forces USB2 fallback; runtime `kern.tb710fu_otg_usb3`) | Prelinked; enabled by default. |
