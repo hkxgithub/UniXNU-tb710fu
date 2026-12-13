@@ -44,6 +44,8 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0004-universal-high-refresh-rate-displaylink-unlock.patch",
     "patches/native-metal/0005-a750-route-linear-color-passes-to-sysmem.patch",
     "patches/native-metal/0006-a750-fix-fs-prefetch-ij-write-disable.patch",
+    "patches/native-metal/0007-fix-coreimage-msl-and-vfx-weather.patch",
+    "patches/native-metal/0008-fix-argument-encoder-buffer-binding.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (
@@ -418,6 +420,10 @@ def build_native_metal_v2(
     for patch in patches:
         run(["git", "apply", "--no-index", "--check", patch], cwd=source_view)
         run(["git", "apply", "--no-index", patch], cwd=source_view)
+    # Guard against silent git-apply no-op (e.g. mail-header patches under --no-index).
+    mm_patched = (source_view / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm").read_text(encoding="utf-8")
+    require("CIKernelMetalLib.h" in mm_patched, "Patch 0007 did not modify NativeAdrenoMetalV2.mm")
+    require("newArgumentEncoderWithBufferBinding:" in mm_patched, "Patch 0008 did not modify NativeAdrenoMetalV2.mm")
     source = source_view
     objc_dir = source / "objc/NativeAdrenoMetalV2"
     pm4_dir = source / "cpp/pm4-a740"

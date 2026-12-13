@@ -1,0 +1,80 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -36893,6 +36893,77 @@ static void nm_v2_fill_base_limits(id device);
+ - (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
+     return [NMV2ArgumentEncoder _encoderWithDevice:(id<MTLDevice>)self descriptors:arguments];
+ }
++- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)bufferBinding {
++    if (!bufferBinding || ![bufferBinding respondsToSelector:@selector(bufferStructType)]) return nil;
++    MTLStructType *rootStruct = bufferBinding.bufferStructType;
++    if (!rootStruct || rootStruct.members.count == 0) return nil;
++    auto table = std::make_shared<NMV2ArgBufTable>();
++    uint64_t maxEnd = 0ULL;
++    uint64_t maxAlign = 8ULL;
++    for (MTLStructMember *m in rootStruct.members) {
++        if (!m) continue;
++        const uint64_t mOff = (uint64_t)m.offset;
++        const uint64_t mArg = (uint64_t)m.argumentIndex;
++        const MTLDataType dt = m.dataType;
++        if (dt == MTLDataTypeArray && m.arrayType) {
++            MTLArrayType *at = m.arrayType;
++            const uint64_t len = (uint64_t)at.arrayLength;
++            const uint64_t stride = (uint64_t)at.stride;
++            uint64_t elemSize = 0ULL, elemAlign = 1ULL;
++            uint32_t kind = kNMV2ArgBufConstant;
++            if (!nm_v2_argdesc_type_size_align(at.elementType, elemSize, elemAlign, kind)) {
++                elemSize = stride ? stride : 8ULL;
++                elemAlign = 8ULL;
++                kind = kNMV2ArgBufConstant;
++            }
++            const uint64_t step = stride ? stride : elemSize;
++            for (uint64_t k = 0ULL; k < len; ++k) {
++                const uint64_t pos = mOff + k * step;
++                if (pos <= UINT32_MAX && mArg + k <= UINT32_MAX) {
++                    table->slots.push_back(NMV2ArgBufSlotEntry{
++                        (uint32_t)(mArg + k), kind, (uint32_t)pos, (uint32_t)elemSize, UINT32_MAX,
++                    });
++                }
++                if (pos + step > maxEnd) maxEnd = pos + step;
++            }
++            if (elemAlign > maxAlign) maxAlign = elemAlign;
++        } else {
++            uint64_t elemSize = 0ULL, elemAlign = 1ULL;
++            uint32_t kind = kNMV2ArgBufConstant;
++            if (!nm_v2_argdesc_type_size_align(dt, elemSize, elemAlign, kind)) {
++                elemSize = 8ULL;
++                elemAlign = 8ULL;
++                kind = kNMV2ArgBufConstant;
++            }
++            if (mOff <= UINT32_MAX && mArg <= UINT32_MAX) {
++                table->slots.push_back(NMV2ArgBufSlotEntry{
++                    (uint32_t)mArg, kind, (uint32_t)mOff, (uint32_t)elemSize, UINT32_MAX,
++                });
++            }
++            if (mOff + elemSize > maxEnd) maxEnd = mOff + elemSize;
++            if (elemAlign > maxAlign) maxAlign = elemAlign;
++        }
++    }
++    if ([bufferBinding respondsToSelector:@selector(bufferDataSize)]) {
++        const uint64_t bsz = (uint64_t)bufferBinding.bufferDataSize;
++        if (bsz > maxEnd) maxEnd = bsz;
++    }
++    if ([bufferBinding respondsToSelector:@selector(bufferAlignment)]) {
++        const uint64_t ba = (uint64_t)bufferBinding.bufferAlignment;
++        if (ba > maxAlign) maxAlign = ba;
++    }
++    const uint64_t mask = (maxAlign > 0ULL) ? (maxAlign - 1ULL) : 0ULL;
++    const uint64_t encodedLen = (maxEnd + mask) & ~mask;
++    if (encodedLen > UINT32_MAX) return nil;
++    table->layouts.push_back(NMV2ArgBufLayoutEntry{
++        (uint32_t)encodedLen, (uint32_t)maxAlign, 0u, (uint32_t)table->slots.size(),
++    });
++    return [NMV2ArgumentEncoder _encoderWithDevice:(id<MTLDevice>)self table:std::move(table) layoutIndex:0u];
++}
++- (id<MTLArgumentEncoder>)newIndirectArgumentEncoderWithLayout:(id)layout {
++    (void)layout;
++    return nil;
++}
+ // No indirect command buffers (supportsGFX/CMPIndirectCommandBuffers == NO), no ray tracing.
+ - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+                                                        maxCommandCount:(NSUInteger)maxCount

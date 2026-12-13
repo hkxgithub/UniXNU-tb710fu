@@ -1,0 +1,170 @@
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -230,6 +230,7 @@ enum class AirArgKind : uint8_t {
+     RenderTargetInput,
+     ArgumentBuffer,
+     VisibleFunctionTable,
++    AmplificationId,
+ };
+ 
+ enum class AirInterpMode : uint8_t {
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -238,6 +238,8 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+             arg.kind = AirArgKind::GridSize;
+         } else if (key == "air.render_target_array_index") {
+             arg.kind = AirArgKind::LayerId;
++        } else if (key == "air.amplification_id") {
++            arg.kind = AirArgKind::AmplificationId;
+         } else if (key == "air.viewport_array_index") {
+             arg.kind = AirArgKind::ViewportIndex;
+         } else if (key == "air.primitive_id") {
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1709,6 +1709,9 @@ private:
+             case AirArgKind::BaseInstance:
+                 av.ssa = cast_sysval_to_type(nir_load_base_instance(&b_), tid);
+                 break;
++            case AirArgKind::AmplificationId:
++                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 0), tid);
++                break;
+             case AirArgKind::Position:
+                 av.ssa = cast_sysval_to_type(nir_load_frag_coord(&b_), tid);
+                 break;
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -14363,12 +14363,27 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+         align = 4096ULL;
+         hasMip = YES;
+     } else if (isDepthStencil) {
+-        if (mips > 1 || is3D) return nil;
++        if (is3D) return nil;
+         NmA740Tiled63Layout tiled{};
+         if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                            (uint32_t)sampleCount, (uint32_t)slices, &tiled) != NM_EMIT_OK) {
+             return nil;
+         }
++        if (mips > 1) {
++            uint64_t perLayerBytes = tiled.layer_size;
++            for (NSUInteger lv = 1; lv < mips; ++lv) {
++                const uint32_t lw = ((uint32_t)desc.width >> lv) ? ((uint32_t)desc.width >> lv) : 1u;
++                const uint32_t lh = ((uint32_t)desc.height >> lv) ? ((uint32_t)desc.height >> lv) : 1u;
++                NmA740Tiled63Layout ml{};
++                if (nm_a740_compute_tiled63_layout(lw, lh, fmt, (uint32_t)sampleCount, 1u, &ml) != NM_EMIT_OK) {
++                    return nil;
++                }
++                perLayerBytes += ml.layer_size;
++            }
++            if (perLayerBytes > UINT32_MAX) return nil;
++            tiled.layer_size = (uint32_t)perLayerBytes;
++            tiled.total_bo_bytes = perLayerBytes * (uint64_t)(slices ? slices : 1u);
++        }
+         layout = NM_LAYOUT_TILED_6_3;
+         pitch = tiled.pixel_pitch;
+         layerSizeBytes = tiled.layer_size;
+@@ -31750,8 +31765,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+     }
+ 
+     if (isDepthStencil) {
+-        // D1-P0.3: Tiled 6_3 depth/stencil mip pyramids are not yet implemented; reject mips > 1 honestly.
+-        if (mips > 1 || is3D) {
++        if (is3D) {
+             nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_depth_mips_unsupported", desc, fmt, 0);
+             return nil;
+         }
+@@ -31762,6 +31776,25 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+             nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_layout_err", desc, fmt, (int32_t)tst);
+             return nil;
+         }
++        if (mips > 1) {
++            uint64_t perLayerBytes = tiled.layer_size;
++            for (NSUInteger lv = 1; lv < mips; ++lv) {
++                const uint32_t lw = ((uint32_t)desc.width >> lv) ? ((uint32_t)desc.width >> lv) : 1u;
++                const uint32_t lh = ((uint32_t)desc.height >> lv) ? ((uint32_t)desc.height >> lv) : 1u;
++                NmA740Tiled63Layout ml{};
++                if (nm_a740_compute_tiled63_layout(lw, lh, fmt, (uint32_t)sampleCount, 1u, &ml) != NM_EMIT_OK) {
++                    nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_depth_mips_unsupported", desc, fmt, 0);
++                    return nil;
++                }
++                perLayerBytes += ml.layer_size;
++            }
++            if (perLayerBytes > UINT32_MAX) {
++                nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_depth_mips_unsupported", desc, fmt, 0);
++                return nil;
++            }
++            tiled.layer_size = (uint32_t)perLayerBytes;
++            tiled.total_bo_bytes = perLayerBytes * (uint64_t)(layers ? layers : 1u);
++        }
+         NmV2ResourceInfo info{};
+         uint64_t poolEpoch = 0ULL;
+         const BOOL poolEligible = (layers == 1 &&
+@@ -32895,11 +32928,25 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     const NSUInteger slices = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);
+     const BOOL isDepthStencil = nm_v2_is_depth_stencil_format(fmt);
+     if (isDepthStencil) {
+-        if (mips > 1 || is3D) return MTLSizeAndAlign{ 0, 4096u };
++        if (is3D) return MTLSizeAndAlign{ 0, 4096u };
+         NmA740Tiled63Layout tiled{};
+         if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                            (uint32_t)sampleCount, (uint32_t)slices, &tiled) == NM_EMIT_OK) {
+-            return MTLSizeAndAlign{ (NSUInteger)tiled.total_bo_bytes, 4096u };
++            uint64_t totalBytes = tiled.total_bo_bytes;
++            if (mips > 1) {
++                uint64_t perLayerBytes = tiled.layer_size;
++                for (NSUInteger lv = 1; lv < mips; ++lv) {
++                    const uint32_t lw = ((uint32_t)desc.width >> lv) ? ((uint32_t)desc.width >> lv) : 1u;
++                    const uint32_t lh = ((uint32_t)desc.height >> lv) ? ((uint32_t)desc.height >> lv) : 1u;
++                    NmA740Tiled63Layout ml{};
++                    if (nm_a740_compute_tiled63_layout(lw, lh, fmt, (uint32_t)sampleCount, 1u, &ml) != NM_EMIT_OK) {
++                        return MTLSizeAndAlign{ 0, 4096u };
++                    }
++                    perLayerBytes += ml.layer_size;
++                }
++                totalBytes = perLayerBytes * (uint64_t)(slices ? slices : 1u);
++            }
++            return MTLSizeAndAlign{ (NSUInteger)totalBytes, 4096u };
+         }
+         return MTLSizeAndAlign{ 0, 4096u };
+     }
+@@ -33854,6 +33901,16 @@ static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options, NSString **o
+             [args addObject:nm_v2_msl_quote_arg([NSString stringWithFormat:@"-D%@=%@", name, val])];
+         }
+     }
++    const SEL addArgsSel = sel_registerName("additionalCompilerArguments");
++    if (options && [options respondsToSelector:addArgsSel]) {
++        id addArgsObj = ((id (*)(id, SEL))objc_msgSend)(options, addArgsSel);
++        if ([addArgsObj isKindOfClass:[NSString class]]) {
++            NSString *trimmed = [(NSString *)addArgsObj stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
++            if (trimmed.length > 0) {
++                [args addObject:trimmed];
++            }
++        }
++    }
+     if (outCacheKeyArgs) {
+         *outCacheKeyArgs = [args componentsJoinedByString:@" "];
+     }
+@@ -33996,6 +34053,14 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+     if (srcUtf8 && srcUtf8.length > 0) {
+         NSString *cacheKeyArgs = nil;
+         NSString *compileArgs = nm_v2_msl_compile_args(options, &cacheKeyArgs);
++        const BOOL wantsCiHeader = [source containsString:@"CIKernelMetalLib.h"];
++        if (wantsCiHeader && ![compileArgs containsString:@"CoreImage.framework"]) {
++            NSString *ciInc = @"-I/System/Library/Frameworks/CoreImage.framework/Versions/A/Headers";
++            compileArgs = [compileArgs stringByAppendingFormat:@" %@", ciInc];
++            if (cacheKeyArgs) {
++                cacheKeyArgs = [cacheKeyArgs stringByAppendingFormat:@" %@", ciInc];
++            }
++        }
+         uint8_t cacheDigest[CC_SHA256_DIGEST_LENGTH] = {0};
+         BOOL metalNaming = NO;
+         NSString *cachePath = nm_v2_msl_cache_path_and_digest(cacheKeyArgs, srcUtf8, cacheDigest, &metalNaming);
+@@ -34153,7 +34218,8 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+         }
+         const BOOL serviceUnavailable =
+             (failure && [failure containsString:@"codegen service unavailable"]);
+-        if (!serviceUnavailable) {
++        const BOOL allowXpcFallback = serviceUnavailable || wantsCiHeader;
++        if (!allowXpcFallback) {
+             nm_v2_oslog_err("newLibraryWithSource failed (in-process MTLCompiler): %.240s",
+                             failure.UTF8String ?: "unknown");
+             if (error) {
