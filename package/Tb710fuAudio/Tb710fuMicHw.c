@@ -178,7 +178,6 @@ int tb710fu_mic_hw_init(uintptr_t tlmm_va, uintptr_t lpass_tlmm_va, uintptr_t va
     st.swr_ee = mmio_rd(swr2_va, SWRM_LINK_MANAGER_EE);
     st.swr_clk = mmio_rd(swr2_va, SWRM_V2_0_CLK_CTRL);
     st.swr_int = mmio_rd(swr2_va, SWRM_V2_0_INT_STATUS);
-    st.swr_link_ee0 = mmio_rd(swr2_va, 0x4064u);
     st.stage = 3u;
 
     if (!(st.link_status & 1u) || st.link_status == UINT32_MAX) goto failed;

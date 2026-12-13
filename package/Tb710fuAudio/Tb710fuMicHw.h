@@ -40,7 +40,6 @@ typedef struct {
     uint32_t swr_ee;
     uint32_t swr_clk;
     uint32_t swr_int;
-    uint32_t swr_link_ee0;
 } Tb710fuMicHwStatus;
 
 int tb710fu_mic_hw_init(uintptr_t tlmm_va, uintptr_t lpass_tlmm_va, uintptr_t vamacro_va,

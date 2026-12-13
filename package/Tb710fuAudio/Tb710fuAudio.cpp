@@ -632,9 +632,9 @@ void Tb710fuAudioDevice::initMicHardware()
                                  &micDelayUs, &st);
     }
     micHwOk = (rc == 0) ? 1u : 0u;
-    printf("TB710FU audio: mic hw init rc=%d stage=%u va=(0x%x,0x%x) tx=(0x%x,0x%x,0x%x,0x%x) swr_ver=0x%x st=0x%x link=(0x%x,ee0=0x%x) cfg=0x%x ee=0x%x clk=0x%x int=0x%x mcp=0x%x slv=0x%x dev=%u chip=0x%04x variant=%u\n",
+    printf("TB710FU audio: mic hw init rc=%d stage=%u va=(0x%x,0x%x) tx=(0x%x,0x%x,0x%x,0x%x) swr_ver=0x%x st=0x%x link=0x%x cfg=0x%x ee=0x%x clk=0x%x int=0x%x mcp=0x%x slv=0x%x dev=%u chip=0x%04x variant=%u\n",
            rc, st.stage, st.va_clk, st.va_top, st.tx_mclk, st.tx_fs, st.tx_swr, st.tx_freq,
-           st.swr_version, st.swr_status, st.link_status, st.swr_link_ee0,
+           st.swr_version, st.swr_status, st.link_status,
            st.swr_cfg, st.swr_ee, st.swr_clk, st.swr_int,
            st.mcp_status, st.slave_status, st.slave_dev, st.chip_id, st.variant);
     if (mSwr) mSwr->release();
