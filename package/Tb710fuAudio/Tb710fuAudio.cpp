@@ -1010,7 +1010,15 @@ void Tb710fuAudioDevice::serviceRing()
         if (micPrmMatched) continue;
         const uint32_t activeStep = graph.step;
         const uint32_t prevReadDone = graph.read_done;
-        if (tb710fu_graph_packet(&graph, packet, length) < 0) {
+        const uint32_t prevForeign = graph.foreign;
+        const int gprRc = tb710fu_graph_packet(&graph, packet, length);
+        if (graph.foreign != prevForeign && graph.foreign <= 8u) {
+            printf("TB710FU audio: foreign#%u len=%u kind=%d op=0x%x src=0x%x tok=%u st=0x%x addr=0x%llx h=0x%x db=%u off=%u\n",
+                   graph.foreign, length, kind, answer.opcode, answer.src_port, answer.token,
+                   answer.status, (unsigned long long)answer.address, answer.handle,
+                   answer.data_bytes, answer.offset);
+        }
+        if (gprRc < 0) {
             lastError = Tb710fuAudioErrorGraph;
             native_tb710fu_audio_stats[9] = (int32_t)graph.step;
             native_tb710fu_audio_stats[10] = (int32_t)graph.last_status;
