@@ -1,12 +1,3 @@
-From: TB710FU Maintainers <tb710fu@unixnu.local>
-Subject: [PATCH] NativeAdrenoMetalV2: fix CoreImage CIKernelMetalLib.h include, tiled63 depth mips, and AIR amplification_id
-
-Fixes Photo Booth crash (CoreImage CIKL->Metal missing CIKernelMetalLib.h header
-search path / additionalCompilerArguments) and Weather app VFX crash
-(Depth32Float_Stencil8 mips>1 allocation returning nil + unsupported amp_id).
-
-diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
-index d5da1e7..3674fb4 100755
 --- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
 +++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
 @@ -230,6 +230,7 @@ enum class AirArgKind : uint8_t {
@@ -17,8 +8,6 @@ index d5da1e7..3674fb4 100755
  };
  
  enum class AirInterpMode : uint8_t {
-diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
-index d84a8db..983101c 100755
 --- a/cpp/air-to-nir/src/air_metadata.cpp
 +++ b/cpp/air-to-nir/src/air_metadata.cpp
 @@ -238,6 +238,8 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
@@ -30,8 +19,6 @@ index d84a8db..983101c 100755
          } else if (key == "air.viewport_array_index") {
              arg.kind = AirArgKind::ViewportIndex;
          } else if (key == "air.primitive_id") {
-diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
-index 6644d9d..cce6df2 100755
 --- a/cpp/air-to-nir/src/air_to_nir.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir.cpp
 @@ -1709,6 +1709,9 @@ private:
@@ -44,8 +31,6 @@ index 6644d9d..cce6df2 100755
              case AirArgKind::Position:
                  av.ssa = cast_sysval_to_type(nir_load_frag_coord(&b_), tid);
                  break;
-diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 5961d67..d508c09 100755
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -14363,12 +14363,27 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de

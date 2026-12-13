@@ -419,6 +419,9 @@ def build_native_metal_v2(
     for patch in patches:
         run(["git", "apply", "--no-index", "--check", patch], cwd=source_view)
         run(["git", "apply", "--no-index", patch], cwd=source_view)
+    # Guard against silent git-apply no-op (e.g. mail-header patches under --no-index).
+    require("CIKernelMetalLib.h" in (source_view / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm").read_text(encoding="utf-8"),
+            "Patch 0007 did not modify NativeAdrenoMetalV2.mm")
     source = source_view
     objc_dir = source / "objc/NativeAdrenoMetalV2"
     pm4_dir = source / "cpp/pm4-a740"
