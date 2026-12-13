@@ -108,6 +108,7 @@ class Tb710fuAudioUserClient : public IOUserClient {
     OSDeclareDefaultStructors(Tb710fuAudioUserClient)
 public:
     Tb710fuAudioDevice *device = nullptr;
+    uint32_t startedStreams = 0;
     task_t owner = nullptr;
 
     bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override;
@@ -160,7 +161,8 @@ public:
     uint32_t micHwInitDone = 0;
     uint32_t micHwOk = 0;
     uint32_t micClockSent = 0;
-    uint32_t captureQueued = 0;
+    uint32_t micClockReady = 0;
+    uint32_t captureDrops = 0;
     bool ioAudioFamily = false;   // looked up by name at start; never a link symbol
 
     bool setup();

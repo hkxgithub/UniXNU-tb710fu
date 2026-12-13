@@ -34,7 +34,7 @@ OSDefineMetaClassAndStructors(Tb710fuAudioDevice, IOService)
 OSDefineMetaClassAndStructors(Tb710fuAudioUserClient, IOUserClient)
 
 /* Maps the ABI's selector order (Tb710fuAudioAbi.h) onto native_tb710fu_audio_client slots.
- * kTb710fuAudioFetchCapture answers kIOReturnUnsupported, so it shares the unsupported slot. */
+ * Selector 6 counts capture fetches in the legacy slot 12. */
 static const uint8_t kClientSlot[kTb710fuAudioCount] = {4u, 9u, 10u, 5u, 6u, 7u, 12u, 11u};
 
 /* "open=2" cannot say who opened it. Record the last opener's pid so a probe that merely looked
@@ -82,12 +82,16 @@ bool Tb710fuAudioUserClient::start(IOService *provider)
 
 void Tb710fuAudioUserClient::stop(IOService *provider)
 {
+    if (device && startedStreams) device->startStop(startedStreams, 0);
+    startedStreams = 0;
     device = nullptr;
     IOUserClient::stop(provider);
 }
 
 IOReturn Tb710fuAudioUserClient::clientClose()
 {
+    if (device && startedStreams) device->startStop(startedStreams, 0);
+    startedStreams = 0;
     device = nullptr;
     __atomic_fetch_add(&native_tb710fu_audio_client[1], 1, __ATOMIC_RELAXED);
     return kIOReturnSuccess;
@@ -97,6 +101,8 @@ IOReturn Tb710fuAudioUserClient::clientClose()
  * together made "open=2 close=4" look like two extra closes. */
 IOReturn Tb710fuAudioUserClient::clientDied()
 {
+    if (device && startedStreams) device->startStop(startedStreams, 0);
+    startedStreams = 0;
     device = nullptr;
     __atomic_fetch_add(&native_tb710fu_audio_client[16], 1, __ATOMIC_RELAXED);
     return kIOReturnSuccess;
@@ -143,8 +149,10 @@ IOReturn Tb710fuAudioUserClient::externalMethod(uint32_t selector, IOExternalMet
     case kTb710fuAudioSetMute:
         return device->setMute(first ? 1u : 0u) ? kIOReturnNotReady : kIOReturnSuccess;
     case kTb710fuAudioStart:
+        startedStreams |= first ? first : 3u;
         return device->startStop(first ? first : 3u, 1) ? kIOReturnNotReady : kIOReturnSuccess;
     case kTb710fuAudioStop:
+        startedStreams &= ~(first ? first : 3u);
         return device->startStop(first ? first : 3u, 0) ? kIOReturnNotReady : kIOReturnSuccess;
     case kTb710fuAudioCommitPlayback: {
         const int rc = device->commitPlayback(first);
@@ -289,6 +297,15 @@ int Tb710fuAudioDevice::startStop(uint32_t mask, uint32_t on)
         ampEnableAttempts = 0;
         ampEnableAfterUs = 0;
     }
+    if ((mask & 2u) && ((streamMask & 2u) != (on ? 2u : 0u))) {
+        tb710fu_graph_retire_reads(&graph);
+        if (sharedHeader) {
+            const uint32_t head = __atomic_load_n(&sharedHeader->captured, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&sharedHeader->fetched, head, __ATOMIC_RELEASE);
+        }
+        // A failed initialisation may be retried once on the next new recording.
+        if (on && !micHwOk) micHwInitDone = 0;
+    }
     streamMask = on ? (streamMask | mask) : (streamMask & ~mask);
     const int running = graph.step == Tb710fuGraphRunning && linkReady() ? 0 : -1;
     IOLockUnlock(stateLock);
@@ -303,14 +320,13 @@ int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
         IOLockUnlock(stateLock);
         return -1;
     }
-    // The following graph write reserves this same free slot under stateLock.
-    const unsigned slot = tb710fu_graph_free_slot(&graph);
-    if (slot == TB710FU_GRAPH_DATA_DEPTH) {
+    // Reserve the physical period before touching DMA. stateLock covers copy and submit.
+    uint32_t playbackOffset = 0;
+    if (tb710fu_graph_period(&graph, 0, &playbackOffset)) {
         IOLockUnlock(stateLock);
         return -1;
     }
     const uint32_t stagingOffset = TB710FU_AUDIO_SHARED_HEADER + chunk * TB710FU_AUDIO_CHUNK_BYTES;
-    const uint32_t playbackOffset = slot * TB710FU_AUDIO_CHUNK_BYTES;
     const auto *source = reinterpret_cast<const volatile int16_t *>(
         reinterpret_cast<const char *>(sharedHeader) + stagingOffset);
     const uintptr_t playbackVa = playbackMap->getVirtualAddress() + playbackOffset;
@@ -347,15 +363,9 @@ int Tb710fuAudioDevice::fetchCapture(uint32_t chunk)
         IOLockUnlock(stateLock);
         return -1;
     }
-    const uint32_t cap = sharedHeader->captured;
-    const uint32_t fet = sharedHeader->fetched;
-    if (cap == fet) {
-        IOLockUnlock(stateLock);
-        return -1;
-    }
-    sharedHeader->fetched = fet + 1u;
+    const int rc = tb710fu_capture_consume(sharedHeader, chunk);
     IOLockUnlock(stateLock);
-    return 0;
+    return rc;
 }
 
 /* ------------------------------------ the entry point ---------------------------- */

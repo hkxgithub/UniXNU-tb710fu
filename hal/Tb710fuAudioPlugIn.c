@@ -46,6 +46,9 @@ static uint64_t gAnchorHost = 0;
 static uint64_t gZeroSeed = 1;
 static uint32_t gStagingChunk = 0;
 static uint32_t gStagingFrames = 0;
+static UInt32 gCapChunk = 0;
+static UInt32 gCapFrames = 0;
+static int gCapActive = 0;
 
 /* What CoreAudio asked this bundle, written where the kernel can read it back. Tb710fuAudioSharedHeader
  * has seven reserved words the service never touches, so a property query the plugin cannot answer
@@ -97,13 +100,18 @@ static int connectService(void)
     mach_vm_address_t addr = 0;
     mach_vm_size_t size = 0;
     kr = IOConnectMapMemory64(gConnect, 0, mach_task_self(), &addr, &size, kIOMapAnywhere);
-    if (kr != kIOReturnSuccess || size < TB710FU_AUDIO_SHARED_HEADER + TB710FU_AUDIO_SHARED_BYTES) {
+    const uint64_t need = TB710FU_AUDIO_SHARED_HEADER + 2u * TB710FU_AUDIO_SHARED_BYTES;
+    if (kr != kIOReturnSuccess || size < need) {
+        if (kr == kIOReturnSuccess) IOConnectUnmapMemory64(gConnect, 0, mach_task_self(), addr);
         IOServiceClose(gConnect);
         gConnect = 0;
         return -1;
     }
     Tb710fuAudioSharedHeader *hdr = (Tb710fuAudioSharedHeader *)(uintptr_t)addr;
-    if (hdr->magic != TB710FU_AUDIO_ABI_MAGIC || hdr->version != TB710FU_AUDIO_ABI_VERSION) {
+    if (hdr->magic != TB710FU_AUDIO_ABI_MAGIC || hdr->version != TB710FU_AUDIO_ABI_VERSION ||
+        hdr->bytes < need || hdr->bytes > size || hdr->chunk_bytes != TB710FU_AUDIO_CHUNK_BYTES ||
+        hdr->chunks != TB710FU_AUDIO_CHUNKS) {
+        IOConnectUnmapMemory64(gConnect, 0, mach_task_self(), addr);
         IOServiceClose(gConnect);
         gConnect = 0;
         return -1;
@@ -113,11 +121,11 @@ static int connectService(void)
     return 0;
 }
 
-static void callScalar1(uint32_t selector, uint64_t arg)
+static int callScalar1(uint32_t selector, uint64_t arg)
 {
-    if (!gConnect) return;
+    if (!gConnect) return 0;
     uint64_t in[1] = {arg};
-    (void)IOConnectCallScalarMethod(gConnect, selector, in, 1, NULL, NULL);
+    return IOConnectCallScalarMethod(gConnect, selector, in, 1, NULL, NULL) == kIOReturnSuccess;
 }
 
 static Float32 scalarToDb(Float32 s)
@@ -697,7 +705,9 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 
         gZeroSeed++;
         gStagingChunk = gShared ? (gShared->produced % TB710FU_AUDIO_CHUNKS) : 0;
         gStagingFrames = 0;
-        callScalar1(kTb710fuAudioStart, 3);
+        gCapActive = 0;
+        gCapFrames = 0;
+        callScalar1(kTb710fuAudioStart, 1);
     }
     gIoUsers++;
     pthread_mutex_unlock(&gLock);
@@ -714,6 +724,8 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 c
         gIoUsers--;
         if (gIoUsers == 0) {
             callScalar1(kTb710fuAudioStop, 3);
+            gCapActive = 0;
+            gCapFrames = 0;
         }
     }
     pthread_mutex_unlock(&gLock);
@@ -747,27 +759,39 @@ static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID ob
 static OSStatus BeginIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 c, UInt32 op, UInt32 n, const AudioServerPlugInIOCycleInfo *i)
 { (void)d; (void)obj; (void)c; (void)op; (void)n; (void)i; return kAudioHardwareNoError; }
 
-static UInt32 gCapChunk = 0;
-static UInt32 gCapFrames = 0;
 
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, AudioObjectID stream, UInt32 clientId,
                               UInt32 opId, UInt32 frameCount, const AudioServerPlugInIOCycleInfo *info,
                               void *mainBuf, void *secBuf)
 {
     (void)d; (void)obj; (void)stream; (void)clientId; (void)info; (void)secBuf;
-    if (!mainBuf || !gShared || !gChunksBase) return kAudioHardwareNoError;
+    if (!mainBuf) return kAudioHardwareNoError;
+    if (!gShared || !gChunksBase) {
+        if (opId == kAudioServerPlugInIOOperationReadInput)
+            memset(mainBuf, 0, frameCount * kChannels * sizeof(Float32));
+        return kAudioHardwareNoError;
+    }
 
     if (opId == kAudioServerPlugInIOOperationReadInput) {
+        if (!gCapActive) {
+            gCapActive = callScalar1(kTb710fuAudioStart, 2);
+            if (!gCapActive) {
+                memset(mainBuf, 0, frameCount * kChannels * sizeof(Float32));
+                return kAudioHardwareNoError;
+            }
+        }
         Float32 *dst = (Float32 *)mainBuf;
         UInt32 done = 0;
         const uint8_t *capBase = gChunksBase + TB710FU_AUDIO_SHARED_BYTES;
         while (done < frameCount) {
             if (gCapFrames == 0) {
-                if (gShared->captured == gShared->fetched) {
+                const uint32_t tail = __atomic_load_n(&gShared->fetched, __ATOMIC_ACQUIRE);
+                const uint32_t head = __atomic_load_n(&gShared->captured, __ATOMIC_ACQUIRE);
+                if (head == tail || head - tail > TB710FU_AUDIO_CHUNKS) {
                     memset(dst + done * kChannels, 0, (frameCount - done) * kChannels * sizeof(Float32));
                     break;
                 }
-                gCapChunk = gShared->fetched % TB710FU_AUDIO_CHUNKS;
+                gCapChunk = tail % TB710FU_AUDIO_CHUNKS;
             }
             UInt32 avail = kChunkFrames - gCapFrames;
             UInt32 take = (frameCount - done < avail) ? (frameCount - done) : avail;
@@ -778,7 +802,13 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, A
             gCapFrames += take;
             done += take;
             if (gCapFrames == kChunkFrames) {
-                callScalar1(kTb710fuAudioFetchCapture, gCapChunk);
+                // Keep the full cursor on refusal so that the next callback
+                // retries the acknowledgement without replaying the period.
+                if (!callScalar1(kTb710fuAudioFetchCapture, gCapChunk)) {
+                    if (done < frameCount)
+                        memset(dst + done * kChannels, 0, (frameCount - done) * kChannels * sizeof(Float32));
+                    break;
+                }
                 gCapFrames = 0;
             }
         }

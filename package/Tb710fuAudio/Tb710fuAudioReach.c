@@ -563,12 +563,12 @@ int tb710fu_ar_parse(const uint8_t *in, uint32_t length, Tb710fuArAnswer *a)
         a->status = le32(d + 12);
         return Tb710fuArWriteDone;
     case TB710FU_AR_OP_READ_DONE:
-        if (p.payload_bytes < 20) return Tb710fuArBad;
+        if (p.payload_bytes < 60) return Tb710fuArBad;
         a->status = le32(d);
         a->address = le32(d + 4) | (uint64_t)le32(d + 8) << 32;
         a->handle = le32(d + 12);
         a->data_bytes = le32(d + 16);
-        a->offset = p.payload_bytes >= 24 ? le32(d + 20) : 0;
+        a->offset = le32(d + 20);
         return Tb710fuArReadDone;
     default:
         return Tb710fuArUnknown;

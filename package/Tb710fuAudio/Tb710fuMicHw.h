@@ -28,6 +28,7 @@ typedef struct {
     uint32_t slave_status;
     uint32_t slave_dev;
     uint32_t chip_id;
+    uint32_t variant;
     uint32_t stage;
     uint32_t tx_mclk;
     uint32_t tx_swr;

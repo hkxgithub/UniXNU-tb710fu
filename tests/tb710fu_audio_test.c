@@ -728,6 +728,85 @@ static int sentNowhere(void *context, const uint8_t *packet, uint32_t bytes)
     return 0;
 }
 
+static void testDuplex(Tb710fuAudioGraph g)
+{
+    int sent = 0;
+    g.port = (Tb710fuAudioPort){sentNowhere, &sent};
+    const unsigned period = TB710FU_AUDIO_CHUNK_BYTES;
+    g.buffer_bytes = 2u * TB710FU_AUDIO_SHARED_BYTES;
+    uint32_t off = 0;
+    /* Reproduce the original failure: four reads first, then playback command slot 4. */
+    for (unsigned i = 0; i < TB710FU_AUDIO_CHUNKS; ++i) {
+        CHECK_EQ(tb710fu_graph_period(&g, 1, &off), 0, "reserve capture");
+        CHECK_EQ(off, TB710FU_AUDIO_SHARED_BYTES + i * period, "capture uses upper half");
+        CHECK_EQ(tb710fu_graph_read(&g, off, period, 6000), 0, "submit capture");
+    }
+    CHECK_EQ(tb710fu_graph_period(&g, 1, &off), 1, "capture cannot consume playback capacity");
+    CHECK_EQ(tb710fu_graph_write(&g, TB710FU_AUDIO_SHARED_BYTES, period, 6000), 1, "reject alias");
+    CHECK_EQ(tb710fu_graph_write(&g, TB710FU_AUDIO_SHARED_BYTES - 4, 8, 6000), 1, "reject partial alias");
+    for (unsigned i = 0; i < TB710FU_AUDIO_CHUNKS; ++i) {
+        CHECK_EQ(tb710fu_graph_period(&g, 0, &off), 0, "reserve playback");
+        CHECK_EQ(off, i * period, "playback uses lower half");
+        CHECK_EQ(tb710fu_graph_write(&g, off, period, 6000), 0, "submit playback");
+    }
+    CHECK_EQ(sent, 8, "all eight non-overlapping transfers accepted");
+    for (unsigned i = 0; i < 8; ++i)
+        for (unsigned j = 0; j < i; ++j)
+            CHECK(g.data[i].address != g.data[j].address, "active DMA periods are distinct");
+    CHECK_EQ(tb710fu_graph_period(&g, 0, &off), 1, "playback full");
+    tb710fu_graph_retire_reads(&g);
+    CHECK_EQ(tb710fu_graph_period(&g, 1, &off), 1, "stop must not free DSP-owned periods");
+    /* Release capture slot two out of order. An invalid reply cannot free it. */
+    Tb710fuGpr dsp;
+    tb710fu_gpr_init(&dsp, TB710FU_GPR_DOMAIN_APPS, TB710FU_GPR_DOMAIN_ADSP, 1);
+    uint8_t packet[128];
+    uint32_t done[15] = {0,(uint32_t)g.data[2].address,(uint32_t)(g.data[2].address >> 32),g.handle,period,4};
+    for (unsigned step = 0; step < 3; ++step) {
+        dsp.next_token = g.data[2].token - 1u;
+        if (step == 2) done[4] -= 4;
+        const uint32_t len = tb710fu_gpr_encode(&dsp,packet,sizeof packet,1,TB710FU_AR_OP_READ_DONE,
+                                                 done,step ? sizeof done : 20u,NULL);
+        CHECK_EQ(tb710fu_graph_packet(&g,packet,len), step == 2 ? 1 : 0, "validate V2 completion");
+        CHECK_EQ(tb710fu_graph_period(&g, 1, &off), step == 2 ? 0 : 1, "only valid read releases DMA");
+    }
+    CHECK_EQ(g.discard_completed, 1u, "do not publish the previous stream");
+    CHECK_EQ(off, 6u * period, "reuse only completed period");
+    CHECK_EQ(tb710fu_graph_read(&g,off,period,7000),0,"read can refill");
+    CHECK_EQ(g.discard_reads, 0xbu, "retired only the previous outstanding reads");
+    CHECK_EQ(tb710fu_graph_timeout(&g, 500000),1,"duplex timeout quarantines map");
+    CHECK_EQ(tb710fu_graph_period(&g,1,&off),-1,"failed graph cannot reuse DMA");
+
+    uint32_t memory[(TB710FU_AUDIO_SHARED_HEADER + 2u * TB710FU_AUDIO_SHARED_BYTES) / 4] = {0};
+    Tb710fuAudioSharedHeader *h = (Tb710fuAudioSharedHeader *)(void *)memory;
+    uint16_t *out = (uint16_t *)((uint8_t *)memory + TB710FU_AUDIO_SHARED_HEADER + TB710FU_AUDIO_SHARED_BYTES);
+    uint8_t source[TB710FU_AUDIO_CHUNK_BYTES];
+    memset(source,0xa5,sizeof source);
+    source[4]=1; source[5]=2; source[6]=3; source[7]=4;
+    CHECK_EQ(tb710fu_capture_publish(h,source,4,4,2,16),0,"short stereo period");
+    CHECK_EQ(out[0],0x201,"honour offset");
+    CHECK_EQ(out[1],0x403,"second channel");
+    CHECK_EQ(out[2],0,"short period zero padded");
+    CHECK_EQ(out[period/2-1],0,"no stale tail");
+    CHECK_EQ(tb710fu_capture_publish(h,source,0,0,2,16),-1,"no empty periods");
+    CHECK_EQ(tb710fu_capture_publish(h,source,0,3,2,16),-1,"no incomplete frames");
+    CHECK_EQ(tb710fu_capture_publish(h,source,4,period,2,16),-1,"no overread");
+    CHECK_EQ(tb710fu_capture_publish(h,source,4,2,1,16),0,"mono");
+    CHECK_EQ(out[period/2+1],0x201,"duplicate mono");
+    CHECK_EQ(tb710fu_capture_publish(h,source,4,8,2,32),0,"32 bit container");
+    CHECK_EQ(out[period],0x403,"high half");
+    CHECK_EQ(tb710fu_capture_publish(h,source,0,period,2,16),0,"fill ring");
+    CHECK_EQ(tb710fu_capture_publish(h,source,0,period,2,16),1,"drop on full");
+    CHECK_EQ(out[0],0x201,"unread data intact");
+    CHECK_EQ(tb710fu_capture_consume(h,1),-1,"out of order fetch");
+    CHECK_EQ(tb710fu_capture_consume(h,0),0,"fetch expected chunk");
+    CHECK_EQ(tb710fu_capture_consume(h,0),-1,"reject repeat fetch");
+    h->captured=UINT32_MAX;
+    h->fetched=UINT32_MAX;
+    CHECK_EQ(tb710fu_capture_publish(h,source,0,period,2,16),0,"wrap head");
+    CHECK_EQ(tb710fu_capture_consume(h,3),0,"wrap tail");
+    CHECK_EQ(h->fetched,0u,"counters wrapped");
+}
+
 static void testEngine(void)
 {
     for (int mode = 0; mode < 4; ++mode) {
@@ -764,7 +843,7 @@ static void testEngine(void)
         config.open_capture = capture;
         config.map_buffer = map;
         config.buffer_address = 0x80000000ull;
-        config.buffer_bytes = 0x4000;
+        config.buffer_bytes = 0x5000; /* 0x1000 prefix plus eight disjoint 0x800 requests */
         tb710fu_graph_init(&apm.graph, &port, &config);
         uint32_t steps = 0;
         int result = 0;
@@ -806,9 +885,10 @@ static void testEngine(void)
             CHECK_EQ(apm.graph.read_started, capture, "read starts only with capture enabled");
             CHECK_EQ(apm.graph.read_done, capture, "DSP read completion is parsed and accepted");
             CHECK_EQ(tb710fu_graph_data_count(&apm.graph), 0u, "no command remains in flight");
+            if (capture) testDuplex(apm.graph);
             int accepted = 0;
             apm.graph.port = (Tb710fuAudioPort){sentNowhere, &accepted};
-            CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x3800, 0x1000, 6000), -1,
+            CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x4800, 0x1000, 6000), -1,
                      "a chunk must fit in the mapped region");
             /* The endpoint only renders while it holds periods, so the queue fills to its depth
              * before it refuses; every accepted chunk is one command in flight. */
@@ -853,7 +933,7 @@ static void testEngine(void)
             CHECK_EQ(tb710fu_graph_data_count(&apm.graph), TB710FU_GRAPH_DATA_DEPTH - 2u,
                      "and frees its own slot");
             CHECK_EQ(apm.graph.write_done, 3, "out-of-order completions are counted too");
-            CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x1000, 0x1000, 6002), 0, "a freed slot is reusable");
+            CHECK_EQ(tb710fu_graph_write(&apm.graph, 0x1000, 0x800, 6002), 0, "a freed slot is reusable");
             CHECK_EQ(accepted, (int)TB710FU_GRAPH_DATA_DEPTH + 1, "the refill reached the DSP");
             const Tb710fuAudioGraph running = apm.graph;
             CHECK_EQ(tb710fu_graph_timeout(&apm.graph, 6000), 0, "a queue deadline that has not passed waits");
