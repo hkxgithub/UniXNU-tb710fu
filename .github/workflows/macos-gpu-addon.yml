@@ -99,9 +99,11 @@ jobs:
           path: |
             .work/mesa-src
             .work/mesa-compiler-macos27
-          key: mesa-compiler-arm64e-macos27-${{ env.MESA_COMMIT }}-a7xx-quirks-v2
+          key: ${{ runner.arch == 'X64' && format('mesa-compiler-arm64e-macos27-{0}-a7xx-quirks-v2-x64', env.MESA_COMMIT) || format('mesa-compiler-arm64e-macos27-{0}-a7xx-quirks-v2', env.MESA_COMMIT) }}
 
       - name: Build & audit arm64e NativeAdrenoMetalV2.bundle and NGPUADD2 addon
+        env:
+          CARGO_BUILD_JOBS: '2'
         run: |
           set -euo pipefail
           args=(
