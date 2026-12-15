@@ -7,6 +7,11 @@ on:
         type: choice
         options: [prelink, native, ufs-source, ufs-bridges, ufs-integrated]
         default: prelink
+      runner:
+        description: GitHub-hosted macOS runner label
+        type: choice
+        options: [macos-26, macos-26-intel, macos-15-intel]
+        default: macos-26
 permissions:
   contents: read
 concurrency:
@@ -22,7 +27,7 @@ defaults:
     shell: bash
 jobs:
   kernel:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 90
     steps:
       - name: Check out the private device project
@@ -66,15 +71,32 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache v4.3.0
         with:
           path: ~/Library/Caches/Homebrew
-          key: brew-bottles-macos26-llvm-lld-mtools-dtc-unifdef-v1
+          key: ${{ inputs.runner == 'macos-26-intel' && 'brew-bottles-macos26-intel-llvm-lld-mtools-dtc-unifdef-v1' || inputs.runner == 'macos-15-intel' && 'brew-bottles-macos15-intel-llvm-lld-mtools-dtc-unifdef-v1' || 'brew-bottles-macos26-llvm-lld-mtools-dtc-unifdef-v1' }}
       - name: Install the official host tools
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc
+          if [ "$(uname -m)" = "x86_64" ]; then
+            mm_dir="${RUNNER_TEMP}/micromamba"
+            llvm_env="${RUNNER_TEMP}/llvm-conda"
+            mkdir -p "$mm_dir"
+            curl -fsSL "https://micro.mamba.pm/api/micromamba/osx-64/latest" \
+              | tar -xjf - -C "$mm_dir" bin/micromamba
+            "${mm_dir}/bin/micromamba" create -y -p "$llvm_env" -c conda-forge \
+              llvm-tools=23.1.7 lld=23.1.7 dtc
+            echo "${llvm_env}/bin" >> "$GITHUB_PATH"
+            export PATH="${llvm_env}/bin:${PATH}"
+            mkdir -p /usr/local/opt/llvm
+            ln -sfn "${llvm_env}/bin" /usr/local/opt/llvm/bin
+            llvm-objcopy --version
+            brew install mtools
+          else
+            brew install llvm lld mtools dtc
+          fi
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
+          ls -d /Applications/Xcode*.app || true
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk macosx --show-sdk-version
