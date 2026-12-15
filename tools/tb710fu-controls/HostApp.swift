@@ -113,27 +113,13 @@ final class TB710FUControlsModel: ObservableObject {
             alert.addButton(withTitle: "取消")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
 
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-            proc.arguments = ["-n", "/usr/local/bin/tb710fu-switch-win11"]
-            let pipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = pipe
+            let reqPath = "/Users/Shared/tb710fu_controls/switch_win11.req"
             do {
-                try proc.run()
-                proc.waitUntilExit()
-                if proc.terminationStatus != 0 {
-                    let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                    let errAlert = NSAlert()
-                    errAlert.alertStyle = .critical
-                    errAlert.messageText = "切槽失败（未重启）"
-                    errAlert.informativeText = out.isEmpty ? "exit code \(proc.terminationStatus)" : out
-                    errAlert.runModal()
-                }
+                try "1\n".write(toFile: reqPath, atomically: true, encoding: .utf8)
             } catch {
                 let errAlert = NSAlert()
                 errAlert.alertStyle = .critical
-                errAlert.messageText = "无法调用切槽脚本"
+                errAlert.messageText = "无法写入切槽请求"
                 errAlert.informativeText = error.localizedDescription
                 errAlert.runModal()
             }
