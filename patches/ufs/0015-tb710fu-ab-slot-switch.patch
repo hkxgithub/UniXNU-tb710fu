@@ -1,6 +1,6 @@
 diff --git a/AbSlotSwitch.h b/AbSlotSwitch.h
 new file mode 100644
-index 0000000..12caa3a
+index 0000000..4297059
 --- /dev/null
 +++ b/AbSlotSwitch.h
 @@ -0,0 +1,265 @@
@@ -16,9 +16,9 @@ index 0000000..12caa3a
 +namespace tb710fu_ab {
 +
 +// Qualcomm SM8650 inactive slot placeholder Partition Type GUID:
-+// 77036cd4-03d5-48bb-8ed1-37e5a88baa34 (mixed-endian GPT encoding).
++// 77036cd4-03d5-42bb-8ed1-37e5a88baa34 (mixed-endian GPT encoding).
 +static constexpr uint8_t kQcomInactiveGuid[16] = {
-+    0xd4, 0x6c, 0x03, 0x77, 0xd5, 0x03, 0xbb, 0x48,
++    0xd4, 0x6c, 0x03, 0x77, 0xd5, 0x03, 0xbb, 0x42,
 +    0x8e, 0xd1, 0x37, 0xe5, 0xa8, 0x8b, 0xaa, 0x34,
 +};
 +
