@@ -11,6 +11,11 @@ on:
         description: 'Add GPUBundles/NativeAdrenoMetal.publish (activates real Metal device)'
         type: boolean
         default: true
+      runner:
+        description: 'GitHub-hosted macOS runner label'
+        type: choice
+        options: [macos-26, macos-26-intel]
+        default: macos-26-intel
 
 permissions:
   contents: read
@@ -31,7 +36,7 @@ env:
 jobs:
   gpu-addon:
     name: macos27 NativeMetal V2 (A750, zero Vulkan)
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 90
     steps:
       - name: Check out TB710FU repo
@@ -63,9 +68,24 @@ jobs:
       - name: Install macOS build tools (llvm, bison, ninja, meson, rust 1.98.0)
         run: |
           set -euo pipefail
-          brew install llvm bison ninja
-          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          if [ "$(uname -m)" = "x86_64" ]; then
+            mm_dir="${RUNNER_TEMP}/micromamba"
+            llvm_env="${RUNNER_TEMP}/llvm-conda"
+            mkdir -p "$mm_dir"
+            curl -fsSL "https://micro.mamba.pm/api/micromamba/osx-64/latest" \
+              | tar -xjf - -C "$mm_dir" bin/micromamba
+            "${mm_dir}/bin/micromamba" create -y -p "$llvm_env" -c conda-forge \
+              llvm-tools=23.1.7 bison ninja
+            echo "${llvm_env}/bin" >> "$GITHUB_PATH"
+            export PATH="${llvm_env}/bin:${PATH}"
+            mkdir -p /usr/local/opt/llvm
+            ln -sfn "${llvm_env}/bin" /usr/local/opt/llvm/bin
+            llvm-objcopy --version
+          else
+            brew install llvm bison ninja
+            echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+            echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          fi
           python3 -m pip install --quiet -r .work/UniXNU/scripts/requirements-adreno-compiler.txt
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
           cargo +1.98.0 --version
