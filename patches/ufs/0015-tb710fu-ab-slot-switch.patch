@@ -1,0 +1,550 @@
+diff --git a/AbSlotSwitch.h b/AbSlotSwitch.h
+new file mode 100644
+index 0000000..12caa3a
+--- /dev/null
++++ b/AbSlotSwitch.h
+@@ -0,0 +1,265 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// SM8650 UFS LUN 4 (sde) GPT A/B slot validator & Slot-A switcher.
++// Pure C++17 (no IOKit/XNU dependencies) so both NativeUfs.cpp and host unit tests compile it directly.
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++namespace tb710fu_ab {
++
++// Qualcomm SM8650 inactive slot placeholder Partition Type GUID:
++// 77036cd4-03d5-48bb-8ed1-37e5a88baa34 (mixed-endian GPT encoding).
++static constexpr uint8_t kQcomInactiveGuid[16] = {
++    0xd4, 0x6c, 0x03, 0x77, 0xd5, 0x03, 0xbb, 0x48,
++    0x8e, 0xd1, 0x37, 0xe5, 0xa8, 0x8b, 0xaa, 0x34,
++};
++
++static constexpr uint32_t kGptBlockSize = 4096;
++static constexpr uint32_t kGptHeaderSize = 92;
++static constexpr uint32_t kGptEntrySize = 128;
++static constexpr uint32_t kMaxEntries = 256;
++static constexpr uint32_t kMaxEntriesBytes = kMaxEntries * kGptEntrySize; // 32 KiB (8 blocks)
++
++static inline uint16_t le16(const uint8_t *p)
++{
++    return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
++}
++
++static inline uint32_t le32(const uint8_t *p)
++{
++    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
++           (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
++}
++
++static inline uint64_t le64(const uint8_t *p)
++{
++    return uint64_t(le32(p)) | (uint64_t(le32(p + 4)) << 32);
++}
++
++static inline void putLe32(uint8_t *p, uint32_t v)
++{
++    p[0] = uint8_t(v & 0xffu);
++    p[1] = uint8_t((v >> 8) & 0xffu);
++    p[2] = uint8_t((v >> 16) & 0xffu);
++    p[3] = uint8_t((v >> 24) & 0xffu);
++}
++
++static inline uint32_t crc32(const uint8_t *data, size_t len)
++{
++    uint32_t c = 0xffffffffu;
++    for (size_t i = 0; i < len; ++i) {
++        c ^= data[i];
++        for (int b = 0; b < 8; ++b) {
++            c = (c & 1u) ? ((c >> 1) ^ 0xedb88320u) : (c >> 1);
++        }
++    }
++    return c ^ 0xffffffffu;
++}
++
++static inline uint32_t gptHeaderCrc(const uint8_t *hdr)
++{
++    uint8_t tmp[kGptHeaderSize];
++    memcpy(tmp, hdr, kGptHeaderSize);
++    tmp[16] = tmp[17] = tmp[18] = tmp[19] = 0;
++    return crc32(tmp, kGptHeaderSize);
++}
++
++static inline bool isZeroGuid(const uint8_t *guid)
++{
++    for (int i = 0; i < 16; ++i) {
++        if (guid[i] != 0) return false;
++    }
++    return true;
++}
++
++static inline bool isInactiveGuid(const uint8_t *guid)
++{
++    return memcmp(guid, kQcomInactiveGuid, 16) == 0;
++}
++
++// Decode GPT UTF-16LE name (bytes 56..127 of entry) into ASCII buffer.
++static inline size_t decodeNameAscii(const uint8_t *entry, char *out, size_t cap)
++{
++    size_t n = 0;
++    for (size_t i = 0; i < 36 && n + 1 < cap; ++i) {
++        uint16_t ch = le16(entry + 56 + i * 2);
++        if (ch == 0) break;
++        out[n++] = (ch < 0x80) ? static_cast<char>(ch) : '?';
++    }
++    if (cap) out[n] = '\0';
++    return n;
++}
++
++static inline int findEntryByName(const uint8_t *entries, uint32_t numEntries, const char *target)
++{
++    char name[40];
++    for (uint32_t i = 0; i < numEntries; ++i) {
++        const uint8_t *e = entries + i * kGptEntrySize;
++        if (isZeroGuid(e)) continue;
++        decodeNameAscii(e, name, sizeof(name));
++        if (strcmp(name, target) == 0) return static_cast<int>(i);
++    }
++    return -1;
++}
++
++struct GptInfo {
++    uint32_t numEntries = 0;
++    uint32_t entriesBlocks = 0;
++    uint64_t primaryEntriesLba = 0;
++    uint64_t backupHeaderLba = 0;
++    uint64_t backupEntriesLba = 0;
++    int bootAIdx = -1;
++    int bootBIdx = -1;
++    uint32_t pairCount = 0;
++    bool bootAInactive = false;
++    bool bootBInactive = false;
++    uint32_t swappedPairs = 0;
++};
++
++// Strictly validate primary and backup GPT headers and entry arrays before any read/write.
++// Returns 0 on success, negative error code on any mismatch.
++static inline int validateGpt(
++    const uint8_t *hdr1,
++    const uint8_t *entries1,
++    const uint8_t *hdr2,
++    const uint8_t *entries2,
++    uint64_t lastLba,
++    GptInfo *out)
++{
++    if (!hdr1 || !entries1 || !hdr2 || !entries2 || !out) return -1;
++    if (memcmp(hdr1, "EFI PART", 8) != 0) return -2;
++    if (memcmp(hdr2, "EFI PART", 8) != 0) return -3;
++    if (le32(hdr1 + 12) != kGptHeaderSize || le32(hdr2 + 12) != kGptHeaderSize) return -4;
++    if (le64(hdr1 + 24) != 1ULL || le64(hdr1 + 32) != lastLba) return -5;
++    if (le64(hdr2 + 24) != lastLba || le64(hdr2 + 32) != 1ULL) return -6;
++
++    const uint32_t numEntries = le32(hdr1 + 80);
++    const uint32_t entrySize = le32(hdr1 + 84);
++    if (entrySize != kGptEntrySize || numEntries < 2 || numEntries > kMaxEntries) return -7;
++    if (le32(hdr2 + 80) != numEntries || le32(hdr2 + 84) != entrySize) return -8;
++
++    const uint32_t entriesBytes = numEntries * entrySize;
++    const uint32_t entriesBlocks = (entriesBytes + kGptBlockSize - 1) / kGptBlockSize;
++    const uint64_t pEntLba = le64(hdr1 + 72);
++    const uint64_t bEntLba = le64(hdr2 + 72);
++    if (pEntLba < 2 || pEntLba + entriesBlocks > 34) return -9;
++    if (bEntLba + entriesBlocks > lastLba || bEntLba + 34 < lastLba) return -10;
++
++    if (gptHeaderCrc(hdr1) != le32(hdr1 + 16)) return -11;
++    if (gptHeaderCrc(hdr2) != le32(hdr2 + 16)) return -12;
++
++    const uint32_t calcCrc1 = crc32(entries1, entriesBytes);
++    const uint32_t calcCrc2 = crc32(entries2, entriesBytes);
++    if (calcCrc1 != le32(hdr1 + 88)) return -13;
++    if (calcCrc2 != le32(hdr2 + 88)) return -14;
++    if (memcmp(entries1, entries2, entriesBytes) != 0) return -15;
++
++    const int bootA = findEntryByName(entries1, numEntries, "boot_a");
++    const int bootB = findEntryByName(entries1, numEntries, "boot_b");
++    if (bootA < 0 || bootB < 0) return -16;
++
++    uint32_t pairs = 0;
++    char nameA[40], nameB[40];
++    for (uint32_t i = 0; i < numEntries; ++i) {
++        const uint8_t *e = entries1 + i * kGptEntrySize;
++        if (isZeroGuid(e)) continue;
++        size_t len = decodeNameAscii(e, nameA, sizeof(nameA));
++        if (len >= 3 && nameA[len - 2] == '_' && nameA[len - 1] == 'a') {
++            memcpy(nameB, nameA, len + 1);
++            nameB[len - 1] = 'b';
++            if (findEntryByName(entries1, numEntries, nameB) >= 0) {
++                pairs++;
++            }
++        }
++    }
++
++    out->numEntries = numEntries;
++    out->entriesBlocks = entriesBlocks;
++    out->primaryEntriesLba = pEntLba;
++    out->backupHeaderLba = lastLba;
++    out->backupEntriesLba = bEntLba;
++    out->bootAIdx = bootA;
++    out->bootBIdx = bootB;
++    out->pairCount = pairs;
++    out->bootAInactive = isInactiveGuid(entries1 + bootA * kGptEntrySize);
++    out->bootBInactive = isInactiveGuid(entries1 + bootB * kGptEntrySize);
++    out->swappedPairs = 0;
++    return 0;
++}
++
++// Transform validated primary/backup GPT buffers in-place to activate Slot A (Win11):
++//   1. Swap Partition Type GUID (bytes 0..15) for every matched (<stem>_a, <stem>_b) pair
++//      when Slot B is currently active (boot_a holds kQcomInactiveGuid and boot_b does not).
++//   2. Set ONLY byte 54 of Attributes (preserving bytes 48..53 and 55):
++//        boot_a = 0x3F, boot_b = 0x32, other *_a = 0x04, other *_b = 0x00.
++//   3. Recompute Entries CRC32 and Header CRC32 for BOTH primary and backup GPT headers.
++static inline int prepareSwitchToSlotA(
++    uint8_t *hdr1,
++    uint8_t *entries,
++    uint8_t *hdr2,
++    const uint8_t *entries2Verify,
++    uint64_t lastLba,
++    GptInfo *info)
++{
++    int rc = validateGpt(hdr1, entries, hdr2, entries2Verify, lastLba, info);
++    if (rc != 0) return rc;
++
++    bool doSwap = false;
++    if (info->bootAInactive && !info->bootBInactive) {
++        doSwap = true;
++    } else if (!info->bootAInactive && info->bootBInactive) {
++        // Slot A already holds real Type GUIDs (idempotent re-apply of attrs/CRCs).
++        doSwap = false;
++    } else {
++        // Neither or both hold inactive GUID -> refuse to guess!
++        return -20;
++    }
++
++    uint32_t swapped = 0;
++    char nameA[40], nameB[40];
++    for (uint32_t i = 0; i < info->numEntries; ++i) {
++        uint8_t *eA = entries + i * kGptEntrySize;
++        if (isZeroGuid(eA)) continue;
++        size_t len = decodeNameAscii(eA, nameA, sizeof(nameA));
++        if (len < 3 || nameA[len - 2] != '_' || nameA[len - 1] != 'a') continue;
++
++        memcpy(nameB, nameA, len + 1);
++        nameB[len - 1] = 'b';
++        int idxB = findEntryByName(entries, info->numEntries, nameB);
++        if (idxB < 0) continue;
++        uint8_t *eB = entries + static_cast<uint32_t>(idxB) * kGptEntrySize;
++
++        if (doSwap) {
++            uint8_t tmp[16];
++            memcpy(tmp, eA, 16);
++            memcpy(eA, eB, 16);
++            memcpy(eB, tmp, 16);
++            swapped++;
++        }
++
++        // Modify ONLY byte 54 (Qualcomm A/B slot attribute byte); preserve bytes 48..53 & 55.
++        if (strcmp(nameA, "boot_a") == 0) {
++            eA[54] = 0x3fu;
++            eB[54] = 0x32u;
++        } else {
++            eA[54] = 0x04u;
++            eB[54] = 0x00u;
++        }
++    }
++
++    const uint32_t entriesBytes = info->numEntries * kGptEntrySize;
++    const uint32_t newEntriesCrc = crc32(entries, entriesBytes);
++    putLe32(hdr1 + 88, newEntriesCrc);
++    putLe32(hdr2 + 88, newEntriesCrc);
++    putLe32(hdr1 + 16, gptHeaderCrc(hdr1));
++    putLe32(hdr2 + 16, gptHeaderCrc(hdr2));
++
++    info->swappedPairs = swapped;
++    info->bootAInactive = isInactiveGuid(entries + info->bootAIdx * kGptEntrySize);
++    info->bootBInactive = isInactiveGuid(entries + info->bootBIdx * kGptEntrySize);
++    return 0;
++}
++
++} // namespace tb710fu_ab
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index c998147..292fe5f 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -3140,3 +3140,139 @@ void NativeUfs::stop (IOService *provider)
+   fMap.reset ();
+   IOService::stop (provider);
+ }
++
++#include "AbSlotSwitch.h"
++
++namespace {
++
++static volatile uint32_t gAbSwitchBusy = 0;
++
++static void formatGuidShort (const uint8_t *g, char *out, size_t cap)
++{
++  snprintf (out, cap, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
++            tb710fu_ab::le32 (g), tb710fu_ab::le16 (g + 4), tb710fu_ab::le16 (g + 6),
++            g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
++}
++
++static int readLun4GptBuffers (uint64_t *lastLbaOut, uint8_t *hdr1, uint8_t *ent1, uint8_t *hdr2, uint8_t *ent2, tb710fu_ab::GptInfo *info)
++{
++  uint64_t lastLba = 0;
++  uint32_t blkSz = 0;
++  if (hostReadCapacityLun (4, &lastLba, &blkSz) != kIOReturnSuccess) return -101;
++  if (blkSz != tb710fu_ab::kGptBlockSize || lastLba < 64) return -102;
++  if (hostRead4k (4, 1, 1, hdr1) != kIOReturnSuccess) return -103;
++  if (hostRead4k (4, lastLba, 1, hdr2) != kIOReturnSuccess) return -104;
++  const uint32_t numEntries = tb710fu_ab::le32 (hdr1 + 80);
++  const uint32_t entrySize = tb710fu_ab::le32 (hdr1 + 84);
++  if (entrySize != tb710fu_ab::kGptEntrySize || numEntries < 2 || numEntries > tb710fu_ab::kMaxEntries) return -105;
++  const uint32_t blocks = (numEntries * entrySize + tb710fu_ab::kGptBlockSize - 1) / tb710fu_ab::kGptBlockSize;
++  const uint64_t pEntLba = tb710fu_ab::le64 (hdr1 + 72);
++  const uint64_t bEntLba = tb710fu_ab::le64 (hdr2 + 72);
++  if (pEntLba < 2 || pEntLba + blocks > 34) return -106;
++  if (bEntLba + blocks > lastLba || bEntLba + 34 < lastLba) return -107;
++  if (hostRead4k (4, pEntLba, blocks, ent1) != kIOReturnSuccess) return -108;
++  if (hostRead4k (4, bEntLba, blocks, ent2) != kIOReturnSuccess) return -109;
++  int rc = tb710fu_ab::validateGpt (hdr1, ent1, hdr2, ent2, lastLba, info);
++  if (rc != 0) return rc;
++  *lastLbaOut = lastLba;
++  return 0;
++}
++
++} // namespace
++
++// Read-only LUN 4 (sde) GPT & bBootLunEn diagnostic report (zero writes).
++extern "C" size_t tb710fu_ufs_ab_status (char *dst, size_t cap)
++{
++  if (!dst || !cap) return 0;
++  if (!gHost.ready) {
++    int n = snprintf (dst, cap, "ready=0");
++    return n > 0 ? (size_t (n) < cap ? size_t (n) : cap - 1) : 0;
++  }
++  uint32_t bootLunEn = 0xffffffffu;
++  const IOReturn qrc = hostQueryReadAttrPooled (0x00, &bootLunEn);
++
++  constexpr size_t kBufSz = tb710fu_ab::kGptBlockSize * 2 + tb710fu_ab::kMaxEntriesBytes * 2;
++  uint8_t *buf = static_cast<uint8_t *> (IOMalloc (kBufSz));
++  if (!buf) {
++    int n = snprintf (dst, cap, "ready=1 bBootLunEn=%u(rc=%x) err=oom", bootLunEn, unsigned (qrc));
++    return n > 0 ? (size_t (n) < cap ? size_t (n) : cap - 1) : 0;
++  }
++  uint8_t *hdr1 = buf;
++  uint8_t *hdr2 = hdr1 + tb710fu_ab::kGptBlockSize;
++  uint8_t *ent1 = hdr2 + tb710fu_ab::kGptBlockSize;
++  uint8_t *ent2 = ent1 + tb710fu_ab::kMaxEntriesBytes;
++
++  uint64_t lastLba = 0;
++  tb710fu_ab::GptInfo info{};
++  int rc = readLun4GptBuffers (&lastLba, hdr1, ent1, hdr2, ent2, &info);
++  int n = 0;
++  if (rc != 0) {
++    n = snprintf (dst, cap, "ready=1 bBootLunEn=%u(rc=%x) lun4_rc=%d", bootLunEn, unsigned (qrc), rc);
++  } else {
++    const uint8_t *eA = ent1 + info.bootAIdx * tb710fu_ab::kGptEntrySize;
++    const uint8_t *eB = ent1 + info.bootBIdx * tb710fu_ab::kGptEntrySize;
++    char gA[40], gB[40];
++    formatGuidShort (eA, gA, sizeof (gA));
++    formatGuidShort (eB, gB, sizeof (gB));
++    const char *activeSlot = (!info.bootAInactive && info.bootBInactive) ? "A" :
++                             (info.bootAInactive && !info.bootBInactive) ? "B" : "?";
++    n = snprintf (dst, cap,
++                  "ready=1 bBootLunEn=%u(rc=%x) active=%s crc_ok=1 lun4_last=%llu entries=%u pairs=%u\n"
++                  "boot_a: type=%s b48=0x%02x b54=0x%02x b55=0x%02x\n"
++                  "boot_b: type=%s b48=0x%02x b54=0x%02x b55=0x%02x",
++                  bootLunEn, unsigned (qrc), activeSlot, (unsigned long long)lastLba,
++                  info.numEntries, info.pairCount,
++                  gA, eA[48], eA[54], eA[55],
++                  gB, eB[48], eB[54], eB[55]);
++  }
++  IOFree (buf, kBufSz);
++  return n > 0 ? (size_t (n) < cap ? size_t (n) : cap - 1) : 0;
++}
++
++// Switch active UFS boot slot from Slot B (macOS) to Slot A (Win11) on SM8650 LUN 4 (sde).
++// Strictly enforces: (1) swap all paired *_a/*_b Partition Type GUIDs, (2) update ONLY byte 54
++// (boot_a=0x3F, boot_b=0x32, other *_a=0x04, other *_b=0x00) and rewrite primary+backup GPT CRCs,
++// (3) write UFS attribute bBootLunEn=1 and read back to verify. Never touches LUN 0 (sda).
++extern "C" int tb710fu_ufs_switch_slot_a (void)
++{
++  if (!gHost.ready) return -1;
++  if (!__sync_bool_compare_and_swap (&gAbSwitchBusy, 0u, 1u)) return -2;
++
++  constexpr size_t kBufSz = tb710fu_ab::kGptBlockSize * 4 + tb710fu_ab::kMaxEntriesBytes * 2;
++  uint8_t *buf = static_cast<uint8_t *> (IOMalloc (kBufSz));
++  if (!buf) {
++    __atomic_store_n (&gAbSwitchBusy, 0u, __ATOMIC_RELEASE);
++    return -3;
++  }
++  uint8_t *hdr1 = buf;
++  uint8_t *hdr2 = hdr1 + tb710fu_ab::kGptBlockSize;
++  uint8_t *vfy1 = hdr2 + tb710fu_ab::kGptBlockSize;
++  uint8_t *vfy2 = vfy1 + tb710fu_ab::kGptBlockSize;
++  uint8_t *ent1 = vfy2 + tb710fu_ab::kGptBlockSize;
++  uint8_t *ent2 = ent1 + tb710fu_ab::kMaxEntriesBytes;
++
++  uint64_t lastLba = 0;
++  tb710fu_ab::GptInfo info{};
++  int rc = readLun4GptBuffers (&lastLba, hdr1, ent1, hdr2, ent2, &info);
++  if (rc == 0) {
++    rc = tb710fu_ab::prepareSwitchToSlotA (hdr1, ent1, hdr2, ent2, lastLba, &info);
++  }
++  if (rc == 0) {
++    if (hostWrite4kLun4Gpt (info.primaryEntriesLba, info.entriesBlocks, ent1, lastLba) != kIOReturnSuccess) rc = -30;
++    else if (hostWrite4kLun4Gpt (1, 1, hdr1, lastLba) != kIOReturnSuccess) rc = -31;
++    else if (hostWrite4kLun4Gpt (info.backupEntriesLba, info.entriesBlocks, ent1, lastLba) != kIOReturnSuccess) rc = -32;
++    else if (hostWrite4kLun4Gpt (info.backupHeaderLba, 1, hdr2, lastLba) != kIOReturnSuccess) rc = -33;
++    else if (hostSyncCacheLun (4) != kIOReturnSuccess) rc = -34;
++    else if (hostRead4k (4, 1, 1, vfy1) != kIOReturnSuccess || memcmp (vfy1, hdr1, tb710fu_ab::kGptHeaderSize) != 0) rc = -35;
++    else if (hostRead4k (4, info.backupHeaderLba, 1, vfy2) != kIOReturnSuccess || memcmp (vfy2, hdr2, tb710fu_ab::kGptHeaderSize) != 0) rc = -36;
++  }
++  if (rc == 0) {
++    uint32_t readback = 0;
++    if (hostQueryWriteAttrPooled (0x00, 1u) != kIOReturnSuccess) rc = -40;
++    else if (hostQueryReadAttrPooled (0x00, &readback) != kIOReturnSuccess || readback != 1u) rc = -41;
++  }
++  IOLog ("TB710FU AB-Switch -> Slot A: rc=%d pairs=%u swapped=%u\n", rc, info.pairCount, info.swappedPairs);
++  IOFree (buf, kBufSz);
++  __atomic_store_n (&gAbSwitchBusy, 0u, __ATOMIC_RELEASE);
++  return rc;
++}
+diff --git a/RootCommands.h b/RootCommands.h
+index 0f4c2a4..1362129 100644
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -656,3 +656,130 @@ static IOReturn hostRpmbScsi (const uint8_t *cdb, uint32_t cdbLen, unsigned dire
+   return status;
+ }
+ 
++// Runtime pooled UFS Query Read Attribute (opcode 0x03) — safe alongside active block I/O.
++static IOReturn hostQueryReadAttrPooled (uint8_t idn, uint32_t *value)
++{
++  if (!gHost.ready || !value) return kIOReturnBadArgument;
++  bool pooled;
++  const UfsSlot slot = hostSlotTake (&pooled);
++  if (!hostClearUcd (slot)) { hostSlotGive (slot, pooled); return kIOReturnNotReady; }
++  uint8_t *ucd = slot.ucd;
++  const uint8_t tag = static_cast<uint8_t> (slot.entry);
++  ucd[0] = 0x16;                      // QUERY REQUEST
++  ucd[3] = tag;
++  ucd[5] = 0x01;                      // Standard Read Request
++  ucd[12] = 0x03;                     // READ ATTRIBUTE
++  ucd[13] = idn;
++  uint32_t ocs = 0xf;
++  IOReturn status = hostSubmit (slot, 0, 0, 500000, &ocs);
++  if (status == kIOReturnSuccess) status = hostResponseHeader (slot, 0x36, 0, tag);
++  if (status == kIOReturnSuccess) {
++    const uint8_t *rsp = ucd + kRspOffset;
++    if (rsp[10] || rsp[11]) status = hostProtocolError (4);
++    else if (rsp[12] != 0x03 || rsp[13] != idn || rsp[14] || rsp[15]) status = hostProtocolError (5);
++    else if (rsp[6] != 0) status = kIOReturnError;
++    else *value = loadBe32 (rsp + 20);
++  }
++  hostSlotGive (slot, pooled);
++  return status;
++}
++
++// Runtime pooled UFS Query Write Attribute (opcode 0x04, e.g. bBootLunEn idn=0x00).
++static IOReturn hostQueryWriteAttrPooled (uint8_t idn, uint32_t value)
++{
++  if (!gHost.ready) return kIOReturnNotReady;
++  bool pooled;
++  const UfsSlot slot = hostSlotTake (&pooled);
++  if (!hostClearUcd (slot)) { hostSlotGive (slot, pooled); return kIOReturnNotReady; }
++  uint8_t *ucd = slot.ucd;
++  const uint8_t tag = static_cast<uint8_t> (slot.entry);
++  ucd[0] = 0x16;                      // QUERY REQUEST
++  ucd[3] = tag;
++  ucd[5] = 0x81;                      // Standard Write Request (JEDEC UFS)
++  ucd[12] = 0x04;                     // WRITE ATTRIBUTE
++  ucd[13] = idn;
++  ucd[20] = static_cast<uint8_t> (value >> 24);
++  ucd[21] = static_cast<uint8_t> (value >> 16);
++  ucd[22] = static_cast<uint8_t> (value >> 8);
++  ucd[23] = static_cast<uint8_t> (value);
++  uint32_t ocs = 0xf;
++  IOReturn status = hostSubmit (slot, 0, 0, 500000, &ocs);
++  if (status == kIOReturnSuccess) status = hostResponseHeader (slot, 0x36, 0, tag);
++  if (status == kIOReturnSuccess) {
++    const uint8_t *rsp = ucd + kRspOffset;
++    if (rsp[10] || rsp[11]) status = hostProtocolError (4);
++    else if (rsp[12] != 0x04 || rsp[13] != idn || rsp[14] || rsp[15]) status = hostProtocolError (5);
++    else if (rsp[6] != 0) status = kIOReturnError;
++  }
++  hostSlotGive (slot, pooled);
++  return status;
++}
++
++// Runtime pooled READ CAPACITY (10) on any LUN.
++static IOReturn hostReadCapacityLun (uint8_t lun, uint64_t *lastLba, uint32_t *blockSize)
++{
++  if (!gHost.ready || !lastLba || !blockSize) return kIOReturnBadArgument;
++  bool pooled;
++  const UfsSlot slot = hostSlotTake (&pooled);
++  uint8_t cdb[10] = { 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
++  uint32_t scsi = 0;
++  IOReturn status;
++  for (unsigned attempt = 0;; ++attempt) {
++    status = hostScsiDir (slot, lun, cdb, 10, 2, 8, 2000000, &scsi);
++    if (!hostRetryable (status, scsi, attempt)) break;
++  }
++  if (status == kIOReturnSuccess) {
++    *lastLba = loadBe32 (slot.data);
++    *blockSize = loadBe32 (slot.data + 4);
++  }
++  hostSlotGive (slot, pooled);
++  return status;
++}
++
++// Strictly scoped WRITE(10) + FUA for LUN 4 (sde) primary/backup GPT sectors ONLY.
++// Hard-locked to LUN 4; LUN 0 (sda) can never be touched through this helper.
++static IOReturn hostWrite4kLun4Gpt (uint64_t lba, uint32_t blocks, const void *src, uint64_t lun4LastLba)
++{
++  if (!gHost.ready || !src || !blocks || blocks > kDataMax / 4096 || lun4LastLba < 64) {
++    return kIOReturnBadArgument;
++  }
++  const bool inPrimaryGpt = (lba >= 1 && lba + blocks <= 34);
++  const bool inBackupGpt = (lba >= lun4LastLba - 33 && lba + blocks <= lun4LastLba + 1);
++  if (!inPrimaryGpt && !inBackupGpt) {
++    return kIOReturnBadArgument;
++  }
++  bool pooled;
++  const UfsSlot slot = hostSlotTake (&pooled);
++  memcpy (slot.data, src, blocks * 4096U);
++  uint8_t cdb[10] = {
++    0x2a, 0x08, // WRITE(10), FUA=1
++    uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
++    0, uint8_t (blocks >> 8), uint8_t (blocks), 0
++  };
++  uint32_t scsi = 0;
++  IOReturn status;
++  for (unsigned attempt = 0;; ++attempt) {
++    status = hostScsiDir (slot, 4, cdb, 10, 1, blocks * 4096U, 15000000, &scsi);
++    if (!hostRetryable (status, scsi, attempt)) break;
++  }
++  hostSlotGive (slot, pooled);
++  return status;
++}
++
++// SYNCHRONIZE CACHE(10) on a specific LUN (used for LUN 4 after GPT writes).
++static IOReturn hostSyncCacheLun (uint8_t lun)
++{
++  if (!gHost.ready) return kIOReturnNotReady;
++  bool pooled;
++  const UfsSlot slot = hostSlotTake (&pooled);
++  uint8_t cdb[10] = { 0x35 };
++  uint32_t scsi = 0;
++  IOReturn status;
++  for (unsigned attempt = 0;; ++attempt) {
++    status = hostScsiDir (slot, lun, cdb, 10, 0, 0, 10000000, &scsi);
++    if (!hostRetryable (status, scsi, attempt)) break;
++  }
++  hostSlotGive (slot, pooled);
++  return status;
++}
++

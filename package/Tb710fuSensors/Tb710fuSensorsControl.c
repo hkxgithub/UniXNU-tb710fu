@@ -113,3 +113,43 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_gyro,
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_orientation,
     CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, tb710fu_orientation_sysctl, "I", "TB710FU orientation in degrees (0/90/180/270, -1 unavailable)");
+
+extern size_t tb710fu_ufs_ab_status(char *dst, size_t cap);
+extern int tb710fu_ufs_switch_slot_a(void);
+
+static int tb710fu_ab_status_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    char buf[512];
+    size_t len = tb710fu_ufs_ab_status(buf, sizeof(buf));
+    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+    buf[len] = '\0';
+    return SYSCTL_OUT(req, buf, len + 1);
+}
+
+static int tb710fu_switch_slot_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    int val = 0;
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (val != 1) {
+        return EINVAL;
+    }
+    int rc = tb710fu_ufs_switch_slot_a();
+    return rc == 0 ? 0 : EIO;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_ab_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, tb710fu_ab_status_sysctl, "A", "TB710FU UFS LUN 4 GPT and bBootLunEn read-only status");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_switch_slot,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, tb710fu_switch_slot_sysctl, "I", "Write 1 as root to switch SM8650 LUN 4 + bBootLunEn to Slot A (Win11)");

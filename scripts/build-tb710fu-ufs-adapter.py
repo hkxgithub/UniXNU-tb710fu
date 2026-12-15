@@ -21,6 +21,7 @@ PATCHES = (
     # 4 MiB APFS transfer limits, 10s/15s SCSI timeouts, and tb710fu-root-partition.
     ROOT / 'patches/ufs/0013-tb710fu-sm8650-ufs4-irq-zerocopy.patch',
     ROOT / 'patches/ufs/0014-tb710fu-split-root-data-partition.patch',
+    ROOT / 'patches/ufs/0015-tb710fu-ab-slot-switch.patch',
 )
 
 

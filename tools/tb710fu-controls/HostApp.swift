@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import SwiftUI
@@ -100,6 +101,44 @@ final class TB710FUControlsModel: ObservableObject {
         writeFlag(penReqPath, value)
         ControlCenter.shared.reloadControls(ofKind: "com.tb710fu.controls.pen")
     }
+
+    func confirmAndSwitchToWin11() {
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "重启进入 Win11 (Slot A)？"
+            alert.informativeText = "将按 SM8650 规范切换 UFS LUN 4 GPT 活跃槽位并设置 bBootLunEn=1，然后立即重启进入 Slot A（Windows 11）。Slot B macOS 数据不会受影响。"
+            alert.addButton(withTitle: "重启进入 Win11")
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+            proc.arguments = ["-n", "/usr/local/bin/tb710fu-switch-win11"]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                if proc.terminationStatus != 0 {
+                    let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                    let errAlert = NSAlert()
+                    errAlert.alertStyle = .critical
+                    errAlert.messageText = "切槽失败（未重启）"
+                    errAlert.informativeText = out.isEmpty ? "exit code \(proc.terminationStatus)" : out
+                    errAlert.runModal()
+                }
+            } catch {
+                let errAlert = NSAlert()
+                errAlert.alertStyle = .critical
+                errAlert.messageText = "无法调用切槽脚本"
+                errAlert.informativeText = error.localizedDescription
+                errAlert.runModal()
+            }
+        }
+    }
 }
 
 @main
@@ -128,6 +167,10 @@ struct TB710FUControlsApp: App {
                 get: { model.penEnabled },
                 set: { model.setPenEnabled($0) }
             ))
+            Divider()
+            Button("重启进入 Win11 (Slot A)") {
+                model.confirmAndSwitchToWin11()
+            }
             Divider()
             Button("刷新状态") {
                 model.refresh()
