@@ -28,6 +28,7 @@ PATCHES = (
     ROOT / 'patches/ufs/0019-tb710fu-lun4-boot-successful.patch',
     ROOT / 'patches/ufs/0020-tb710fu-prdt-match-translation-granule.patch',
     ROOT / 'patches/ufs/0021-tb710fu-drain-pipelined-reads-on-remap.patch',
+    ROOT / 'patches/ufs/0022-tb710fu-ab-slot-switch.patch',
 )
 
 
