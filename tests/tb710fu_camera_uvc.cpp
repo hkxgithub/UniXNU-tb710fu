@@ -397,6 +397,13 @@ static void testCancellationAndReopen()
     q.pause(1, kPortPowerOff, false);
     assert(!q.push({&req, &pipe[1], 1, true}, start));
     q.pause(1, kDeconfigured, false);
+    // Clearing soft suspend flags unblocks push, while power-off/deconfigured still block it.
+    q.pause(1, kPortSuspended | kDeviceSuspended, true);
+    assert(!q.push({&req, &pipe[1], 1, true}, start));
+    q.pause(1, kPortSuspended | kDeviceSuspended, false);
+    assert(q.push({&req, &pipe[1], 1, true}, start));
+    assert(q.abort(&pipe[1], 1, -1, aborted) == 1);
+    assert(q.retireIfIdle());
     hw.failOpen = true;
     assert(transfer(1) == Result::Open);
     hw.failOpen = false;
