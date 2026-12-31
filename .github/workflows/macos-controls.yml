@@ -32,7 +32,7 @@ jobs:
                    "$APPEX/Contents/MacOS" "$APPEX/Contents/Resources" "$META"
 
           clang -O2 -fobjc-arc -target arm64-apple-macosx26.0 -isysroot "$SDK" \
-            -framework Foundation -framework CoreGraphics \
+            -framework Foundation -framework CoreGraphics -framework IOKit \
             "$SRC_DIR/autorotate.m" -o "$STAGE/tb710fu-autorotate"
 
           swiftc -O -parse-as-library -target arm64-apple-macosx26.0 -sdk "$SDK" \
