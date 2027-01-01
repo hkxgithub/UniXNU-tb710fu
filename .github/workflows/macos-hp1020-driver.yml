@@ -1,0 +1,74 @@
+name: HP LaserJet 1020 ARM64 Driver
+on:
+  workflow_dispatch:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/macos-hp1020-driver.yml'
+permissions:
+  contents: read
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - name: Build rastertozjs, sihp1020.dl, and patched PPD
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/faradayfury/printer-all.git printer-all
+          STAGE="$PWD/out-hp1020"
+          mkdir -p "$STAGE"
+          SDK="$(xcrun --sdk macosx --show-sdk-path)"
+
+          clang -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" -O2 -Wall \
+            -Iprinter-all/foo2zjs \
+            printer-all/rastertozjs.c \
+            printer-all/foo2zjs/jbig.c \
+            printer-all/foo2zjs/jbig_ar.c \
+            -lcups -lcupsimage \
+            -o "$STAGE/rastertozjs"
+          codesign --force --sign - "$STAGE/rastertozjs"
+          codesign --verify --strict "$STAGE/rastertozjs"
+          file "$STAGE/rastertozjs"
+
+          clang -O2 -Iprinter-all/foo2zjs printer-all/foo2zjs/arm2hpdl.c -o arm2hpdl
+          ./arm2hpdl printer-all/foo2zjs/sihp1020.img > "$STAGE/sihp1020.dl"
+          FW_SIZE="$(wc -c < "$STAGE/sihp1020.dl" | tr -d ' ')"
+          echo "sihp1020.dl size: $FW_SIZE bytes"
+          test "$FW_SIZE" -gt 100000
+
+          cp printer-all/PPD/HP-LaserJet_1020.ppd "$STAGE/HP-LaserJet_1020.ppd"
+          python3 - <<'PY' "$STAGE/HP-LaserJet_1020.ppd"
+          import re, sys
+          path = sys.argv[1]
+          with open(path, "r", encoding="latin-1") as f:
+              text = f.read()
+          text2, n1 = re.subn(
+              r'^\*cupsFilter:.*$',
+              '*cupsFilter:\t"application/vnd.cups-raster 0 /Library/Printers/foo2zjs/rastertozjs"',
+              text,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          text3, n2 = re.subn(
+              r'^\*NickName:.*$',
+              '*NickName:      "HP LaserJet 1020 (ARM64 foo2zjs)"',
+              text2,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          assert n1 == 1 and n2 == 1, f"patch failed: n1={n1} n2={n2}"
+          with open(path, "w", encoding="latin-1") as f:
+              f.write(text3)
+          PY
+          grep -nE '^\*(cupsFilter|NickName|ShortNickName|ModelName):' "$STAGE/HP-LaserJet_1020.ppd"
+          cupstestppd "$STAGE/HP-LaserJet_1020.ppd" || true
+
+          tar -czf "$PWD/hp1020-arm64-driver.tar.gz" -C "$STAGE" rastertozjs HP-LaserJet_1020.ppd sihp1020.dl
+          ls -lh "$PWD/hp1020-arm64-driver.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hp1020-arm64-driver
+          path: hp1020-arm64-driver.tar.gz
