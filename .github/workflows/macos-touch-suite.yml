@@ -1,6 +1,11 @@
 name: TB710FU Touch Suite
 on:
   workflow_dispatch:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/macos-touch-suite.yml'
+      - 'tools/tb710fu-touch-suite/**'
 permissions:
   contents: read
 env:
