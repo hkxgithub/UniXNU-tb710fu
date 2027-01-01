@@ -1,0 +1,37 @@
+name: TB710FU Touch Suite
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  OPD_CODESIGN_ID: "-"
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build OPDTouchControl and OPDUnlock
+        run: |
+          set -euo pipefail
+          STAGE="$PWD/out-touch-suite"
+          mkdir -p "$STAGE"
+          bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh "$STAGE/OPDTouchControl"
+          cp tools/tb710fu-touch-suite/OPDTouchControl/install.sh "$STAGE/OPDTouchControl/"
+          cp tools/tb710fu-touch-suite/OPDTouchControl/org.unixnu.opd-touch-ui.plist "$STAGE/OPDTouchControl/"
+          chmod 0755 "$STAGE/OPDTouchControl/install.sh"
+          bash tools/tb710fu-touch-suite/OPDUnlock/build_and_install.sh "$STAGE/OPDUnlock"
+          codesign --verify --deep --strict "$STAGE/OPDTouchControl/OPDTouchControl.app"
+          codesign --verify --deep --strict "$STAGE/OPDUnlock/OPDUnlockPlugin.bundle"
+          file "$STAGE/OPDTouchControl/OPDTouchControl.app/Contents/MacOS/OPDTouchControl" \
+               "$STAGE/OPDUnlock/OPDUnlockPlugin.bundle/Contents/MacOS/OPDUnlockPlugin" \
+               "$STAGE/OPDUnlock/opd-unlockd" "$STAGE/OPDUnlock/opd-unlock-ctl"
+          tar -czf "$PWD/tb710fu-touch-suite.tar.gz" -C "$STAGE" OPDTouchControl OPDUnlock
+          ls -lh "$PWD/tb710fu-touch-suite.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tb710fu-touch-suite
+          path: tb710fu-touch-suite.tar.gz

@@ -916,6 +916,22 @@ struct OPDPopoverView: View {
             .glassEffect(.clear.tint(kCCGlassTint), in: .capsule)
 
             }
+            Button(action: {
+                onDismiss()
+                confirmAndSwitchToWin11()
+            }) {
+                Label("Win11", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize()
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9)
+                    .frame(height: 28)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.clear.tint(kCCGlassTint).interactive(), in: .capsule)
+            .help("重启进入 Win11 (Slot A)")
             Spacer(minLength: 2)
 
             Button {
@@ -975,6 +991,30 @@ struct OPDPopoverView: View {
             tile("双击亮屏", "hand.tap", telemetry.doubleTap) { telemetry.setAccessory("doubleTap", $0) }
             tile("手写笔", "pencil.tip", telemetry.pen) { telemetry.setAccessory("pen", $0) }
             tile("熄屏联网", "wifi", !telemetry.hallEnable) { telemetry.setHallEnable(!$0) }
+        }
+    }
+
+    private func confirmAndSwitchToWin11() {
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "重启进入 Win11 (Slot A)？"
+            alert.informativeText = "将按 SM8650 规范切换 UFS LUN 4 GPT 活跃槽位并设置 bBootLunEn=1，然后立即重启进入 Slot A（Windows 11）。Slot B macOS 数据不会受影响。"
+            alert.addButton(withTitle: "重启进入 Win11")
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+            let reqPath = "/Users/Shared/tb710fu_controls/switch_win11.req"
+            do {
+                try "1\n".write(toFile: reqPath, atomically: true, encoding: .utf8)
+            } catch {
+                let errAlert = NSAlert()
+                errAlert.alertStyle = .critical
+                errAlert.messageText = "无法写入切槽请求"
+                errAlert.informativeText = error.localizedDescription
+                errAlert.runModal()
+            }
         }
     }
 
