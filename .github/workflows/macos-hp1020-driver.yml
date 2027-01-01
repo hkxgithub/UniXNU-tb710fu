@@ -66,7 +66,96 @@ jobs:
           grep -nE '^\*(cupsFilter|NickName|ShortNickName|ModelName):' "$STAGE/HP-LaserJet_1020.ppd"
           cupstestppd "$STAGE/HP-LaserJet_1020.ppd" || true
 
-          tar -czf "$PWD/hp1020-arm64-driver.tar.gz" -C "$STAGE" rastertozjs HP-LaserJet_1020.ppd sihp1020.dl
+          cat > hp1020-hotplugd.c <<'CEOF'
+          #include <CoreFoundation/CoreFoundation.h>
+          #include <IOKit/IOKitLib.h>
+          #include <IOKit/usb/IOUSBLib.h>
+          #include <signal.h>
+          #include <spawn.h>
+          #include <stdio.h>
+          #include <time.h>
+
+          extern char **environ;
+
+          #define HP_VENDOR_ID   0x03F0
+          #define HP_1020_PROD   0x2B17
+          #define HELPER_PATH    "/usr/local/bin/hp1020-hotplug"
+          #define DEBOUNCE_SEC   8
+
+          static time_t g_last_run = 0;
+
+          static void on_attach(void *refcon, io_iterator_t iterator) {
+              (void)refcon;
+              int found = 0;
+              io_service_t svc;
+              while ((svc = IOIteratorNext(iterator)) != 0) {
+                  found = 1;
+                  IOObjectRelease(svc);
+              }
+              if (!found) return;
+              time_t now = time(NULL);
+              if (g_last_run != 0 && (now - g_last_run) < DEBOUNCE_SEC) {
+                  fprintf(stderr, "hp1020-hotplugd: debounced attach (%ld s)\n", (long)(now - g_last_run));
+                  fflush(stderr);
+                  return;
+              }
+              g_last_run = now;
+              fprintf(stderr, "hp1020-hotplugd: HP LaserJet 1020 attached, launching %s\n", HELPER_PATH);
+              fflush(stderr);
+              char *argv[] = { (char *)HELPER_PATH, NULL };
+              pid_t pid = 0;
+              int rc = posix_spawn(&pid, HELPER_PATH, NULL, NULL, argv, environ);
+              if (rc != 0) {
+                  fprintf(stderr, "hp1020-hotplugd: posix_spawn failed: %d\n", rc);
+                  fflush(stderr);
+              }
+          }
+
+          int main(void) {
+              signal(SIGCHLD, SIG_IGN);
+              IONotificationPortRef port = IONotificationPortCreate(kIOMainPortDefault);
+              if (!port) {
+                  fprintf(stderr, "hp1020-hotplugd: IONotificationPortCreate failed\n");
+                  return 1;
+              }
+              CFRunLoopAddSource(CFRunLoopGetCurrent(), IONotificationPortGetRunLoopSource(port), kCFRunLoopDefaultMode);
+
+              CFMutableDictionaryRef match = IOServiceMatching("IOUSBHostDevice");
+              if (!match) {
+                  fprintf(stderr, "hp1020-hotplugd: IOServiceMatching failed\n");
+                  return 1;
+              }
+              int vid = HP_VENDOR_ID;
+              int pid = HP_1020_PROD;
+              CFNumberRef vidNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &vid);
+              CFNumberRef pidNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &pid);
+              CFDictionarySetValue(match, CFSTR(kUSBVendorID), vidNum);
+              CFDictionarySetValue(match, CFSTR(kUSBProductID), pidNum);
+              CFRelease(vidNum);
+              CFRelease(pidNum);
+
+              io_iterator_t iter = 0;
+              kern_return_t kr = IOServiceAddMatchingNotification(port, kIOFirstMatchNotification, match, on_attach, NULL, &iter);
+              if (kr != KERN_SUCCESS) {
+                  fprintf(stderr, "hp1020-hotplugd: IOServiceAddMatchingNotification failed: 0x%x\n", kr);
+                  return 1;
+              }
+              fprintf(stderr, "hp1020-hotplugd: watching USB %04x:%04x\n", HP_VENDOR_ID, HP_1020_PROD);
+              fflush(stderr);
+              on_attach(NULL, iter);
+              CFRunLoopRun();
+              return 0;
+          }
+          CEOF
+
+          clang -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" -O2 -Wall -Wextra \
+            hp1020-hotplugd.c -framework IOKit -framework CoreFoundation \
+            -o "$STAGE/hp1020-hotplugd"
+          codesign --force --sign - "$STAGE/hp1020-hotplugd"
+          codesign --verify --strict "$STAGE/hp1020-hotplugd"
+          file "$STAGE/hp1020-hotplugd"
+
+          tar -czf "$PWD/hp1020-arm64-driver.tar.gz" -C "$STAGE" rastertozjs HP-LaserJet_1020.ppd sihp1020.dl hp1020-hotplugd
           ls -lh "$PWD/hp1020-arm64-driver.tar.gz"
       - uses: actions/upload-artifact@v4
         with:
